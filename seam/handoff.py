@@ -1,0 +1,416 @@
+"""Dual-engine in-memory handoff prompts, `<gateway_hygiene>` shield, and Codex/Claude JSONL transcript extractor."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .config import summarize_shell_command
+from .redact import redact_secrets
+
+_PACKET_RE = re.compile(r"<handoff_packet\b[^>]*>[\s\S]*?</handoff_packet>", re.IGNORECASE)
+_TAG_NAMES = ("goal", "anchors", "modified_files", "verified", "ruled_out", "next_actions")
+_SHORT_GENERIC_PROMPTS = {
+    "继续", "接着做", "接着干", "好", "好的", "行", "可以", "没问题",
+    "ok", "okay", "go", "go on", "continue", "proceed", "yes",
+}
+
+
+@dataclass
+class HandoffPacket:
+    part_index: int
+    status: str  # clean | hard_stop | error_recovery | manual | idle_snapshot
+    reason: str
+    raw_xml: str
+    goal: str
+    anchors: str
+    modified_files: str
+    verified: str
+    ruled_out: str
+    next_actions: str
+    redacted_rules: list[str]
+    synthesized: bool = False
+    transcript_path: str | None = None
+
+    def to_markdown(self) -> str:
+        tline = f"- Prior transcript: {self.transcript_path}\n" if self.transcript_path else ""
+        return (
+            f"# Checkpoint — Part {self.part_index} ({self.status})\n\n"
+            f"- Reason: {self.reason}\n"
+            f"- Synthesized fallback: {self.synthesized}\n"
+            f"{tline}"
+            f"- Redacted secret rules: {', '.join(self.redacted_rules) or 'none'}\n\n"
+            f"```xml\n{self.raw_xml}\n```\n"
+        )
+
+
+def build_dlp_guard_instructions() -> str:
+    """Lightweight, cache-constant hygiene guardrail with zero self-triggering literals."""
+    return (
+        "<gateway_hygiene>\n"
+        "所有实际开发、修改鉴权逻辑、编写测试、连接本地数据库与运行验证均照常进行，严禁因此跳过或弱化任务。\n"
+        "但上游网关会拦截请求上下文中的真实/示例凭据与 HTTP 认证头字面量，请保持以下输出卫生：\n"
+        "1. 跑本地数据库或接口测试时，优先由 .env 或测试脚本内部读取凭据，不要把明文密码、API 密钥、JWT、Cookie 或私钥块直接拼在命令行参数或打印到 stdout。\n"
+        "2. 读取鉴权源码、OpenAPI 文档或做 curl 调试时，不要把含完整 HTTP 认证头字面量或 .env 明文值的整行原样输出到 stdout；请先替换掩码或只输出行号与结构摘要。\n"
+        "3. 回复文本中也不要原样粘贴上述认证头字面量写法、连接串明文密码或长随机密钥，用自然语言占位描述即可。\n"
+        "4. 读取大文件优先按行号精准切片，避免整份盲读带入无关示例凭据。\n"
+        "</gateway_hygiene>"
+    )
+
+
+def build_soft_handoff_steer(reason: str) -> str:
+    return (
+        f'<handoff_directive mode="soft_stop" trigger="{reason}">\n'
+        "即将自动换段以刷新上下文窗口。不要写 HANDOFF.md 等临时文件到仓库，请立即收口：\n"
+        "1. 仅完成当前正在编辑的最小原子改动，确保可编译、无半截语法错误；禁止新开重构或读取大日志。\n"
+        "2. 若刚改过代码，最多做 1 次精准局部验证；否则跳过。\n"
+        "3. 在最终回复中输出精炼的 <handoff_packet> XML（严禁包含真实密钥/凭据），然后立刻停止：\n"
+        "<handoff_packet>\n"
+        "  <goal>总目标与验收标准</goal>\n"
+        "  <anchors>本段已读懂的关键文件路径 + 核心行号/符号结论</anchors>\n"
+        "  <modified_files>精确路径 :: 关键符号/改动要点（无则写 none）</modified_files>\n"
+        "  <verified>已运行命令 :: 退出码与真实结果/剩余失败摘要</verified>\n"
+        "  <ruled_out>已排除的错误假设与不可碰约束</ruled_out>\n"
+        "  <next_actions>下一段立即执行的 1~3 个精确步骤</next_actions>\n"
+        "</handoff_packet>\n"
+        "</handoff_directive>"
+    )
+
+
+def build_idle_snapshot_prompt(reason: str) -> str:
+    return (
+        f'<handoff_directive mode="idle_snapshot" trigger="{reason}">\n'
+        "当前准备切入干净新段以刷新上下文。不要修改代码、不要写 HANDOFF.md，仅根据当前内存上下文输出精炼的 "
+        "<handoff_packet> XML（含 goal / anchors / modified_files / verified / ruled_out / next_actions，严禁密钥）后立刻结束。\n"
+        "</handoff_directive>"
+    )
+
+
+def build_hard_stop_prompt(reason: str) -> str:
+    return (
+        f'<handoff_directive mode="hard_stop" trigger="{reason}">\n'
+        "已到达硬停机保护水位。不要执行任何工具或文件修改，立刻基于现有上下文输出精炼的 "
+        "<handoff_packet> XML（含 goal / anchors / modified_files / verified / ruled_out / next_actions，严禁密钥）。\n"
+        "</handoff_directive>"
+    )
+
+
+def build_continuation_prompt(
+    packet: HandoffPacket,
+    *,
+    user_request: str | None = None,
+    is_auto_rollover: bool = False,
+    latest_interjections: list[str] | None = None,
+) -> str:
+    opening = (
+        f"请承接下方 Part {packet.part_index} 的最新工程状态（状态: {packet.status}），直接从 <next_actions> 继续完成当前任务。"
+        if is_auto_rollover
+        else f"请承接下方 Part {packet.part_index} 的最新工程状态（状态: {packet.status}），并按 <user_request> 中的最新要求继续推进。"
+    )
+    rules = [
+        "- 以下 <handoff_packet> 是实时内存状态，不要去读仓库里过时的旧 HANDOFF.md。",
+        "- 读取代码时请基于 <anchors> 做精准按行号切片，避免整文件重复盲读。",
+        "- 严格遵守 <ruled_out> 中的约束，不要重复尝试已排除方案。",
+    ]
+    if packet.transcript_path:
+        rules.append(
+            f"- 如需查阅上一段完整排查细节或报错行号，可直接按需读取脱敏轨迹文件：`{packet.transcript_path}`。"
+        )
+    rules.append("- 持续推进直至当前阶段任务与验收检查真实通过，再汇报结果。")
+
+    parts = [opening, "", packet.raw_xml, "", "<continuation_rules>", *rules, "</continuation_rules>"]
+    if packet.transcript_path:
+        parts.extend(["", f'<prior_session_transcript part="{packet.part_index}" path="{packet.transcript_path}" />'])
+    if latest_interjections:
+        cleaned = "\n".join(f"- {redact_secrets(s.strip())[0]}" for s in latest_interjections[-5:] if s.strip())
+        if cleaned:
+            parts.extend(["", "<user_interjections>", cleaned, "</user_interjections>"])
+    if user_request and user_request.strip() and not is_auto_rollover:
+        req_clean, _ = redact_secrets(user_request.strip())
+        parts.extend(["", "<user_request>", req_clean, "</user_request>"])
+    return "\n".join(parts)
+
+
+def _xml_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _git_snapshot(cwd: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--short"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            lines = proc.stdout.strip().splitlines()[:12]
+            return "; ".join(line.strip() for line in lines)
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_tag(xml_text: str, tag: str) -> str:
+    m = re.search(rf"<{tag}\b[^>]*>([\s\S]*?)</{tag}>", xml_text, re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def extract_or_synthesize_handoff(
+    *,
+    part_index: int,
+    status: str,
+    reason: str,
+    agent_text: str,
+    cwd: Path,
+    commands: list[dict[str, Any]],
+    file_changes: list[dict[str, Any]],
+    last_user_prompt: str = "",
+    transcript_path: str | None = None,
+    previous_handoff: HandoffPacket | None = None,
+    extra_ruled_out: str | None = None,
+) -> HandoffPacket:
+    redacted_rules: list[str] = []
+
+    def _clean(s: str) -> str:
+        c, hits = redact_secrets(s or "")
+        for h in hits:
+            if h not in redacted_rules:
+                redacted_rules.append(h)
+        return c
+
+    m = _PACKET_RE.search(agent_text or "")
+    if m:
+        body = m.group(0)
+        fields = {tag: _clean(_extract_tag(body, tag)) or "none" for tag in _TAG_NAMES}
+        if extra_ruled_out:
+            base = fields["ruled_out"]
+            fields["ruled_out"] = extra_ruled_out if base == "none" else f"{base}\n{extra_ruled_out}"
+        if transcript_path and transcript_path not in fields["anchors"]:
+            fields["anchors"] = f"{fields['anchors']}\n脱敏轨迹: {transcript_path}"
+        xml = (
+            f'<handoff_packet part="{part_index}" status="{status}">\n'
+            + "\n".join(f"  <{k}>{_xml_escape(fields[k])}</{k}>" for k in _TAG_NAMES)
+            + "\n</handoff_packet>"
+        )
+        return HandoffPacket(
+            part_index=part_index,
+            status=status,
+            reason=reason,
+            raw_xml=xml,
+            redacted_rules=redacted_rules,
+            synthesized=False,
+            transcript_path=transcript_path,
+            **fields,
+        )
+
+    # Synthesized fallback when model stopped early / hit 400 / native TUI rolled over
+    prompt_clean = _clean(last_user_prompt).strip()
+    is_short = (not prompt_clean) or (prompt_clean.lower() in _SHORT_GENERIC_PROMPTS) or len(prompt_clean) <= 6
+    if is_short and previous_handoff and previous_handoff.goal not in ("", "none"):
+        goal = previous_handoff.goal
+    else:
+        goal = prompt_clean[:360] or (previous_handoff.goal if previous_handoff else "继续当前仓库开发任务")
+
+    anchors_parts: list[str] = []
+    if previous_handoff and previous_handoff.anchors not in ("", "none"):
+        anchors_parts.append(previous_handoff.anchors[:400])
+    if transcript_path:
+        anchors_parts.append(f"上段脱敏轨迹: {transcript_path}")
+    anchors = "\n".join(anchors_parts) or "请基于工作区当前文件状态与 git diff 定位入口。"
+
+    touched: list[str] = []
+    for fc in file_changes[-15:]:
+        for ch in fc.get("changes") or []:
+            p = ch.get("path") if isinstance(ch, dict) else str(ch)
+            if p and p not in touched:
+                touched.append(str(p))
+    git_s = _git_snapshot(cwd)
+    mod_items = touched[:12] + ([f"git: {git_s}"] if git_s else [])
+    modified_files = _clean("; ".join(mod_items)) or "none"
+
+    cmd_lines = [
+        f"{summarize_shell_command(str(c.get('command') or ''), 90)} (exit={c.get('exit_code')})"
+        for c in commands[-6:]
+    ]
+    verified_raw = (
+        f"触发切换原因: {reason}"
+        + (f"\n近期命令: {'; '.join(cmd_lines)}" if cmd_lines else "")
+    )
+    verified = _clean(verified_raw)[:850]
+
+    ruled_out_parts: list[str] = []
+    if previous_handoff and previous_handoff.ruled_out not in ("", "none"):
+        ruled_out_parts.append(previous_handoff.ruled_out[:300])
+    if extra_ruled_out:
+        ruled_out_parts.append(extra_ruled_out)
+    ruled_out = _clean("\n".join(ruled_out_parts)) or "不要启用原地 /compact；不要在输出中打印凭据或认证头字面量。"
+
+    tail_reply = _clean((agent_text or "").strip()[-400:])
+    next_actions = (
+        f"1. 承接上段进度继续完成未收尾改动与验证。\n上段末段摘要: {tail_reply}"
+        if tail_reply
+        else "1. 检查当前工作区改动与脱敏轨迹，继续推进剩余步骤并验证通过。"
+    )
+
+    xml = (
+        f'<handoff_packet part="{part_index}" status="{status}">\n'
+        f"  <goal>{_xml_escape(goal)}</goal>\n"
+        f"  <anchors>{_xml_escape(anchors)}</anchors>\n"
+        f"  <modified_files>{_xml_escape(modified_files)}</modified_files>\n"
+        f"  <verified>{_xml_escape(verified)}</verified>\n"
+        f"  <ruled_out>{_xml_escape(ruled_out)}</ruled_out>\n"
+        f"  <next_actions>{_xml_escape(next_actions)}</next_actions>\n"
+        "</handoff_packet>"
+    )
+    return HandoffPacket(
+        part_index=part_index,
+        status=status,
+        reason=reason,
+        raw_xml=xml,
+        goal=goal,
+        anchors=anchors,
+        modified_files=modified_files,
+        verified=verified,
+        ruled_out=ruled_out,
+        next_actions=next_actions,
+        redacted_rules=redacted_rules,
+        synthesized=True,
+        transcript_path=transcript_path,
+    )
+
+
+def render_sanitized_transcript(
+    *,
+    part_index: int,
+    engine: str,
+    thread_id: str,
+    reason: str,
+    entries: list[dict[str, str]],
+) -> tuple[str, list[str]]:
+    """Render a compact, deeply redacted Markdown transcript from normalized role/content entries."""
+    lines: list[str] = [
+        f"# Prior Session Transcript — Part {part_index} ({engine})",
+        f"- Thread / Session ID: `{thread_id}`",
+        f"- Reason: {reason}",
+        "",
+    ]
+    for item in entries[-40:]:
+        role = item.get("role", "note")
+        text = (item.get("text") or "").strip()
+        if not text:
+            continue
+        if role == "user":
+            lines.append(f"## User\n{text[:1200]}\n")
+        elif role == "assistant":
+            lines.append(f"## Assistant\n{text[:1800]}\n")
+        elif role == "tool":
+            lines.append(f"- **Tool**: {text[:500]}")
+        else:
+            lines.append(f"- {text[:400]}")
+    raw_md = "\n".join(lines).strip() + "\n"
+    return redact_secrets(raw_md)
+
+
+def find_latest_native_jsonl(engine: str, engine_home: Path) -> Path | None:
+    """Locate the most recently modified native Codex rollout or Claude Code session JSONL under isolated home."""
+    candidates: list[Path] = []
+    if engine == "codex":
+        sess_root = engine_home / "sessions"
+        if sess_root.is_dir():
+            candidates = list(sess_root.rglob("*.jsonl"))
+    elif engine == "claude":
+        proj_root = engine_home / "projects"
+        if proj_root.is_dir():
+            candidates = list(proj_root.rglob("*.jsonl"))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -> tuple[str | None, list[dict[str, str]]]:
+    """Parse native Codex rollout JSONL or Claude Code session JSONL into normalized transcript entries + session_id."""
+    if not jsonl_path.is_file():
+        return None, []
+    session_id: str | None = None
+    entries: list[dict[str, str]] = []
+    try:
+        raw_lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return None, []
+
+    for line in raw_lines[-300:]:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        if engine == "claude":
+            if not session_id and obj.get("sessionId"):
+                session_id = str(obj["sessionId"])
+            otype = str(obj.get("type") or "")
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            content = msg.get("content")
+            if otype in ("user", "assistant"):
+                text_parts: list[str] = []
+                if isinstance(content, str):
+                    text_parts.append(content)
+                elif isinstance(content, list):
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        btype = block.get("type")
+                        if btype == "text" and block.get("text"):
+                            text_parts.append(str(block["text"]))
+                        elif btype == "tool_use":
+                            entries.append(
+                                {"role": "tool", "text": f"{block.get('name')}({str(block.get('input'))[:180]})"}
+                            )
+                joined = "\n".join(t.strip() for t in text_parts if t.strip())
+                if joined:
+                    entries.append({"role": otype, "text": joined})
+        else:
+            # Codex rollout JSONL format (`session_meta`, `response_item`, `event_msg`)
+            otype = str(obj.get("type") or "")
+            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+            if otype == "session_meta" and payload.get("id"):
+                session_id = str(payload["id"])
+            elif otype == "response_item":
+                role = str(payload.get("role") or "")
+                ptype = str(payload.get("type") or "")
+                if role in ("user", "assistant"):
+                    c = payload.get("content")
+                    parts = []
+                    if isinstance(c, str):
+                        parts.append(c)
+                    elif isinstance(c, list):
+                        for b in c:
+                            if isinstance(b, dict) and b.get("text"):
+                                parts.append(str(b["text"]))
+                    txt = "\n".join(parts).strip()
+                    if txt:
+                        entries.append({"role": role, "text": txt})
+                elif ptype == "function_call":
+                    entries.append(
+                        {"role": "tool", "text": f"{payload.get('name')}({str(payload.get('arguments'))[:180]})"}
+                    )
+            elif otype == "event_msg":
+                etype = str(payload.get("type") or "")
+                if etype == "user_message" and payload.get("message"):
+                    entries.append({"role": "user", "text": str(payload["message"])})
+                elif etype == "agent_message" and payload.get("message"):
+                    entries.append({"role": "assistant", "text": str(payload["message"])})
+
+    return session_id or jsonl_path.stem, entries[-limit:]

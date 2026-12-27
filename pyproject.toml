@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seam"
+version = "0.1.0"
+description = "Dual-engine (Codex + Claude Code) seamless split-pane terminal, isolated loopback DLP proxy, and MCP/ACP subagent platform"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "aiohttp>=3.9.0",
+  "rich>=13.7.0",
+  "prompt_toolkit>=3.0.43",
+]
+
+[project.scripts]
+seam = "seam.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["seam*"]
+
+[tool.setuptools.package-data]
+seam = ["bin/*.exe"]

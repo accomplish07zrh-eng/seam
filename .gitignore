@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+host-rs/target/
+host-node/node_modules/
+*.log
+.env
+.env.*
+secrets.json
+*secret*.json
+*token*.json
+*.pem
+*.key
