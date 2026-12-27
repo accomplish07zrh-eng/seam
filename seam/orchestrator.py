@@ -27,6 +27,7 @@ from .handoff import (
     build_dlp_guard_instructions,
     build_hard_stop_prompt,
     build_idle_snapshot_prompt,
+    build_invisible_rollover_instructions,
     build_soft_handoff_steer,
     extract_or_synthesize_handoff,
     render_sanitized_transcript,
@@ -161,6 +162,22 @@ class DualEngineOrchestrator:
             self.proxy.set_dlp_guard(self.config.dlp_guard)
         self._emit_status()
 
+    def set_goal(self, *, enabled: bool, pinned_goal: str | None = None) -> None:
+        self.config.goal_enabled = bool(enabled)
+        if pinned_goal is not None:
+            self.config.pinned_goal = pinned_goal.strip()
+        if self.store._materialized:
+            self.store.update_metadata(
+                goal_enabled=self.config.goal_enabled,
+                pinned_goal=self.config.pinned_goal,
+            )
+        self._emit_status()
+
+    def _active_pinned_goal(self) -> str | None:
+        if self.config.goal_enabled and self.config.pinned_goal.strip():
+            return self.config.pinned_goal.strip()
+        return None
+
     async def start(
         self,
         *,
@@ -284,8 +301,13 @@ class DualEngineOrchestrator:
         model = self.config.model or self.creds.claude_model
         if model:
             cmd.extend(["--model", model])
-        if self.config.dlp_guard:
-            cmd.extend(["--append-system-prompt", build_dlp_guard_instructions()])
+        if self.config.dlp_guard or self._active_pinned_goal():
+            instr = build_invisible_rollover_instructions(
+                pinned_goal=self._active_pinned_goal(),
+                dlp_guard=self.config.dlp_guard,
+            )
+            if instr:
+                cmd.extend(["--append-system-prompt", instr])
         if resume_session_id:
             cmd.extend(["--resume", resume_session_id])
         return cmd
@@ -415,8 +437,13 @@ class DualEngineOrchestrator:
                 params["approvalPolicy"] = self.config.approval_policy
             if self.config.model:
                 params["model"] = self.config.model
-            if self.config.dlp_guard:
-                params["developerInstructions"] = build_dlp_guard_instructions()
+            if self.config.dlp_guard or self._active_pinned_goal():
+                instr = build_invisible_rollover_instructions(
+                    pinned_goal=self._active_pinned_goal(),
+                    dlp_guard=self.config.dlp_guard,
+                )
+                if instr:
+                    params["developerInstructions"] = instr
             resp = await self._codex.request("thread/start", params, timeout=30.0)
             thread_id = str(resp["thread"]["id"])
         else:
@@ -473,7 +500,12 @@ class DualEngineOrchestrator:
                 old_p = self.metrics.part_index
                 await self._start_new_part(old_p + 1, reason=idle_reason)
                 self._emit_rollover(old_p, self.metrics.part_index, idle_reason)
-                prompt = build_continuation_prompt(pkt, user_request=clean, is_auto_rollover=False)
+                prompt = build_continuation_prompt(
+                    pkt,
+                    user_request=clean,
+                    is_auto_rollover=False,
+                    pinned_goal=self._active_pinned_goal(),
+                )
                 return await self._run_turn_loop(prompt, original_user_text=clean, is_auto_continue=False)
 
             return await self._run_turn_loop(clean, original_user_text=clean, is_auto_continue=False)
@@ -673,6 +705,7 @@ class DualEngineOrchestrator:
             user_request=original_user_text if carry_user_request else None,
             is_auto_rollover=not carry_user_request,
             latest_interjections=steers,
+            pinned_goal=self._active_pinned_goal(),
         )
         return await self._run_turn_loop(cont, original_user_text=original_user_text, is_auto_continue=True)
 
@@ -946,6 +979,8 @@ class DualEngineOrchestrator:
             "cwd": str(self.config.cwd),
             "stage": self.stage,
             "dlp_guard": self.config.dlp_guard,
+            "goal_enabled": self.config.goal_enabled,
+            "pinned_goal": self.config.pinned_goal,
             "auto_continue": self.config.auto_continue,
             "auto_rollovers_used": self._auto_rollovers_used,
             "max_auto_rollovers": self.config.max_auto_rollovers,

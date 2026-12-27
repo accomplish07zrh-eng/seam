@@ -75,6 +75,8 @@ class SeamSessionConfig:
     auto_continue: bool = True
     max_auto_rollovers: int = 5
     guard_two_turns: bool = False
+    goal_enabled: bool = False
+    pinned_goal: str = ""
     disable_auto_compact: bool = True
     dlp_guard: bool = True
     notify_on_complete: bool = True

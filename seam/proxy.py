@@ -37,6 +37,7 @@ from .redact import redact_api_payload, redact_text
 TelemetryCallback = Callable[["ProxyTelemetrySnapshot"], None]
 ErrorCallback = Callable[[int, str, str | None], None]
 RedactCallback = Callable[[list[str]], None]
+ModelObservedCallback = Callable[[str | None, str | None], None]
 
 _HOP_BY_HOP = {
     "connection",
@@ -65,6 +66,8 @@ class ProxyTelemetrySnapshot:
     recent_redacted_rules: list[str] = field(default_factory=list)
     in_flight: int = 0
     last_response_has_tool_call: bool = False
+    active_model: str | None = None
+    active_effort: str | None = None
     ws_connected: bool = False
     last_status_code: int = 0
     last_error: str | None = None
@@ -91,6 +94,8 @@ class ProxyTelemetrySnapshot:
             "recent_redacted_rules": list(self.recent_redacted_rules),
             "in_flight": self.in_flight,
             "last_response_has_tool_call": self.last_response_has_tool_call,
+            "active_model": self.active_model,
+            "active_effort": self.active_effort,
             "ws_connected": self.ws_connected,
             "last_status_code": self.last_status_code,
             "last_error": self.last_error,
@@ -110,12 +115,14 @@ class SeamLoopbackProxy:
         on_telemetry: TelemetryCallback | None = None,
         on_upstream_error: ErrorCallback | None = None,
         on_redact: RedactCallback | None = None,
+        on_model_observed: ModelObservedCallback | None = None,
     ) -> None:
         self.creds = creds
         self.dlp_guard = dlp_guard
         self.on_telemetry = on_telemetry
         self.on_upstream_error = on_upstream_error
         self.on_redact = on_redact
+        self.on_model_observed = on_model_observed
 
         self.telemetry = ProxyTelemetrySnapshot()
         self.port: int = 0
@@ -129,10 +136,54 @@ class SeamLoopbackProxy:
         return f"http://127.0.0.1:{self.port}"
 
     def reset_part_telemetry(self) -> None:
-        """Reset per-Part counters cleanly when rolling over to Part N+1."""
+        """Reset per-Part counters cleanly when rolling over to Part N+1 (preserving observed model/effort!)."""
         ws = self.telemetry.ws_connected
-        self.telemetry = ProxyTelemetrySnapshot(ws_connected=ws, last_activity_ts=time.time())
+        am = self.telemetry.active_model
+        ae = self.telemetry.active_effort
+        self.telemetry = ProxyTelemetrySnapshot(
+            ws_connected=ws,
+            active_model=am,
+            active_effort=ae,
+            last_activity_ts=time.time(),
+        )
         self._emit_telemetry()
+
+    def _observe_request_model_and_effort(self, payload: dict[str, Any], path: str = "") -> None:
+        """Sniff live model & reasoning effort from main inference requests (ignoring tiny background helper calls)."""
+        if not isinstance(payload, dict):
+            return
+        # Skip Claude Code lightweight helper micro-calls (title/haiku summaries without tools and tiny max_tokens)
+        is_anthropic = "/messages" in path or ("messages" in payload and "input" not in payload)
+        if is_anthropic:
+            has_tools = bool(payload.get("tools"))
+            max_tok = int(payload.get("max_tokens") or 0)
+            if not has_tools and 0 < max_tok <= 1024:
+                return
+
+        model = payload.get("model")
+        model_str = str(model).strip() if isinstance(model, str) and model.strip() else None
+        effort_str: str | None = None
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort"):
+            effort_str = str(reasoning["effort"]).strip()
+        out_cfg = payload.get("output_config")
+        if not effort_str and isinstance(out_cfg, dict) and out_cfg.get("effort"):
+            effort_str = str(out_cfg["effort"]).strip()
+
+        changed = False
+        if model_str and model_str != self.telemetry.active_model:
+            self.telemetry.active_model = model_str
+            changed = True
+        if effort_str and effort_str != self.telemetry.active_effort:
+            self.telemetry.active_effort = effort_str
+            changed = True
+        if changed:
+            self._emit_telemetry()
+            if self.on_model_observed:
+                try:
+                    self.on_model_observed(self.telemetry.active_model, self.telemetry.active_effort)
+                except Exception:
+                    pass
 
     def set_dlp_guard(self, enabled: bool) -> None:
         self.dlp_guard = bool(enabled)
@@ -262,8 +313,8 @@ class SeamLoopbackProxy:
     def _maybe_scrub_json_bytes(
         self, raw_body: bytes, path: str, content_encoding: str = ""
     ) -> tuple[bytes, bool]:
-        """Handle both aiohttp-decoded and raw gzip/deflate JSON bodies and scrub outbound secrets."""
-        if not self.dlp_guard or not raw_body:
+        """Handle both aiohttp-decoded and raw gzip/deflate JSON bodies, sniff model/effort, and scrub outbound secrets."""
+        if not raw_body:
             return raw_body, False
         if not any(seg in path for seg in ("/responses", "/messages")):
             return raw_body, False
@@ -287,6 +338,9 @@ class SeamLoopbackProxy:
             return raw_body, False
         if not isinstance(payload, dict):
             return raw_body, False
+        self._observe_request_model_and_effort(payload, path)
+        if not self.dlp_guard:
+            return decoded_bytes, True
         cleaned, hits = redact_api_payload(payload)
         if not hits:
             return decoded_bytes, True
@@ -295,13 +349,16 @@ class SeamLoopbackProxy:
         return scrubbed_bytes, True
 
     def _maybe_scrub_ws_text(self, text: str) -> str:
-        if not self.dlp_guard or not text:
+        if not text:
             return text
         try:
             payload = json.loads(text)
         except Exception:
             return text
         if not isinstance(payload, dict):
+            return text
+        self._observe_request_model_and_effort(payload, "/v1/responses")
+        if not self.dlp_guard:
             return text
         cleaned, hits = redact_api_payload(payload)
         if not hits:

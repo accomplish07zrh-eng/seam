@@ -99,12 +99,95 @@ def build_hard_stop_prompt(reason: str) -> str:
     )
 
 
+def build_invisible_rollover_instructions(
+    packet: HandoffPacket | None = None,
+    *,
+    pinned_goal: str | None = None,
+    dlp_guard: bool = True,
+) -> str:
+    """Compose invisible developer/system instructions carrying DLP hygiene, optional pinned Goal, and full handoff XML.
+
+    Because the full `<handoff_packet>` lives here instead of the visible chat prompt, the left native
+    Codex / Claude Code UI stays 100% clean with zero ugly XML walls!
+    """
+    sections: list[str] = []
+    if dlp_guard:
+        sections.append(build_dlp_guard_instructions())
+
+    if pinned_goal and pinned_goal.strip():
+        g_clean, _ = redact_secrets(pinned_goal.strip())
+        sections.append(
+            "<pinned_goal>\n"
+            f"{g_clean}\n"
+            "这是用户在本会话锚定的总目标：跨多段推进时始终以此目标为北极星，不得漂移跑偏；"
+            "除非用户明确改口，所有改动与验证均服务于此目标。\n"
+            "</pinned_goal>"
+        )
+
+    if packet is not None:
+        rules = [
+            "- 上方 <handoff_packet> 是上一段 AI 的最新内存交接，不要去读仓库里过时的 HANDOFF.md。",
+            "- 读取代码时基于 <anchors> 精准按行号切片，避免整文件重复盲读。",
+            "- 严格遵守 <ruled_out> 中的约束，不要重复踩已排除的坑。",
+        ]
+        if packet.transcript_path:
+            rules.append(
+                f"- 如需查阅上一段更详细的命令输出或排查细节，可按需读取脱敏轨迹：`{packet.transcript_path}`。"
+            )
+        rules.append("- 直接从 <next_actions> 推进直至验证真实通过。")
+        sections.append(
+            f"<seam_rollover_context from_part=\"{packet.part_index}\" status=\"{packet.status}\">\n"
+            f"{packet.raw_xml}\n"
+            "<continuation_rules>\n"
+            + "\n".join(rules)
+            + "\n</continuation_rules>\n"
+            "</seam_rollover_context>"
+        )
+
+    return "\n\n".join(sections)
+
+
+def build_visible_continuation_phrase(
+    packet: HandoffPacket,
+    *,
+    pinned_goal: str | None = None,
+) -> str:
+    """Distill a single concise, natural visible opening line from the closing Part AI's own handoff card."""
+    next_raw = (packet.next_actions or "").strip()
+    first_step = ""
+    for line in next_raw.splitlines():
+        s = re.sub(r"^\s*(?:\d+[\.\)）、]|[-*•])\s*", "", line).strip()
+        if s and not s.startswith(("上段末段摘要", "1. 检查当前工作区")):
+            first_step = s
+            break
+    if first_step:
+        first_step = first_step.rstrip("。.;；")[:110]
+        if pinned_goal and pinned_goal.strip():
+            g_short = pinned_goal.strip().rstrip("。.;；")[:48]
+            return f"继续围绕「{g_short}」推进，紧接着处理：{first_step}。"
+        return f"承接上段进度，继续：{first_step}。"
+    if pinned_goal and pinned_goal.strip():
+        g_short = pinned_goal.strip().rstrip("。.;；")[:72]
+        return f"继续推进当前目标「{g_short}」，完成剩余改动并验证通过。"
+    return "承接上段最新状态，继续完成剩余任务并验证通过。"
+
+
+def build_second_turn_closing_prompt(reason: str, *, pinned_goal: str | None = None) -> str:
+    """Natural 2nd user turn sent inside Part N when auto-rolling at user_turns==1 so Pirten marks Part N qualified."""
+    goal_hint = f"（围绕目标「{pinned_goal.strip()[:48]}」）" if pinned_goal and pinned_goal.strip() else ""
+    return (
+        f"本段已接近换段水位（{reason}），请先完成当前最小原子收尾与局部检查{goal_hint}，"
+        "并在回复末尾用精炼的 <handoff_packet> 总结已改文件、验证结论和下一步精确动作，方便无缝切入下一段。"
+    )
+
+
 def build_continuation_prompt(
     packet: HandoffPacket,
     *,
     user_request: str | None = None,
     is_auto_rollover: bool = False,
     latest_interjections: list[str] | None = None,
+    pinned_goal: str | None = None,
 ) -> str:
     opening = (
         f"请承接下方 Part {packet.part_index} 的最新工程状态（状态: {packet.status}），直接从 <next_actions> 继续完成当前任务。"
@@ -122,7 +205,11 @@ def build_continuation_prompt(
         )
     rules.append("- 持续推进直至当前阶段任务与验收检查真实通过，再汇报结果。")
 
-    parts = [opening, "", packet.raw_xml, "", "<continuation_rules>", *rules, "</continuation_rules>"]
+    parts = [opening, ""]
+    if pinned_goal and pinned_goal.strip():
+        g_clean, _ = redact_secrets(pinned_goal.strip())
+        parts.extend(["<pinned_goal>", g_clean, "</pinned_goal>", ""])
+    parts.extend([packet.raw_xml, "", "<continuation_rules>", *rules, "</continuation_rules>"])
     if packet.transcript_path:
         parts.extend(["", f'<prior_session_transcript part="{packet.part_index}" path="{packet.transcript_path}" />'])
     if latest_interjections:

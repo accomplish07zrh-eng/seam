@@ -1,23 +1,18 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.1) — Live Dual-Native Split-Screen Launcher & Clickable Vertical Control Dock.
+ * seam-host-node (v0.1.3) — Master-Grade Dual-Native Split Host & 4-Layer Progressive Vertical Dock.
  *
- * Screen 1 (Dual-Native Split):
- *   Left 50%: REAL official `codex.exe` TUI running live inside ConPTY + @xterm/headless
- *   Divider : Crisp full-height vertical line `│`
- *   Right 50%: REAL official `claude.exe` TUI running live inside ConPTY + @xterm/headless
- *   Clicking either side (or pressing 1/2 or ←/→+Enter) adopts THAT ALREADY-RUNNING native CLI
- *   in-place (zero restart lag!) and unfolds the Right Vertical Control Dock!
- *
- * Screen 2 (Workspace):
- *   Left ~78%: 100% Native Official Codex or Claude Code TUI (zero-translation key forwarding)
- *   Right ~22%: Full Mouse-Clickable Vertical Control Dock:
- *     - Live gauges (calls / context / cache / WS)
- *     - Clickable `[-]` / `[+]` tuners for consecutive auto-rollovers & rollover call threshold
- *     - Clickable toggles for live DLP shield, model, reasoning effort
- *     - Clickable action buttons: [立即换段], [新会话], [切引擎], [清理空]
- *     - Inline scrollable & clickable Past Sessions list (titles + click to switch + `[×]` to delete)
- *     - Collapsible to a 2-col right edge tab `[«]` with 1 click!
+ * Craft highlights:
+ * - Zero-flash double-buffered rollover (`seamless_swap`): keeps old Part visible while staging
+ *   Part N+1 in the background, snapshots colored ANSI scrollback + crisp 1-line divider, and swaps
+ *   atomically in a single 60 FPS frame. Scrolling up smoothly traverses Part N+1 -> Part N -> Part N-1
+ *   (and persists across terminal restarts via `scrollback.ansi`).
+ * - 4-layer progressive-disclosure right sidebar:
+ *     1) Vitals (status, cache%, calls & context bars)
+ *     2) Dynamic "接续实况" card (anytime [🎯Goal] ⇄ [🌊自由] pill, live continuation phrase,
+ *        full handoff inspector modal, DLP badge, context-highlighted [↻ 立即换段])
+ *     3) Collapsible `⚙ 调节` drawer (1-line summary by default; click to unfold tuners & model/effort)
+ *     4) Inline scrollable Past Sessions with 0ms optimistic delete + 8s [↩ 撤销] bar!
  */
 
 import net from "node:net";
@@ -26,7 +21,7 @@ import xtermPkg from "@xterm/headless";
 
 const { Terminal } = xtermPkg;
 
-// --- ANSI Palette ---
+// --- Calm Master Palette ---
 const RST = "\x1b[0m";
 const BOLD = "\x1b[1m";
 const FG_CYAN = "\x1b[38;2;92;225;230m";
@@ -36,11 +31,14 @@ const FG_YELLOW = "\x1b[38;2;242;204;96m";
 const FG_RED = "\x1b[38;2;255;123;114m";
 const FG_GRAY = "\x1b[38;2;186;194;210m";
 const FG_DARK = "\x1b[38;2;112;120;138m";
-const FG_BORDER = "\x1b[38;2;64;72;90m";
+const FG_BORDER = "\x1b[38;2;60;68;86m";
 const FG_WHITE = "\x1b[38;2;242;246;255m";
 const BG_BTN = "\x1b[48;2;36;42;56m";
-const BG_BTN_ON = "\x1b[48;2;28;76;56m";
-const BG_BTN_OFF = "\x1b[48;2;78;56;28m";
+const BG_BTN_ACCENT = "\x1b[48;2;28;82;96m";
+const BG_BTN_ON = "\x1b[48;2;28;74;54m";
+const BG_BTN_OFF = "\x1b[48;2;76;56;30m";
+const BG_BTN_GOAL = "\x1b[48;2;64;46;104m";
+const BG_UNDO = "\x1b[48;2;58;46;24m";
 const BG_SEL_CODEX = "\x1b[48;2;30;88;104m\x1b[38;2;245;252;255m";
 const BG_SEL_CLAUDE = "\x1b[48;2;116;68;44m\x1b[38;2;255;248;242m";
 const BG_MODAL = "\x1b[48;2;18;22;30m";
@@ -150,9 +148,7 @@ function createPtyInstance(spec, cols, rows, onDataDirty, onExitCb) {
   });
   const inst = { engine: spec.engine, proc, xterm, cols: safeCols, rows: safeRows, alive: true };
   proc.onData((data) => {
-    if (inst.alive) {
-      xterm.write(data, onDataDirty);
-    }
+    if (inst.alive) xterm.write(data, onDataDirty);
   });
   proc.onExit(({ exitCode }) => {
     inst.alive = false;
@@ -199,16 +195,17 @@ function disposePtyInstance(inst) {
 const state = {
   mode: "launcher", // "launcher" | "workspace"
   cwd: process.cwd(),
-  selectedSide: 0, // 0 = Codex, 1 = Claude
+  selectedSide: 0,
 
-  // Live dual-native launcher PTYs (0 API calls!)
   dualCodex: null,
   dualClaude: null,
   dualCodexSpec: null,
   dualClaudeSpec: null,
 
-  // Active workspace PTY
   activePty: null,
+  stagingPty: null,
+  stagingTimer: null,
+  archivedScrollback: [], // Colored ANSI history from prior Parts & restarts!
   scrollOffset: 0,
 
   hud: {
@@ -216,6 +213,7 @@ const state = {
     session_id: "",
     title: "新会话",
     part_index: 1,
+    part_user_turns: 0,
     stage: "idle",
     api_calls: 0,
     soft_calls: 85,
@@ -223,6 +221,7 @@ const state = {
     soft_tokens: 215000,
     cache_pct: null,
     auto_enabled: true,
+    guard_two_turns: true,
     auto_used: 0,
     auto_max: 5,
     dlp_guard: true,
@@ -230,18 +229,23 @@ const state = {
     ws_connected: false,
     model: "gpt-6.3-astra",
     effort: "xhigh",
+    goal_enabled: false,
+    pinned_goal: "",
+    last_rollover_summary: null,
+    undo_deleted: null,
     parts_chain: [],
     recent_sessions: [],
     notice: "",
     elapsed_sec: 0,
   },
   showSidebar: true,
+  tunersExpanded: false, // Progressive disclosure: collapsed by default!
   sidebarSessionsScroll: 0,
   cmdBarActive: false,
   cmdBarText: "",
-  clickZones: [], // [{ row, x1, x2, onClick }] rebuilt each sidebar render!
+  clickZones: [],
 
-  modal: "none", // "none" | "sessions" | "parts"
+  modal: "none", // "none" | "sessions" | "parts" | "handoff"
   modalFilter: "",
   modalCursor: 0,
   modalAllEngines: true,
@@ -280,18 +284,24 @@ function getLayout() {
     const halfR = cols - 1 - halfL;
     return { cols, rows, halfL, halfR, bodyRows: Math.max(8, rows - 2), leftW: cols, sideW: 0 };
   }
-  if (!state.showSidebar) {
-    // Collapsed 3-column right edge tab (`│« `) so user can re-expand with 1 click!
+  if (!state.showSidebar || cols < 76) {
     return { cols, rows, leftW: Math.max(30, cols - 3), sideW: 3, collapsed: true };
   }
-  if (cols < 72) {
-    return { cols, rows, leftW: cols, sideW: 0, collapsed: false };
+  const sideW = cols >= 136 ? 32 : 30;
+  return { cols, rows, leftW: Math.max(38, cols - sideW), sideW, collapsed: false };
+}
+
+function clearStaging() {
+  if (state.stagingTimer) {
+    clearInterval(state.stagingTimer);
+    state.stagingTimer = null;
   }
-  const sideW = cols >= 136 ? 32 : 29;
-  return { cols, rows, leftW: Math.max(36, cols - sideW), sideW, collapsed: false };
+  disposePtyInstance(state.stagingPty);
+  state.stagingPty = null;
 }
 
 function killAllPtys() {
+  clearStaging();
   disposePtyInstance(state.dualCodex);
   disposePtyInstance(state.dualClaude);
   disposePtyInstance(state.activePty);
@@ -301,8 +311,49 @@ function killAllPtys() {
   state.scrollOffset = 0;
 }
 
+// --- Snapshot Colored ANSI Lines from an Active xterm for Cross-Part Scrollback Continuity ---
+function snapshotXtermAnsiLines(inst, maxLines = 180) {
+  if (!inst || !inst.xterm) return [];
+  const buf = inst.xterm.buffer.active;
+  const total = buf.length;
+  const cell = buf.getNullCell();
+  const out = [];
+  const start = Math.max(0, total - maxLines);
+  for (let y = start; y < total; y++) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    const plain = line.translateToString(true);
+    out.push({ plain, ansi: renderXtermRow(buf, y, inst.cols, cell) });
+  }
+  while (out.length > 0 && !out[out.length - 1].plain.trim()) {
+    out.pop();
+  }
+  return out.map((x) => x.ansi);
+}
+
+function buildDividerAnsiLine(label, width) {
+  const txt = ` ${label || "上下文已刷新"} `;
+  const tw = strWidth(txt);
+  const side = Math.max(2, Math.floor((Math.max(10, width) - tw) / 2));
+  const right = Math.max(2, Math.max(10, width) - tw - side);
+  return FG_BORDER + "─".repeat(side) + FG_CYAN + txt + FG_BORDER + "─".repeat(right) + RST;
+}
+
+function archiveActiveScreen(dividerLabel) {
+  if (!state.activePty) return;
+  const snapped = snapshotXtermAnsiLines(state.activePty, 180);
+  if (snapped.length === 0) return;
+  if (dividerLabel) {
+    snapped.push(buildDividerAnsiLine(dividerLabel, state.activePty.cols));
+  }
+  state.archivedScrollback = state.archivedScrollback.concat(snapped).slice(-600);
+  sendEvent({ type: "save_scrollback", lines: snapped });
+}
+
 function startDualNativeLauncher(cmd) {
+  if (state.activePty) archiveActiveScreen("");
   killAllPtys();
+  state.archivedScrollback = [];
   state.mode = "launcher";
   state.cwd = cmd.cwd || process.cwd();
   state.dualCodexSpec = cmd.codex || null;
@@ -322,7 +373,7 @@ function startDualNativeLauncher(cmd) {
         null
       );
     } catch (e) {
-      setToast(`启动 Codex 预览失败: ${e?.message || e}`, 5);
+      setToast(`启动 Codex 失败: ${e?.message || e}`, 5);
     }
   }
   if (state.dualClaudeSpec) {
@@ -335,7 +386,7 @@ function startDualNativeLauncher(cmd) {
         null
       );
     } catch (e) {
-      setToast(`启动 Claude 预览失败: ${e?.message || e}`, 5);
+      setToast(`启动 Claude 失败: ${e?.message || e}`, 5);
     }
   }
   state.dirty = true;
@@ -349,7 +400,6 @@ function adoptDualEngine(engine) {
   state.dualClaude = null;
 
   if (!chosen || !chosen.alive) {
-    // Fallback: ask Python to spawn cleanly
     sendEvent({ type: "select_engine", engine, resume_session_id: null });
     return;
   }
@@ -361,9 +411,9 @@ function adoptDualEngine(engine) {
   state.cmdBarActive = false;
   state.scrollOffset = 0;
 
-  // Wire workspace exit handler cleanly
   chosen.proc.onExit(({ exitCode }) => {
     if (state.activePty === chosen) {
+      archiveActiveScreen("");
       state.activePty = null;
       sendEvent({ type: "pty_exited", exit_code: exitCode ?? 0 });
     }
@@ -375,14 +425,89 @@ function adoptDualEngine(engine) {
   state.dirty = true;
 }
 
+function wireWorkspaceExit(inst) {
+  inst.proc.onExit(({ exitCode }) => {
+    if (state.activePty === inst) {
+      archiveActiveScreen("");
+      state.activePty = null;
+      sendEvent({ type: "pty_exited", exit_code: exitCode ?? 0 });
+    }
+  });
+}
+
 function spawnWorkspacePty(cmd) {
+  const { rows, leftW } = getLayout();
+
+  // Zero-Flash Double-Buffered Rollover! Keep old Part visible until Part N+1 renders real output!
+  if (cmd.seamless_swap && state.activePty && state.activePty.alive) {
+    clearStaging();
+    try {
+      const staged = createPtyInstance(
+        cmd,
+        leftW,
+        rows,
+        () => {
+          // Only mark dirty once promoted
+          if (state.activePty === staged) state.dirty = true;
+        },
+        null
+      );
+      state.stagingPty = staged;
+      let elapsed = 0;
+      const finishSwap = () => {
+        if (state.stagingTimer) {
+          clearInterval(state.stagingTimer);
+          state.stagingTimer = null;
+        }
+        if (state.stagingPty !== staged) return;
+        state.stagingPty = null;
+        archiveActiveScreen(cmd.divider_label || `Part ${cmd.part_index}`);
+        const old = state.activePty;
+        state.activePty = staged;
+        wireWorkspaceExit(staged);
+        disposePtyInstance(old);
+        state.hud.engine = cmd.engine;
+        state.hud.session_id = cmd.session_id;
+        state.hud.part_index = cmd.part_index;
+        state.scrollOffset = 0;
+        state.dirty = true;
+      };
+
+      state.stagingTimer = setInterval(() => {
+        elapsed += 120;
+        if (!staged.alive) {
+          finishSwap();
+          return;
+        }
+        const b = staged.xterm.buffer.active;
+        let nonEmpty = 0;
+        let hasPrompt = false;
+        for (let y = 0; y < staged.rows; y++) {
+          const t = (b.getLine(b.viewportY + y)?.translateToString(true) || "").trim();
+          if (t) {
+            nonEmpty += 1;
+            if (t.includes("›") || t.includes("❯") || t.includes("OpenAI Codex") || t.includes("Claude Code")) {
+              hasPrompt = true;
+            }
+          }
+        }
+        if ((hasPrompt && nonEmpty >= 2 && elapsed >= 600) || elapsed >= 4500) {
+          finishSwap();
+        }
+      }, 120);
+      return;
+    } catch (err) {
+      setToast(`后台预热新段失败: ${err?.message || err}`, 6);
+    }
+  }
+
+  // Standard direct workspace spawn (session switch / resume / new session)
   killAllPtys();
   state.mode = "workspace";
   state.modal = "none";
   state.cmdBarActive = false;
   state.scrollOffset = 0;
 
-  const { rows, leftW } = getLayout();
   try {
     const inst = createPtyInstance(
       cmd,
@@ -391,6 +516,7 @@ function spawnWorkspacePty(cmd) {
       () => { state.dirty = true; },
       (exitedInst, code) => {
         if (state.activePty === exitedInst) {
+          archiveActiveScreen("");
           state.activePty = null;
           sendEvent({ type: "pty_exited", exit_code: code });
         }
@@ -401,40 +527,6 @@ function spawnWorkspacePty(cmd) {
     state.hud.session_id = cmd.session_id;
     state.hud.part_index = cmd.part_index;
     state.dirty = true;
-
-    if (cmd.initial_input && String(cmd.initial_input).trim()) {
-      // Prompt-ready detection + Bracketed Paste injection (fallback when CLI positional prompt isn't used)
-      const txt = String(cmd.initial_input);
-      let waited = 0;
-      const pollReady = setInterval(() => {
-        waited += 150;
-        if (state.activePty !== inst || !inst.alive) {
-          clearInterval(pollReady);
-          return;
-        }
-        let screenTxt = "";
-        const b = inst.xterm.buffer.active;
-        for (let y = 0; y < inst.rows; y++) {
-          screenTxt += (b.getLine(b.viewportY + y)?.translateToString(true) || "") + "\n";
-        }
-        const ready =
-          screenTxt.includes("›") ||
-          screenTxt.includes("❯") ||
-          screenTxt.includes("Ask Codex") ||
-          waited >= 10000;
-        if (ready) {
-          clearInterval(pollReady);
-          setTimeout(() => {
-            if (state.activePty === inst && inst.alive) {
-              inst.proc.write("\x1b[200~" + txt + "\x1b[201~");
-              setTimeout(() => {
-                if (state.activePty === inst && inst.alive) inst.proc.write("\r");
-              }, 250);
-            }
-          }, 300);
-        }
-      }, 150);
-    }
   } catch (err) {
     setToast(`启动原生终端失败: ${err?.message || err}`, 6);
   }
@@ -445,8 +537,9 @@ function handleResize() {
   if (state.mode === "launcher") {
     resizePtyInstance(state.dualCodex, lay.halfL, lay.bodyRows);
     resizePtyInstance(state.dualClaude, lay.halfR, lay.bodyRows);
-  } else if (state.activePty) {
+  } else {
     resizePtyInstance(state.activePty, lay.leftW, lay.rows);
+    resizePtyInstance(state.stagingPty, lay.leftW, lay.rows);
   }
   state.dirty = true;
 }
@@ -456,9 +549,9 @@ function handleHostCommand(cmd) {
     case "spawn_dual_launcher":
       startDualNativeLauncher(cmd);
       break;
-    case "launcher_data":
-      // Backwards-compat fallback if launcher_data ever arrives
-      state.cwd = cmd.cwd || state.cwd;
+    case "load_scrollback":
+      state.archivedScrollback = Array.isArray(cmd.lines) ? cmd.lines.slice(-600) : [];
+      state.scrollOffset = 0;
       state.dirty = true;
       break;
     case "spawn_pty":
@@ -467,6 +560,15 @@ function handleHostCommand(cmd) {
     case "send_pty_input":
       if (state.activePty && state.activePty.alive && cmd.text) {
         state.activePty.proc.write(String(cmd.text));
+      }
+      break;
+    case "submit_pty_prompt":
+      if (state.activePty && state.activePty.alive && cmd.text) {
+        const inst = state.activePty;
+        inst.proc.write("\x1b[200~" + String(cmd.text) + "\x1b[201~");
+        setTimeout(() => {
+          if (state.activePty === inst && inst.alive) inst.proc.write("\r");
+        }, 220);
       }
       break;
     case "hud_update":
@@ -558,23 +660,21 @@ function renderXtermRow(buf, y, width, reusableCell) {
   return out + RST;
 }
 
-// --- Screen 1: LIVE Dual-Native Split Screen (Left: Real Codex | Vertical Divider | Right: Real Claude Code) ---
+// --- Screen 1: LIVE Dual-Native Split Screen ---
 function renderDualNativeLauncher(lay) {
   const { cols, rows, halfL, halfR, bodyRows } = lay;
   const out = [];
 
-  // Row 1: Ultra-clean interactive engine header bar
   const codexFocus = state.selectedSide === 0;
   const claudeFocus = state.selectedSide === 1;
   const leftHdr = codexFocus
-    ? BOLD + BG_SEL_CODEX + padWidth(" ▸ CODEX（点此或按 1/Enter 进入）", halfL) + RST
+    ? BOLD + BG_SEL_CODEX + padWidth(" ▸ CODEX（点左屏或按 1/Enter 进入）", halfL) + RST
     : BG_TOP_BAR + FG_GRAY + padWidth("   CODEX  [点左屏或按 1]", halfL) + RST;
   const rightHdr = claudeFocus
-    ? BOLD + BG_SEL_CLAUDE + padWidth(" ▸ CLAUDE CODE（点此或按 2/Enter 进入）", halfR) + RST
+    ? BOLD + BG_SEL_CLAUDE + padWidth(" ▸ CLAUDE CODE（点右屏或按 2/Enter 进入）", halfR) + RST
     : BG_TOP_BAR + FG_GRAY + padWidth("   CLAUDE CODE  [点右屏或按 2]", halfR) + RST;
   out.push(`\x1b[1;1H` + leftHdr + FG_BORDER + "│" + RST + rightHdr);
 
-  // Rows 2 .. rows-1: REAL LIVE ConPTY screens side by side!
   const cBuf = state.dualCodex ? state.dualCodex.xterm.buffer.active : null;
   const ccBuf = state.dualClaude ? state.dualClaude.xterm.buffer.active : null;
   const cCell = cBuf ? cBuf.getNullCell() : null;
@@ -592,14 +692,13 @@ function renderDualNativeLauncher(lay) {
     out.push(`\x1b[${r + 2};1H` + leftRow + FG_BORDER + "│" + RST + rightRow);
   }
 
-  // Bottom 1-line calm status bar
   const histCount = state.allSessions.length;
   const footerTxt = state.toast
     ? FG_YELLOW + padWidth(" " + state.toast, cols) + RST
     : BG_TOP_BAR +
       FG_DARK +
       padWidth(
-        ` ✦ SEAM 独立隔离 · 直接点击左/右原生界面进入 · ←/→ 切选 · 1/2 速启 · F3 追溯过往会话(${histCount}) · Esc 退出`,
+        ` ✦ SEAM 100% 独立隔离 · 直接点击左/右原生界面进入 · ←/→ 切选 · 1/2 速启 · F3 追溯过往会话(${histCount}) · Esc 退出`,
         cols
       ) +
       RST;
@@ -607,12 +706,11 @@ function renderDualNativeLauncher(lay) {
   return out.join("");
 }
 
-// --- Screen 2: Clickable Right Vertical Control Dock ---
+// --- Screen 2: Master-Grade 4-Layer Progressive-Disclosure Right Vertical Dock ---
 function buildClickableSidebar(rows, sideW, leftW) {
   state.clickZones = [];
-  const xBase = leftW + 2; // 1-indexed terminal column right after the vertical divider `│`
+  const xBase = leftW + 2;
 
-  // Collapsed 3-col tab mode (`│« `)
   if (sideW <= 3) {
     const out = [];
     for (let r = 0; r < rows; r++) {
@@ -641,6 +739,7 @@ function buildClickableSidebar(rows, sideW, leftW) {
   const barW = Math.max(8, Math.min(18, innerW - 12));
   const callsPct = hud.soft_calls > 0 ? Math.min(100, Math.round((hud.api_calls * 100) / hud.soft_calls)) : 0;
   const tokPct = hud.soft_tokens > 0 ? Math.min(100, Math.round((hud.input_tokens * 100) / hud.soft_tokens)) : 0;
+  const nearRollover = Math.max(callsPct, tokPct) >= 85;
 
   const lines = [];
   const addZone = (row1, colOffset, width, onClick) => {
@@ -652,7 +751,6 @@ function buildClickableSidebar(rows, sideW, leftW) {
     });
   };
 
-  // Helper to compose a row out of clickable/plain segments: [{ text, style, onClick? }]
   const pushRow = (segments) => {
     const row1 = lines.length + 1;
     let rendered = "";
@@ -662,9 +760,7 @@ function buildClickableSidebar(rows, sideW, leftW) {
       if (rem <= 0) break;
       const t = truncWidth(seg.text, rem);
       const tw = strWidth(t);
-      if (seg.onClick && tw > 0) {
-        addZone(row1, col, tw, seg.onClick);
-      }
+      if (seg.onClick && tw > 0) addZone(row1, col, tw, seg.onClick);
       rendered += (seg.style || "") + t + RST;
       col += tw;
     }
@@ -676,17 +772,20 @@ function buildClickableSidebar(rows, sideW, leftW) {
     lines.push(FG_BORDER + "─".repeat(innerW) + RST);
   };
 
-  // Row 1: Brand + Clickable [大厅] & [»] collapse buttons
-  const leftTag = ` ✦ ${engBadge}`;
-  const rightBtnsW = 11; // " [大厅] [»]"
-  const gap1 = Math.max(1, innerW - strWidth(leftTag) - rightBtnsW);
+  // === TOP BAR: Engine · Part · WS   [大厅] [»] ===
+  const brandLeft = ` ✦ ${engBadge}·P${hud.part_index}`;
+  const wsSpan = hud.ws_connected ? "·WS" : "";
+  const rightBtnsW = 11;
+  const gapTop = Math.max(1, innerW - strWidth(brandLeft + wsSpan) - rightBtnsW);
   pushRow([
-    { text: leftTag, style: BOLD + accent },
-    { text: " ".repeat(gap1) },
+    { text: brandLeft, style: BOLD + accent },
+    { text: wsSpan, style: FG_GREEN },
+    { text: " ".repeat(gapTop) },
     {
       text: "[大厅]",
       style: BG_BTN + FG_GRAY,
       onClick: () => {
+        archiveActiveScreen("");
         killAllPtys();
         sendEvent({ type: "action", name: "back_launcher", arg: null });
       },
@@ -702,18 +801,21 @@ function buildClickableSidebar(rows, sideW, leftW) {
     },
   ]);
 
-  // Row 2: Status + Part + WS
+  // === LAYER ①: VITALS ===
   const stDot = hud.stage === "running" ? "●" : hud.stage === "rolling" ? "↻" : "○";
   const stColor = hud.stage === "running" ? FG_GREEN : hud.stage === "rolling" ? FG_YELLOW : FG_DARK;
-  const stText = hud.stage === "running" ? `运行 ${hud.elapsed_sec}s` : hud.stage === "rolling" ? "换段中" : "就绪";
+  const stText =
+    hud.stage === "running"
+      ? `运行 ${hud.elapsed_sec}s`
+      : hud.stage === "rolling"
+      ? "预热新段…"
+      : "就绪 · 原生";
+  const cacheStr = hud.cache_pct != null ? `缓存 ${hud.cache_pct}%` : `${shortModel(hud.model)}`;
   pushRow([
     { text: ` ${stDot} ${stText}  `, style: stColor },
-    { text: `P${hud.part_index}`, style: BOLD + accent },
-    { text: hud.ws_connected ? "  ●WS" : "  HTTP", style: hud.ws_connected ? FG_GREEN : FG_DARK },
-    { text: hud.cache_pct != null ? `  ${hud.cache_pct}%` : "", style: FG_GREEN },
+    { text: cacheStr, style: hud.cache_pct != null ? FG_GREEN : FG_DARK },
   ]);
 
-  // Row 3..4: Calls & Context Gauges
   pushRow([
     { text: " 轮次 ", style: FG_DARK },
     { text: padWidth(`${hud.api_calls}/${hud.soft_calls}`, 6), style: BOLD + gaugeColor(callsPct) },
@@ -721,109 +823,106 @@ function buildClickableSidebar(rows, sideW, leftW) {
   ]);
   pushRow([
     { text: " 文本 ", style: FG_DARK },
-    {
-      text: padWidth(`${Math.floor(hud.input_tokens / 1000)}K`, 6),
-      style: BOLD + gaugeColor(tokPct),
-    },
+    { text: padWidth(`${Math.floor(hud.input_tokens / 1000)}K`, 6), style: BOLD + gaugeColor(tokPct) },
     { text: renderBar(tokPct, barW), style: gaugeColor(tokPct) },
   ]);
   pushSep();
 
-  // --- Clickable Tuners (Direct Mouse Control!) ---
-  pushRow([{ text: " 快捷调节（直接点）", style: FG_DARK }]);
-
-  // Consecutive auto-rollover toggle + tuner [ON] [-] 0/5 [+]
+  // === LAYER ②: ↻ 接续实况（动态交接展示 + 随时可切 Goal/自由）===
+  const goalOn = Boolean(hud.goal_enabled);
   const autoOn = hud.auto_enabled !== false && hud.auto_max > 0;
+  const goalPill = goalOn ? "🎯Goal" : "🌊自由";
+  const rHdrLeft = ` ↻ 接续 ${hud.auto_used}/${hud.auto_max} `;
+  const rGap = Math.max(1, innerW - strWidth(rHdrLeft) - strWidth(goalPill) - 4);
   pushRow([
-    { text: " 续接 ", style: FG_GRAY },
+    { text: rHdrLeft, style: autoOn ? FG_GRAY : FG_DARK },
     {
-      text: autoOn ? "ON" : "停",
-      style: BOLD + (autoOn ? BG_BTN_ON + FG_GREEN : BG_BTN_OFF + FG_YELLOW),
-      onClick: () => sendEvent({ type: "action", name: "toggle_auto", arg: null }),
+      text: goalPill,
+      style: BOLD + (goalOn ? BG_BTN_GOAL + FG_WHITE : BG_BTN + FG_GRAY),
+      onClick: () => {
+        // Optimistic toggle!
+        state.hud.goal_enabled = !state.hud.goal_enabled;
+        sendEvent({ type: "action", name: "toggle_goal", arg: null });
+      },
     },
-    { text: " " },
+    { text: " ".repeat(rGap) },
     {
-      text: "[-]",
-      style: BOLD + BG_BTN + FG_CYAN,
-      onClick: () => sendEvent({ type: "action", name: "adjust_auto", arg: "-1" }),
-    },
-    { text: ` ${hud.auto_used}/${hud.auto_max} `, style: BOLD + FG_WHITE },
-    {
-      text: "[+]",
-      style: BOLD + BG_BTN + FG_CYAN,
-      onClick: () => sendEvent({ type: "action", name: "adjust_auto", arg: "1" }),
+      text: "[▸]",
+      style: FG_CYAN,
+      onClick: () => {
+        state.modal = "handoff";
+        state.dirty = true;
+      },
     },
   ]);
 
-  // Rollover calls watermark tuner [-] 85轮 [+]
-  pushRow([
-    { text: " 轮次水位 ", style: FG_GRAY },
-    {
-      text: "[-]",
-      style: BOLD + BG_BTN + FG_CYAN,
-      onClick: () => sendEvent({ type: "action", name: "adjust_calls", arg: "-5" }),
-    },
-    { text: ` ${hud.soft_calls}轮 `, style: BOLD + FG_WHITE },
-    {
-      text: "[+]",
-      style: BOLD + BG_BTN + FG_CYAN,
-      onClick: () => sendEvent({ type: "action", name: "adjust_calls", arg: "5" }),
-    },
-  ]);
-
-  // Rollover context token watermark tuner [-] 215K [+]
-  pushRow([
-    { text: " 文本水位 ", style: FG_GRAY },
-    {
-      text: "[-]",
-      style: BOLD + BG_BTN + FG_CYAN,
-      onClick: () => sendEvent({ type: "action", name: "adjust_tokens", arg: "-15000" }),
-    },
-    { text: ` ${Math.floor(hud.soft_tokens / 1000)}K `, style: BOLD + FG_WHITE },
-    {
-      text: "[+]",
-      style: BOLD + BG_BTN + FG_CYAN,
-      onClick: () => sendEvent({ type: "action", name: "adjust_tokens", arg: "15000" }),
-    },
-  ]);
-
-  // Live DLP Redaction Toggle
-  pushRow([
-    { text: " 实时脱敏 ", style: FG_GRAY },
-    {
-      text: hud.dlp_guard ? " ● ON  " : " ○ OFF ",
-      style: BOLD + (hud.dlp_guard ? BG_BTN_ON + FG_GREEN : BG_BTN_OFF + FG_YELLOW),
-      onClick: () => sendEvent({ type: "action", name: "toggle_dlp", arg: null }),
-    },
-    { text: ` 洗${hud.redacted_hits}处`, style: hud.redacted_hits > 0 ? FG_CYAN : FG_DARK },
-  ]);
-
-  // Model & Effort Cyclers
-  const modelSegs = [
-    { text: " 模型 ", style: FG_GRAY },
-    {
-      text: `[${shortModel(hud.model)}▾]`,
-      style: BG_BTN + FG_WHITE,
-      onClick: () => sendEvent({ type: "action", name: "cycle_model", arg: null }),
-    },
-  ];
-  if (hud.engine === "codex") {
-    modelSegs.push({ text: " " });
-    modelSegs.push({
-      text: `[${hud.effort || "xhigh"}▾]`,
-      style: BG_BTN + FG_CYAN,
-      onClick: () => sendEvent({ type: "action", name: "cycle_effort", arg: null }),
-    });
+  // Only show Goal line when Goal mode is active (progressive disclosure!)
+  if (goalOn) {
+    const gTxt = hud.pinned_goal ? hud.pinned_goal : "点右侧 [✎] 设定目标";
+    const gBudget = Math.max(8, innerW - 11);
+    pushRow([
+      { text: " 目标 ", style: FG_CLAUDE },
+      {
+        text: padWidth(gTxt, gBudget),
+        style: hud.pinned_goal ? FG_WHITE : FG_DARK,
+        onClick: () => {
+          state.cmdBarActive = true;
+          state.cmdBarText = "goal " + (hud.pinned_goal || "");
+          state.dirty = true;
+        },
+      },
+      {
+        text: "[✎]",
+        style: BG_BTN + FG_CYAN,
+        onClick: () => {
+          state.cmdBarActive = true;
+          state.cmdBarText = "goal " + (hud.pinned_goal || "");
+          state.dirty = true;
+        },
+      },
+    ]);
   }
-  pushRow(modelSegs);
-  pushSep();
 
-  // --- One-Click Action Buttons ---
+  // Dynamic last rollover / continuation phrase feed
+  const rs = hud.last_rollover_summary;
+  if (rs && (rs.visible_phrase || rs.reason)) {
+    const tag = rs.from_part === rs.to_part ? `P${rs.from_part} 保底` : `P${rs.from_part}→P${rs.to_part}`;
+    pushRow([
+      { text: ` ${tag} `, style: FG_CYAN },
+      {
+        text: truncWidth(rs.reason || "", Math.max(6, innerW - strWidth(tag) - 2)),
+        style: FG_DARK,
+        onClick: () => { state.modal = "handoff"; state.dirty = true; },
+      },
+    ]);
+    if (rs.visible_phrase) {
+      pushRow([
+        {
+          text: " 语: " + truncWidth(rs.visible_phrase, Math.max(8, innerW - 5)),
+          style: FG_GRAY,
+          onClick: () => { state.modal = "handoff"; state.dirty = true; },
+        },
+      ]);
+    }
+  } else {
+    pushRow([
+      {
+        text: ` 脱敏 ${hud.dlp_guard ? "●ON" : "○OFF"} (洗${hud.redacted_hits}处) · 独立隔离`,
+        style: hud.dlp_guard ? FG_GREEN : FG_YELLOW,
+        onClick: () => {
+          state.hud.dlp_guard = !state.hud.dlp_guard;
+          sendEvent({ type: "action", name: "toggle_dlp", arg: null });
+        },
+      },
+    ]);
+  }
+
+  // Primary 2-button row (context-aware highlight when approaching watermark!)
   pushRow([
     { text: " " },
     {
       text: " ↻ 立即换段 ",
-      style: BOLD + BG_BTN + FG_CYAN,
+      style: BOLD + (nearRollover ? BG_BTN_ACCENT + FG_WHITE : BG_BTN + FG_CYAN),
       onClick: () => sendEvent({ type: "action", name: "new_part", arg: null }),
     },
     { text: " " },
@@ -833,45 +932,154 @@ function buildClickableSidebar(rows, sideW, leftW) {
       onClick: () => sendEvent({ type: "action", name: "new_session", arg: null }),
     },
   ]);
-  pushRow([
-    { text: " " },
-    {
-      text: " ⇄ 双引擎 ",
-      style: BG_BTN + FG_CLAUDE,
-      onClick: () => {
-        killAllPtys();
-        sendEvent({ type: "action", name: "back_launcher", arg: null });
-      },
-    },
-    { text: " " },
-    {
-      text: " 段链路 ",
-      style: BG_BTN + FG_GRAY,
-      onClick: () => {
-        state.modal = "parts";
-        state.modalCursor = 0;
-        sendEvent({ type: "action", name: "open_parts", arg: null });
-        state.dirty = true;
-      },
-    },
-    { text: " " },
-    {
-      text: "清空",
-      style: BG_BTN + FG_DARK,
-      onClick: () => sendEvent({ type: "action", name: "prune_empty", arg: null }),
-    },
-  ]);
   pushSep();
 
-  // --- Inline Scrollable & Clickable Past Sessions List (Titles + Switch + Delete!) ---
+  // === LAYER ③: ⚙ 调节抽屉（Progressive Disclosure：默认收起 1 行摘要，点即展开！）===
+  const summaryRight = state.tunersExpanded ? "[▾]" : "[▸]";
+  const summaryTxt = state.tunersExpanded
+    ? " ⚙ 调节参数"
+    : ` ⚙ ${hud.auto_max}段·${hud.soft_calls}轮·${Math.floor(hud.soft_tokens / 1000)}K·${shortModel(hud.model)}`;
+  const tGap = Math.max(1, innerW - strWidth(summaryTxt) - 4);
+  pushRow([
+    {
+      text: summaryTxt + " ".repeat(tGap),
+      style: state.tunersExpanded ? BOLD + FG_WHITE : FG_DARK,
+      onClick: () => { state.tunersExpanded = !state.tunersExpanded; },
+    },
+    {
+      text: summaryRight,
+      style: FG_CYAN,
+      onClick: () => { state.tunersExpanded = !state.tunersExpanded; },
+    },
+  ]);
+
+  if (state.tunersExpanded) {
+    pushRow([
+      { text: " 续接 ", style: FG_GRAY },
+      {
+        text: autoOn ? "ON" : "停",
+        style: BOLD + (autoOn ? BG_BTN_ON + FG_GREEN : BG_BTN_OFF + FG_YELLOW),
+        onClick: () => {
+          state.hud.auto_enabled = !autoOn;
+          sendEvent({ type: "action", name: "toggle_auto", arg: null });
+        },
+      },
+      { text: " " },
+      {
+        text: "[-]",
+        style: BOLD + BG_BTN + FG_CYAN,
+        onClick: () => {
+          state.hud.auto_max = Math.max(0, state.hud.auto_max - 1);
+          sendEvent({ type: "action", name: "adjust_auto", arg: "-1" });
+        },
+      },
+      { text: ` ${hud.auto_used}/${hud.auto_max} `, style: BOLD + FG_WHITE },
+      {
+        text: "[+]",
+        style: BOLD + BG_BTN + FG_CYAN,
+        onClick: () => {
+          state.hud.auto_max = Math.min(20, state.hud.auto_max + 1);
+          sendEvent({ type: "action", name: "adjust_auto", arg: "1" });
+        },
+      },
+    ]);
+
+    pushRow([
+      { text: " 轮次 ", style: FG_GRAY },
+      {
+        text: "[-]",
+        style: BOLD + BG_BTN + FG_CYAN,
+        onClick: () => {
+          state.hud.soft_calls = Math.max(25, state.hud.soft_calls - 5);
+          sendEvent({ type: "action", name: "adjust_calls", arg: "-5" });
+        },
+      },
+      { text: ` ${hud.soft_calls} `, style: BOLD + FG_WHITE },
+      {
+        text: "[+]",
+        style: BOLD + BG_BTN + FG_CYAN,
+        onClick: () => {
+          state.hud.soft_calls = Math.min(92, state.hud.soft_calls + 5);
+          sendEvent({ type: "action", name: "adjust_calls", arg: "5" });
+        },
+      },
+      { text: " 2轮", style: FG_DARK },
+      {
+        text: hud.guard_two_turns ? "ON" : "关",
+        style: hud.guard_two_turns ? BG_BTN_ON + FG_GREEN : BG_BTN_OFF + FG_YELLOW,
+        onClick: () => {
+          state.hud.guard_two_turns = !state.hud.guard_two_turns;
+          sendEvent({ type: "action", name: "toggle_two_turns", arg: null });
+        },
+      },
+    ]);
+
+    pushRow([
+      { text: " 文本 ", style: FG_GRAY },
+      {
+        text: "[-]",
+        style: BOLD + BG_BTN + FG_CYAN,
+        onClick: () => {
+          state.hud.soft_tokens = Math.max(100000, state.hud.soft_tokens - 15000);
+          sendEvent({ type: "action", name: "adjust_tokens", arg: "-15000" });
+        },
+      },
+      { text: ` ${Math.floor(hud.soft_tokens / 1000)}K `, style: BOLD + FG_WHITE },
+      {
+        text: "[+]",
+        style: BOLD + BG_BTN + FG_CYAN,
+        onClick: () => {
+          state.hud.soft_tokens = Math.min(235000, state.hud.soft_tokens + 15000);
+          sendEvent({ type: "action", name: "adjust_tokens", arg: "15000" });
+        },
+      },
+      { text: " " },
+      {
+        text: hud.dlp_guard ? "脱敏ON" : "脱敏关",
+        style: hud.dlp_guard ? BG_BTN_ON + FG_GREEN : BG_BTN_OFF + FG_YELLOW,
+        onClick: () => {
+          state.hud.dlp_guard = !state.hud.dlp_guard;
+          sendEvent({ type: "action", name: "toggle_dlp", arg: null });
+        },
+      },
+    ]);
+
+    pushRow([
+      { text: " 模型 ", style: FG_GRAY },
+      {
+        text: `[${shortModel(hud.model)}▾]`,
+        style: BG_BTN + FG_WHITE,
+        onClick: () => sendEvent({ type: "action", name: "cycle_model", arg: null }),
+      },
+      { text: " " },
+      {
+        text: `[${hud.effort || "xhigh"}▾]`,
+        style: BG_BTN + FG_CYAN,
+        onClick: () => sendEvent({ type: "action", name: "cycle_effort", arg: null }),
+      },
+      { text: " " },
+      {
+        text: "链路",
+        style: BG_BTN + FG_GRAY,
+        onClick: () => {
+          state.modal = "parts";
+          state.modalCursor = 0;
+          sendEvent({ type: "action", name: "open_parts", arg: null });
+        },
+      },
+    ]);
+  }
+  pushSep();
+
+  // === LAYER ④: 过往会话（滚轮直选 · 乐观删除 · 8秒可撤销）===
   const sessions = hud.recent_sessions || state.allSessions || [];
   const hdrTitle = ` 过往会话(${sessions.length})`;
-  const hdrGap = Math.max(1, innerW - strWidth(hdrTitle) - 6);
+  const hdrGap = Math.max(1, innerW - strWidth(hdrTitle) - 10);
   pushRow([
     { text: hdrTitle, style: FG_DARK },
     { text: " ".repeat(hdrGap) },
     {
-      text: "[🔍搜]",
+      text: "[搜]",
       style: BG_BTN + FG_CYAN,
       onClick: () => {
         state.modal = "sessions";
@@ -879,16 +1087,19 @@ function buildClickableSidebar(rows, sideW, leftW) {
         state.modalFilter = "";
         state.modalCursor = 0;
         sendEvent({ type: "action", name: "open_sessions", arg: null });
-        state.dirty = true;
       },
+    },
+    { text: " " },
+    {
+      text: "[清]",
+      style: BG_BTN + FG_DARK,
+      onClick: () => sendEvent({ type: "action", name: "prune_empty", arg: null }),
     },
   ]);
 
-  // Reserve bottom 4 rows: notice + lineage pill + sep + command bar
-  const reserveBottom = 4;
+  const reserveBottom = 3; // notice/chain + sep + undo/cmd bar
   const availSessRows = Math.max(1, rows - lines.length - reserveBottom);
 
-  // Current active session header line
   pushRow([
     { text: " ● ", style: accent },
     { text: truncWidth(hud.title || "新会话", innerW - 4), style: BOLD + FG_WHITE },
@@ -897,9 +1108,7 @@ function buildClickableSidebar(rows, sideW, leftW) {
   const otherSessions = sessions.filter((s) => s.session_id !== hud.session_id);
   const listSlots = Math.max(0, availSessRows - 1);
   if (otherSessions.length === 0) {
-    if (listSlots > 0) {
-      pushRow([{ text: "   (暂无其他历史会话)", style: FG_DARK }]);
-    }
+    if (listSlots > 0) pushRow([{ text: "   (暂无其他历史会话)", style: FG_DARK }]);
   } else {
     state.sidebarSessionsScroll = Math.max(
       0,
@@ -926,17 +1135,21 @@ function buildClickableSidebar(rows, sideW, leftW) {
         {
           text: "[×]",
           style: FG_DARK,
-          onClick: () => sendEvent({ type: "action", name: "delete_session", arg: s.session_id }),
+          onClick: () => {
+            // 0ms optimistic removal + undoable trash!
+            state.hud.recent_sessions = (state.hud.recent_sessions || []).filter((x) => x.session_id !== s.session_id);
+            state.allSessions = state.allSessions.filter((x) => x.session_id !== s.session_id);
+            state.hud.undo_deleted = { session_id: s.session_id, title: s.title };
+            sendEvent({ type: "action", name: "delete_session", arg: s.session_id });
+          },
         },
       ]);
     }
   }
 
-  while (lines.length < rows - reserveBottom) {
-    lines.push(" ".repeat(innerW));
-  }
+  while (lines.length < rows - reserveBottom) lines.push(" ".repeat(innerW));
 
-  // Notice / Toast line
+  // Notice or Part Lineage mini-line
   const msg = state.toast || hud.notice;
   if (msg) {
     pushRow([{ text: " " + msg, style: FG_YELLOW }]);
@@ -947,39 +1160,53 @@ function buildClickableSidebar(rows, sideW, leftW) {
       .join(" ");
     pushRow([
       {
-        text: " 链路 " + (chainStr || `●P${hud.part_index}`),
+        text: " 链路 " + (chainStr || `●P${hud.part_index}`) + " · 独立隔离",
         style: FG_DARK,
         onClick: () => {
           state.modal = "parts";
           state.modalCursor = 0;
           sendEvent({ type: "action", name: "open_parts", arg: null });
-          state.dirty = true;
         },
       },
     ]);
   }
 
-  // Quick isolation badge
-  pushRow([{ text: " 🔒 独立隔离 · 不碰原配置", style: FG_DARK }]);
-
-  // Bottom `:` command bar
   pushSep();
-  const cmdRow1 = lines.length + 1;
-  addZone(cmdRow1, 0, innerW, () => {
-    state.cmdBarActive = true;
-    state.dirty = true;
-  });
-  if (state.cmdBarActive) {
-    lines.push(BOLD + accent + " :" + FG_WHITE + padWidth(state.cmdBarText, innerW - 2) + RST);
+
+  // Bottom bar: Undo Banner (8s after delete) OR Interactive `:` Command Bar
+  if (hud.undo_deleted && !state.cmdBarActive) {
+    const uTitle = truncWidth(hud.undo_deleted.title || hud.undo_deleted.session_id, Math.max(4, innerW - 15));
+    const uGap = Math.max(1, innerW - strWidth(` 已删 ${uTitle}`) - 8);
+    pushRow([
+      { text: ` 已删 ${uTitle}` + " ".repeat(uGap), style: BG_UNDO + FG_YELLOW },
+      {
+        text: "[↩ 撤销]",
+        style: BOLD + BG_BTN_ACCENT + FG_WHITE,
+        onClick: () => {
+          const sid = hud.undo_deleted.session_id;
+          state.hud.undo_deleted = null;
+          sendEvent({ type: "action", name: "undo_delete", arg: sid });
+        },
+      },
+    ]);
   } else {
-    lines.push(FG_DARK + padWidth(" : 点此 / Ctrl+P 输指令", innerW) + RST);
+    const cmdRow1 = lines.length + 1;
+    addZone(cmdRow1, 0, innerW, () => {
+      state.cmdBarActive = true;
+      state.dirty = true;
+    });
+    if (state.cmdBarActive) {
+      lines.push(BOLD + accent + " :" + FG_WHITE + padWidth(state.cmdBarText, innerW - 2) + RST);
+    } else {
+      lines.push(FG_DARK + padWidth(" : 点此 / Ctrl+P 输指令", innerW) + RST);
+    }
   }
 
   while (lines.length < rows) lines.push(" ".repeat(innerW));
   return lines.slice(0, rows);
 }
 
-// --- Overlay Modals (`sessions` & `parts`) ---
+// --- Overlay Modals (`sessions`, `parts`, `handoff`) ---
 function getFilteredSessions() {
   const q = state.modalFilter.trim().toLowerCase();
   return state.allSessions
@@ -996,7 +1223,7 @@ function getFilteredSessions() {
 function renderModalOverlay(cols, rows) {
   if (state.modal === "none") return "";
   const w = Math.max(46, Math.min(cols - 4, Math.floor(cols * 0.78)));
-  const h = Math.max(10, Math.min(rows - 4, Math.floor(rows * 0.68)));
+  const h = Math.max(12, Math.min(rows - 4, Math.floor(rows * 0.70)));
   const x0 = Math.floor((cols - w) / 2) + 1;
   const y0 = Math.floor((rows - h) / 2) + 1;
   const iw = w - 2;
@@ -1005,13 +1232,34 @@ function renderModalOverlay(cols, rows) {
   const title =
     state.modal === "sessions"
       ? ` 追溯过往会话 [${state.modalAllEngines ? "全部引擎" : state.hud.engine}] · Tab切范围 · Enter续接 · d删除 · Esc关闭 `
-      : ` 多段血缘链路 · Enter 从该段分支继续 · Esc 关闭 `;
+      : state.modal === "parts"
+      ? ` 多段血缘链路 · Enter 从该段分支继续 · Esc 关闭 `
+      : ` 接续交接实况 · Esc 关闭 `;
   const tTrunc = truncWidth(title, Math.max(4, iw - 2));
   const remBar = Math.max(0, iw - strWidth(tTrunc));
   buf.push(`\x1b[${y0};${x0}H` + BG_MODAL + FG_CYAN + "╭" + BOLD + tTrunc + RST + BG_MODAL + FG_CYAN + "─".repeat(remBar) + "╮" + RST);
 
   const contentRows = [];
-  if (state.modal === "sessions") {
+  if (state.modal === "handoff") {
+    const rs = state.hud.last_rollover_summary;
+    const gMode = state.hud.goal_enabled ? `🎯 Goal 锚定: ${state.hud.pinned_goal || "(未填)"}` : "🌊 自由续接模式";
+    contentRows.push(BG_MODAL + FG_CLAUDE + padWidth(" " + gMode, iw) + RST);
+    contentRows.push(BG_MODAL + FG_BORDER + "─".repeat(iw) + RST);
+    if (!rs) {
+      contentRows.push(BG_MODAL + FG_DARK + padWidth("  (本会话尚未发生换段；换段后这里将显示发出的衔接语与完整交接卡)", iw) + RST);
+    } else {
+      contentRows.push(BG_MODAL + FG_CYAN + padWidth(` 切换: Part ${rs.from_part} → Part ${rs.to_part}  (${rs.reason || ""})`, iw) + RST);
+      contentRows.push(BG_MODAL + FG_WHITE + padWidth(` 左屏衔接语: ${rs.visible_phrase || ""}`, iw) + RST);
+      if (rs.redacted_rules && rs.redacted_rules.length) {
+        contentRows.push(BG_MODAL + FG_GREEN + padWidth(` 已脱敏规则: ${rs.redacted_rules.join(", ")}`, iw) + RST);
+      }
+      contentRows.push(BG_MODAL + FG_BORDER + "─".repeat(iw) + RST);
+      const xmlLines = String(rs.raw_xml || rs.next_actions || "").split(/\r?\n/);
+      for (const ln of xmlLines.slice(0, Math.max(1, h - 8))) {
+        contentRows.push(BG_MODAL + FG_GRAY + padWidth(" " + ln, iw) + RST);
+      }
+    }
+  } else if (state.modal === "sessions") {
     const fTxt = state.modalFilter ? state.modalFilter : "输入标题 / ID 关键词实时过滤…";
     contentRows.push(
       BG_MODAL + FG_CYAN + " 搜索: " + (state.modalFilter ? FG_WHITE : FG_DARK) + padWidth(fTxt, iw - 7) + RST
@@ -1057,7 +1305,7 @@ function renderModalOverlay(cols, rows) {
   return buf.join("");
 }
 
-// --- Master 60 FPS Frame Flush ---
+// --- Master 60 FPS Frame Flush (Unified Live + Cross-Part Archived Scrollback!) ---
 function renderFrame() {
   if (exiting) return;
   if (state.toast && Date.now() >= state.toastUntil) {
@@ -1078,12 +1326,23 @@ function renderFrame() {
     const sideRows = sideW > 0 ? buildClickableSidebar(rows, sideW, leftW) : null;
     if (state.activePty) {
       const buf = state.activePty.xterm.buffer.active;
-      const topY = Math.max(0, buf.viewportY - state.scrollOffset);
+      const archLen = state.archivedScrollback.length;
+      const maxScroll = archLen + buf.viewportY;
+      state.scrollOffset = Math.max(0, Math.min(state.scrollOffset, maxScroll));
+      const topV = archLen + buf.viewportY - state.scrollOffset;
       const cell = buf.getNullCell();
+
       for (let r = 0; r < rows; r++) {
-        const leftStr = renderXtermRow(buf, topY + r, leftW, cell);
-        const rightStr = sideRows ? FG_BORDER + "│" + RST + sideRows[r] : "";
-        frame += `\x1b[${r + 1};1H` + leftStr + rightStr;
+        const v = topV + r;
+        let leftStr;
+        if (v < archLen) {
+          // Archived colored ANSI line from prior Part! Clear trailing cells cleanly
+          leftStr = (state.archivedScrollback[v] || "") + RST;
+        } else {
+          leftStr = renderXtermRow(buf, v - archLen, leftW, cell);
+        }
+        const rightStr = sideRows ? `\x1b[${r + 1};${leftW + 1}H` + FG_BORDER + "│" + RST + sideRows[r] : "";
+        frame += `\x1b[${r + 1};1H\x1b[2K` + leftStr + rightStr;
       }
       if (state.modal === "none" && !state.cmdBarActive && state.scrollOffset === 0) {
         const cx = Math.min(leftW, buf.cursorX + 1);
@@ -1111,7 +1370,7 @@ function renderFrame() {
   process.stdout.write(frame);
 }
 
-// --- Input & Hit-Tested Mouse Dispatcher ---
+// --- Input & Mouse Dispatcher ---
 const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/;
 
 function submitSidebarCommand(raw) {
@@ -1127,7 +1386,10 @@ function submitSidebarCommand(raw) {
     state.modal = "parts";
     state.modalCursor = 0;
     sendEvent({ type: "action", name: "open_parts", arg: null });
+  } else if (clean === "handoff" || clean === "card") {
+    state.modal = "handoff";
   } else if (clean === "launcher" || clean === "home") {
+    archiveActiveScreen("");
     killAllPtys();
     sendEvent({ type: "action", name: "back_launcher", arg: null });
   } else {
@@ -1146,7 +1408,6 @@ function handleMouse(btn, x, y, kind) {
     return;
   }
 
-  // Screen 1 (Dual-Native Split): Clicking Left half adopts Codex, Right half adopts Claude Code!
   if (state.mode === "launcher") {
     if (kind === "M" && btn === 0) {
       const engine = x <= lay.halfL ? "codex" : "claude";
@@ -1156,13 +1417,12 @@ function handleMouse(btn, x, y, kind) {
     return;
   }
 
-  // Screen 2 (Workspace): Left pane scroll / focus vs Right Dock clickable hit zones!
   if (x <= lay.leftW) {
     if (kind === "M" && btn === 0) {
       state.cmdBarActive = false;
       state.dirty = true;
     } else if (btn === 64) {
-      state.scrollOffset = Math.min(2000, state.scrollOffset + 3);
+      state.scrollOffset += 3;
       state.dirty = true;
     } else if (btn === 65) {
       state.scrollOffset = Math.max(0, state.scrollOffset - 3);
@@ -1171,7 +1431,6 @@ function handleMouse(btn, x, y, kind) {
     return;
   }
 
-  // Right sidebar interactions
   if (btn === 64) {
     state.sidebarSessionsScroll = Math.max(0, state.sidebarSessionsScroll - 1);
     state.dirty = true;
@@ -1204,8 +1463,6 @@ function handleRawInput(chunkBuf) {
       continue;
     }
 
-    // Global function keys (leaving F2 free for Codex's native warning viewer!)
-    // F3 = \x1bOR or \x1b[13~ | F4 = \x1bOS or \x1b[14~ | F5 = \x1b[15~ | F6 = \x1b[17~ | F8 = \x1b[19~ | F9 = \x1b[20~
     const fkeyMatch = /^(?:\x1bO([RS])|\x1b\[(13|14|15|17|19|20)~)/.exec(s);
     if (fkeyMatch) {
       const code = fkeyMatch[1] || fkeyMatch[2];
@@ -1219,6 +1476,7 @@ function handleRawInput(chunkBuf) {
       } else if (state.mode === "workspace" && state.modal === "none") {
         if (code === "S" || code === "14") sendEvent({ type: "action", name: "toggle_dlp", arg: null });
         else if (code === "15") {
+          archiveActiveScreen("");
           killAllPtys();
           sendEvent({ type: "action", name: "back_launcher", arg: null });
         } else if (code === "17") {
@@ -1236,9 +1494,8 @@ function handleRawInput(chunkBuf) {
       continue;
     }
 
-    // Modal keys
     if (state.modal !== "none") {
-      if (s === "\x1b") {
+      if (s === "\x1b" || (state.modal === "handoff" && (s === "\r" || s === " " || s === "q"))) {
         state.modal = "none";
         state.modalFilter = "";
       } else if (s.startsWith("\x1b[A")) {
@@ -1260,7 +1517,7 @@ function handleRawInput(chunkBuf) {
             state.modalFilter = "";
             sendEvent({ type: "action", name: "resume_session", arg: item.session_id });
           }
-        } else {
+        } else if (state.modal === "parts") {
           const p = state.partsItems[state.modalCursor];
           if (p) {
             state.modal = "none";
@@ -1279,7 +1536,6 @@ function handleRawInput(chunkBuf) {
       return;
     }
 
-    // Screen 1: Dual-Native Split Launcher keys
     if (state.mode === "launcher") {
       if (s === "\x1b" || s === "q" || s === "\x03") {
         cleanupAndExit(0);
@@ -1301,7 +1557,6 @@ function handleRawInput(chunkBuf) {
       return;
     }
 
-    // Screen 2: Workspace — Ctrl+P toggles sidebar `:` bar
     if (s === "\x10") {
       state.showSidebar = true;
       state.cmdBarActive = !state.cmdBarActive;
@@ -1329,7 +1584,7 @@ function handleRawInput(chunkBuf) {
       return;
     }
 
-    // Forward ALL remaining raw bytes verbatim straight into native Codex / Claude Code ConPTY!
+    // Forward 100% of remaining raw bytes verbatim straight to the real native Codex / Claude Code PTY!
     if (state.activePty && state.activePty.alive) {
       if (state.scrollOffset > 0) {
         state.scrollOffset = 0;
@@ -1344,6 +1599,7 @@ function handleRawInput(chunkBuf) {
 function cleanupAndExit(code = 0) {
   if (exiting) return;
   exiting = true;
+  if (state.activePty) archiveActiveScreen("");
   killAllPtys();
   sendEvent({ type: "exit" });
   try {

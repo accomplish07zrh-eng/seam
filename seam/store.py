@@ -14,6 +14,7 @@ from typing import Any
 from .config import EngineName
 from .handoff import HandoffPacket
 from .isolation import default_seam_home
+from .redact import redact_text
 
 
 def _utc_now() -> str:
@@ -121,6 +122,25 @@ def _read_session_summary(sdir: Path, *, legacy: bool = False) -> dict[str, Any]
 
 def sessions_root(seam_home: Path | None = None) -> Path:
     return (seam_home or default_seam_home()) / "sessions"
+
+
+def trash_root(seam_home: Path | None = None) -> Path:
+    return (seam_home or default_seam_home()) / "trash"
+
+
+def _purge_expired_trash(seam_home: Path | None = None, max_age_days: int = 7) -> None:
+    troot = trash_root(seam_home)
+    if not troot.is_dir():
+        return
+    cutoff = time.time() - max_age_days * 86400
+    for d in list(troot.iterdir()):
+        if not d.is_dir():
+            continue
+        try:
+            if d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def _legacy_codex_seamless_dirs() -> list[Path]:
@@ -247,13 +267,45 @@ def adopt_legacy_session(meta: dict[str, Any], seam_home: Path | None = None) ->
     return dest
 
 
-def delete_session_globally(query: str, *, seam_home: Path | None = None, force: bool = False) -> dict[str, Any]:
+def delete_session_globally(
+    query: str,
+    *,
+    seam_home: Path | None = None,
+    force: bool = False,
+    soft: bool = False,
+) -> dict[str, Any]:
     meta, _ = find_session_globally(query, seam_home=seam_home, include_legacy=False)
     if meta is None:
         raise KeyError(f"找不到 seam 会话 {query!r}（旧 ~/.codex-seamless 归档默认只读保护）。")
     if meta["active_elsewhere"] and not force:
         raise RuntimeError(f"会话 {meta['session_id']} 正在另一终端运行 (PID={meta['owner_pid']})。")
-    shutil.rmtree(Path(meta["root"]), ignore_errors=True)
+    src = Path(meta["root"])
+    if soft:
+        _purge_expired_trash(seam_home)
+        troot = trash_root(seam_home)
+        troot.mkdir(parents=True, exist_ok=True)
+        dest = troot / meta["session_id"]
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(str(src), str(dest))
+    else:
+        shutil.rmtree(src, ignore_errors=True)
+    return meta
+
+
+def restore_deleted_session(session_id: str, *, seam_home: Path | None = None) -> dict[str, Any]:
+    """Restore a recently soft-deleted session from `~/.seam/trash/` back into `~/.seam/sessions/`."""
+    src = trash_root(seam_home) / session_id
+    if not src.is_dir():
+        raise KeyError(f"回收站中未找到会话 {session_id!r}。")
+    dest = sessions_root(seam_home) / session_id
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    shutil.move(str(src), str(dest))
+    meta = _read_session_summary(dest, legacy=False)
+    if meta is None:
+        raise RuntimeError(f"恢复会话 {session_id} 失败。")
     return meta
 
 
@@ -359,6 +411,42 @@ class SessionStore:
         st["updated_at"] = _utc_now()
         _atomic_write_json(self.root / "session.json", st)
         return clean
+
+    def update_metadata(self, **fields: Any) -> dict[str, Any]:
+        """Persist per-session settings (model, effort, goal_enabled, pinned_goal, last_rollover_summary)."""
+        self._ensure_materialized()
+        st = self.load_state()
+        for k, v in fields.items():
+            st[k] = v
+        st["updated_at"] = _utc_now()
+        _atomic_write_json(self.root / "session.json", st)
+        return st
+
+    def append_scrollback_lines(self, ansi_lines: list[str], *, max_lines: int = 800) -> None:
+        """Append redacted colored ANSI terminal lines so multi-Part visual history persists across restarts."""
+        if not ansi_lines:
+            return
+        self._ensure_materialized()
+        p = self.root / "scrollback.ansi"
+        existing: list[str] = []
+        if p.is_file():
+            try:
+                existing = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception:
+                existing = []
+        cleaned = [redact_text(line) for line in ansi_lines if isinstance(line, str)]
+        merged = (existing + cleaned)[-max_lines:]
+        _atomic_write_text(p, "\n".join(merged) + "\n")
+
+    def read_scrollback_lines(self, limit: int = 500) -> list[str]:
+        p = self.root / "scrollback.ansi"
+        if not p.is_file():
+            return []
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            return lines[-limit:]
+        except Exception:
+            return []
 
     def record_part(self, part_record: dict[str, Any]) -> None:
         self._ensure_materialized()

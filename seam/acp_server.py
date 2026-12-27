@@ -99,7 +99,8 @@ class SeamAcpServer:
                 meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
                 eng_raw = str(meta.get("engine") or self.default_engine)
                 engine: EngineName = "claude" if eng_raw == "claude" else "codex"
-                orch = await self._create_orch(cwd=cwd, engine=engine)
+                pinned_goal = str(meta.get("pinned_goal") or "")
+                orch = await self._create_orch(cwd=cwd, engine=engine, pinned_goal=pinned_goal)
                 await orch.start()
                 sid = orch.store.session_id
                 self._sessions[sid] = orch
@@ -196,7 +197,9 @@ class SeamAcpServer:
             if rid is not None:
                 await self._send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(exc)}})
 
-    async def _create_orch(self, *, cwd: Path, engine: EngineName) -> DualEngineOrchestrator:
+    async def _create_orch(
+        self, *, cwd: Path, engine: EngineName, pinned_goal: str = ""
+    ) -> DualEngineOrchestrator:
         holder: list[DualEngineOrchestrator] = []
 
         def _on_delta(txt: str) -> None:
@@ -245,6 +248,8 @@ class SeamAcpServer:
             engine=engine,
             seam_home=self.seam_home,
             thresholds=HandoffThresholds(),
+            goal_enabled=bool(pinned_goal.strip()),
+            pinned_goal=pinned_goal.strip(),
             codex_cmd=self._codex_cmd,
             claude_cmd=self._claude_cmd,
         )

@@ -174,16 +174,22 @@ def provision_codex_home(
             "",
         ]
     )
+    # Preserve existing trusted project paths across multiple parallel terminals instead of clobbering config.toml!
+    cfg_path = codex_home / "config.toml"
+    existing_projects: set[str] = set()
+    if cfg_path.is_file():
+        try:
+            import re as _re
+
+            for m in _re.finditer(r'\[projects\."([^"]+)"\]', cfg_path.read_text(encoding="utf-8", errors="replace")):
+                existing_projects.add(m.group(1))
+        except Exception:
+            pass
     if trust_cwd is not None:
-        cwd_escaped = str(trust_cwd.resolve()).replace("\\", "\\\\")
-        lines.extend(
-            [
-                f'[projects."{cwd_escaped}"]',
-                'trust_level = "trusted"',
-                "",
-            ]
-        )
-    (codex_home / "config.toml").write_text("\n".join(lines), encoding="utf-8")
+        existing_projects.add(str(trust_cwd.resolve()).replace("\\", "\\\\"))
+    for proj in sorted(existing_projects):
+        lines.extend([f'[projects."{proj}"]', 'trust_level = "trusted"', ""])
+    cfg_path.write_text("\n".join(lines), encoding="utf-8")
 
     # Isolated env overlay for child codex process (global ~/.codex stays 100% untouched!)
     env = {

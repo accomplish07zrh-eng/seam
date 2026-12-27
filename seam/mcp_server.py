@@ -42,6 +42,8 @@ _MCP_TOOLS: list[dict[str, Any]] = [
                 "resume_session_id": {"type": "string", "description": "Optional existing seam session_id, suffix, thread_id, or <id>@<part>."},
                 "dlp_guard": {"type": "boolean", "default": True},
                 "max_auto_rollovers": {"type": "integer", "default": 5},
+                "goal_enabled": {"type": "boolean", "default": False},
+                "pinned_goal": {"type": "string", "default": ""},
                 "model": {"type": "string"},
             },
             "required": ["cwd"],
@@ -120,6 +122,19 @@ _MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"session_id": {"type": "string"}},
             "required": ["session_id"],
+        },
+    },
+    {
+        "name": "seam_set_goal",
+        "description": "Toggle or update the optional pinned North Star Goal for a seam session at any time (Goal mode vs Free-flow mode).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "pinned_goal": {"type": "string"},
+            },
+            "required": ["session_id", "enabled"],
         },
     },
     {
@@ -252,6 +267,8 @@ class SeamMcpServer:
                 model=args.get("model"),
                 dlp_guard=bool(args.get("dlp_guard", True)),
                 max_auto_rollovers=int(args.get("max_auto_rollovers", 5)),
+                goal_enabled=bool(args.get("goal_enabled", bool(args.get("pinned_goal")))),
+                pinned_goal=str(args.get("pinned_goal") or ""),
                 session_title=args.get("title") or None,
                 codex_cmd=self._codex_cmd,
                 claude_cmd=self._claude_cmd,
@@ -359,6 +376,18 @@ class SeamMcpServer:
                 raise KeyError(f"Session not found: {sid}")
             st = json.loads((Path(meta["root"]) / "session.json").read_text(encoding="utf-8"))
             return st
+
+        if name == "seam_set_goal":
+            ms = self._get_session(str(args["session_id"]))
+            ms.orch.set_goal(
+                enabled=bool(args["enabled"]),
+                pinned_goal=args.get("pinned_goal"),
+            )
+            return {
+                "session_id": ms.orch.store.session_id,
+                "goal_enabled": ms.orch.config.goal_enabled,
+                "pinned_goal": ms.orch.config.pinned_goal,
+            }
 
         if name == "seam_close_session":
             sid = str(args["session_id"])
