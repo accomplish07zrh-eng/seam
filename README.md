@@ -2,14 +2,14 @@
 
 **Dual-engine (`Codex` + `Claude Code`) 100% isolated native split-pane terminal, live loopback DLP proxy, automatic multi-Part rollover, and external AI subagent platform (MCP + ACP).**
 
-## Highlights
+## Highlights (v0.1.1)
 
-- **Split-Pane Dual-Engine Launcher (`seam`)**:
-  - Opens a 60 FPS native Rust split-screen selector divided by a crisp vertical line (**Left: Codex | Right: Claude Code**), displaying installed versions, isolated config paths, and recent sessions per engine.
-  - Supports keyboard (`←`/`→`, `↑`/`↓`, `1`/`2`, `Enter`, `F3`) and mouse clicks/scroll.
-- **100% Native CLI UI + Calm Right Vertical HUD**:
-  - Left ~80%: runs official native `codex.exe` or `claude.exe` inside Windows ConPTY (`portable-pty` + `vt100` + `ratatui`)—all native rendering, Diffs, shortcuts, and `/` commands stay 100% intact.
-  - Right ~20%: live vertical HUD sidebar showing `Part N`, calls gauge (`47/85`), context gauge (`88K/215K`), cache hit rate, auto-rollover count, live DLP redaction count, Part lineage chain, and sidebar `:` command bar (`Ctrl+P` / click sidebar — zero conflict with native `/`).
+- **Live Dual-Native Split-Screen Launcher (`seam`)**:
+  - Opens BOTH real official **`codex.exe`** (Left 50%) and real official **`claude.exe`** (Right 50%) side by side divided by a crisp vertical line (zero API calls at startup, zero onboarding/trust popups).
+  - Clicking either side (or pressing `1`/`2` or `←`/`→` + `Enter`) **adopts that already-running native CLI process in-place** (zero restart lag!) and unfolds the right vertical control dock.
+- **100% Native CLI UI + Fully Mouse-Clickable Right Vertical Control Dock**:
+  - Left ~78%: the literal official `codex.exe` or `claude.exe` running natively inside Windows ConPTY + `@xterm/headless`—not a single pixel recreated; all native rendering, Diffs, shortcuts, and `/` commands work 1:1.
+  - Right ~22%: live clickable vertical control dock with `[-]`/`[+]` tuners for consecutive auto-rollovers & rollover call thresholds (persisted in `~/.seam/prefs.json`), one-click DLP shield toggle, model/effort cyclers, one-click `[立即换段]` / `[新会话]` / `[双引擎]` / `[段链路]` / `[清空]`, an inline mouse-wheel scrollable **Past Sessions list** (click any title to switch, click `[×]` to delete), and 1-click `[»]`/`[«]` collapse tab.
 - **100% Physical Config Isolation (Zero Cross-Contamination)**:
   - Stores credentials strictly in `~/.seam/secrets.json` (never in Git).
   - Isolates Codex inside `~/.seam/codex_home` (`CODEX_HOME`) and Claude Code inside `~/.seam/claude_home` (`CLAUDE_CONFIG_DIR` + `PreCompact` guard hook), stripping ambient `OPENAI_*` / `ANTHROPIC_*` / `CODEX_*` / `CLAUDE_*` env vars so your global `~/.codex`, `~/.claude`, and Codex Desktop CC-Switch remain completely untouched.

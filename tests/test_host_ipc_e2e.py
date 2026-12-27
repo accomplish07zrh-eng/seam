@@ -1,4 +1,4 @@
-"""Offline E2E test verifying the real Node ConPTY + @xterm/headless split-pane host IPC lifecycle."""
+"""Offline E2E test verifying the live dual-native split launcher, in-place adoption, and clickable right dock."""
 
 from __future__ import annotations
 
@@ -11,13 +11,14 @@ from pathlib import Path
 from seam.config import discover_seam_host_command
 
 
-def test_e2e_split_pane_host_ipc_and_real_conpty(tmp_path: Path):
+def test_e2e_dual_native_split_launcher_adoption_and_clickable_dock(tmp_path: Path):
     host_cmd = discover_seam_host_command()
     assert host_cmd is not None, "Split-pane host must be installed and discoverable"
 
     async def _run():
         events: list[dict] = []
         ready_ev = asyncio.Event()
+        adopted_ev = asyncio.Event()
         exited_ev = asyncio.Event()
         writer_holder: list[asyncio.StreamWriter] = []
 
@@ -32,6 +33,8 @@ def test_e2e_split_pane_host_ipc_and_real_conpty(tmp_path: Path):
                     events.append(ev)
                     if ev.get("type") == "ready":
                         ready_ev.set()
+                    elif ev.get("type") == "adopt_engine":
+                        adopted_ev.set()
                     elif ev.get("type") == "pty_exited":
                         exited_ev.set()
             finally:
@@ -57,62 +60,67 @@ def test_e2e_split_pane_host_ipc_and_real_conpty(tmp_path: Path):
 
         try:
             await asyncio.wait_for(ready_ev.wait(), timeout=10.0)
+            # 1. Spawn BOTH side-by-side live ConPTY processes in the dual split launcher!
             await _send(
                 {
-                    "type": "launcher_data",
+                    "type": "spawn_dual_launcher",
                     "cwd": str(tmp_path),
                     "codex": {
-                        "installed": True,
-                        "version": "codex-cli 0.180.0",
-                        "model": "gpt-6.3-astra",
-                        "isolated_dir": str(tmp_path / "codex_home"),
-                        "recent_sessions": [],
+                        "engine": "codex",
+                        "program": sys.executable,
+                        "args": ["-c", "import time; print('LIVE_CODEX_PANEL'); time.sleep(0.9)"],
+                        "cwd": str(tmp_path),
+                        "env": dict(os.environ),
                     },
                     "claude": {
-                        "installed": True,
-                        "version": "2.1.358",
-                        "model": "gpt-6.3-astra",
-                        "isolated_dir": str(tmp_path / "claude_home"),
-                        "recent_sessions": [],
+                        "engine": "claude",
+                        "program": sys.executable,
+                        "args": ["-c", "import time; print('LIVE_CLAUDE_PANEL'); time.sleep(2.5)"],
+                        "cwd": str(tmp_path),
+                        "env": dict(os.environ),
                     },
+                    "recent_sessions": [],
                 }
             )
-            await asyncio.sleep(0.15)
-            # Spawn a real ConPTY child process via @lydell/node-pty & push HUD update
-            await _send(
-                {
-                    "type": "spawn_pty",
-                    "engine": "codex",
-                    "session_id": "cx_test_0001",
-                    "part_index": 1,
-                    "program": sys.executable,
-                    "args": ["-c", "import time; print('SEAM_CONPTY_HELLO'); time.sleep(0.2)"],
-                    "cwd": str(tmp_path),
-                    "env": dict(os.environ),
-                    "initial_input": None,
-                }
-            )
+            await asyncio.sleep(0.25)
+
+            # 2. Press '1' to adopt the ALREADY-RUNNING left Codex PTY in-place (zero restart!)
+            assert proc.stdin is not None
+            proc.stdin.write(b"1")
+            await proc.stdin.drain()
+            await asyncio.wait_for(adopted_ev.wait(), timeout=8.0)
+
+            # 3. Push full clickable right-sidebar HUD update with past sessions & tuners
             await _send(
                 {
                     "type": "hud_update",
                     "engine": "codex",
                     "session_id": "cx_test_0001",
-                    "title": "ConPTY 冒烟验证",
-                    "part_index": 1,
+                    "title": "画质与脱敏专项",
+                    "part_index": 2,
                     "stage": "running",
-                    "api_calls": 12,
+                    "api_calls": 47,
                     "soft_calls": 85,
-                    "input_tokens": 48_000,
+                    "input_tokens": 88_000,
                     "soft_tokens": 215_000,
-                    "cache_pct": 95,
-                    "auto_used": 0,
+                    "cache_pct": 96,
+                    "auto_used": 1,
                     "auto_max": 5,
                     "dlp_guard": True,
-                    "redacted_hits": 2,
+                    "redacted_hits": 3,
                     "ws_connected": True,
-                    "parts_chain": [{"part_index": 1, "thread_id": "thr_1", "status": "active", "api_calls": 12}],
+                    "model": "gpt-6.3-astra",
+                    "effort": "xhigh",
+                    "parts_chain": [
+                        {"part_index": 1, "thread_id": "thr_1", "status": "archived", "api_calls": 82},
+                        {"part_index": 2, "thread_id": "thr_2", "status": "active", "api_calls": 47},
+                    ],
+                    "recent_sessions": [
+                        {"session_id": "cx_test_0001", "engine": "codex", "title": "画质与脱敏专项", "parts_count": 2, "total_calls": 129},
+                        {"session_id": "cc_test_0002", "engine": "claude", "title": "后台鉴权排查", "parts_count": 1, "total_calls": 18},
+                    ],
                     "notice": "",
-                    "elapsed_sec": 3,
+                    "elapsed_sec": 12,
                 }
             )
             await asyncio.wait_for(exited_ev.wait(), timeout=10.0)
@@ -120,8 +128,8 @@ def test_e2e_split_pane_host_ipc_and_real_conpty(tmp_path: Path):
             await asyncio.wait_for(proc.wait(), timeout=8.0)
             stderr_txt = (await proc.stderr.read()).decode("utf-8", errors="replace") if proc.stderr else ""
             assert proc.returncode == 0, f"host exited with {proc.returncode}, stderr={stderr_txt}"
-            assert any(e.get("type") == "ready" for e in events)
-            assert any(e.get("type") == "pty_exited" and e.get("exit_code") == 0 for e in events)
+            assert any(e.get("type") == "adopt_engine" and e.get("engine") == "codex" for e in events)
+            assert any(e.get("type") == "pty_exited" for e in events)
         finally:
             if proc.returncode is None:
                 proc.kill()

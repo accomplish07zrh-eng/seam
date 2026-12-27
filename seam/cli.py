@@ -45,9 +45,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-c", "--continue", dest="continue_latest", action="store_true", help="Resume latest isolated seam session")
     p.add_argument("-r", "--resume", nargs="?", const="__LATEST__", default=None, help="Resume session by ID, suffix, thread_id, or title")
     p.add_argument("--no-dlp-guard", action="store_true", help="Start with real-time DLP shield disabled")
-    p.add_argument("--max-auto-rollovers", type=int, default=5, help="Max consecutive automatic rollovers (default: 5)")
-    p.add_argument("--soft-calls", type=int, default=85, help="Soft rollover call threshold (default: 85)")
-    p.add_argument("--soft-tokens", type=int, default=215_000, help="Soft rollover input token threshold (default: 215000)")
+    p.add_argument("--max-auto-rollovers", type=int, default=None, help="Max consecutive automatic rollovers (default: saved pref or 5)")
+    p.add_argument("--soft-calls", type=int, default=None, help="Soft rollover call threshold (default: saved pref or 85)")
+    p.add_argument("--soft-tokens", type=int, default=None, help="Soft rollover input token threshold (default: 215000)")
     p.add_argument("command", nargs="?", default=None, help="Subcommand: codex | claude | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
     p.add_argument("args", nargs="*", help="Subcommand arguments")
     return p
@@ -184,7 +184,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if items:
                 resume_query = items[0]["session_id"]
 
-    thresholds = HandoffThresholds(soft_calls=ns.soft_calls, soft_tokens=ns.soft_tokens).normalized()
+    thresholds = (
+        HandoffThresholds(
+            soft_calls=ns.soft_calls if ns.soft_calls is not None else 85,
+            soft_tokens=ns.soft_tokens if ns.soft_tokens is not None else 215_000,
+        ).normalized()
+        if (ns.soft_calls is not None or ns.soft_tokens is not None)
+        else None
+    )
     sup = WorkspaceSupervisor(
         cwd=ns.cwd,
         seam_home=seam_home,

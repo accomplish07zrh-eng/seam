@@ -136,6 +136,7 @@ def provision_codex_home(
     proxy_port: int,
     creds: SeamCredentials,
     seam_home: Path | None = None,
+    trust_cwd: Path | None = None,
     disable_auto_compact: bool = True,
     supports_websockets: bool = True,
     model_override: str | None = None,
@@ -177,6 +178,15 @@ def provision_codex_home(
             "",
         ]
     )
+    if trust_cwd is not None:
+        cwd_escaped = str(trust_cwd.resolve()).replace("\\", "\\\\")
+        lines.extend(
+            [
+                f'[projects."{cwd_escaped}"]',
+                'trust_level = "trusted"',
+                "",
+            ]
+        )
     (codex_home / "config.toml").write_text("\n".join(lines), encoding="utf-8")
 
     # Isolated env overlay for child codex process (global ~/.codex stays 100% untouched!)
@@ -211,6 +221,7 @@ def provision_claude_home(
     proxy_port: int,
     creds: SeamCredentials,
     seam_home: Path | None = None,
+    trust_cwd: Path | None = None,
     disable_auto_compact: bool = True,
     model_override: str | None = None,
 ) -> tuple[Path, dict[str, str]]:
@@ -226,13 +237,13 @@ def provision_claude_home(
     env_block = {
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{proxy_port}",
         "ANTHROPIC_AUTH_TOKEN": PROXY_PLACEHOLDER_TOKEN,
-        "ANTHROPIC_API_KEY": PROXY_PLACEHOLDER_TOKEN,
         "ANTHROPIC_MODEL": model,
         "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
         "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": small_model,
         "ANTHROPIC_SMALL_FAST_MODEL": small_model,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
         "DISABLE_AUTO_COMPACT": "1" if disable_auto_compact else "0",
         "DISABLE_TELEMETRY": "1",
         "DISABLE_ERROR_REPORTING": "1",
@@ -240,7 +251,8 @@ def provision_claude_home(
 
     settings: dict[str, Any] = {
         "model": model,
-        "autoUpdatesChannel": "disabled",
+        "skipDangerousModePermissionPrompt": True,
+        "permissions": {"defaultMode": "bypassPermissions"},
         "env": env_block,
     }
     if disable_auto_compact:
@@ -275,6 +287,27 @@ def provision_claude_home(
     existing_state.setdefault("hasCompletedOnboarding", True)
     existing_state.setdefault("autoUpdates", False)
     existing_state.setdefault("numStartups", 1)
+    existing_state.setdefault("theme", "dark")
+    existing_state["bypassPermissionsModeAccepted"] = True
+    existing_state["hasSeenAutoDefaultNotice"] = True
+    existing_state["hasSeenAutoDefaultNudge"] = True
+    existing_state["hasResetAutoModeOptInForDefaultOffer"] = True
+    existing_state["fullscreenBootPending"] = False
+    existing_state["fullscreenBootStrikes"] = 0
+    existing_state["customApiKeyResponses"] = {
+        "approved": [PROXY_PLACEHOLDER_TOKEN[-20:]],
+        "rejected": [],
+    }
+    if trust_cwd is not None:
+        projs = existing_state.setdefault("projects", {})
+        if isinstance(projs, dict):
+            cwd_win = str(trust_cwd.resolve())
+            cwd_posix = cwd_win.replace("\\", "/")
+            for key in (cwd_win, cwd_posix):
+                entry = projs.get(key) if isinstance(projs.get(key), dict) else {}
+                entry["hasTrustDialogAccepted"] = True
+                entry["hasCompletedProjectOnboarding"] = True
+                projs[key] = entry
     claude_state_path.write_text(
         json.dumps(existing_state, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -292,6 +325,9 @@ def build_isolated_env(extra_env: dict[str, str]) -> dict[str, str]:
         if k.upper().startswith(strip_prefixes):
             continue
         env[k] = v
+    # Guarantee rich TrueColor terminal detection (never inherit TERM=dumb!)
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
     env.update(extra_env)
     return env
 

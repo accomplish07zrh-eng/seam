@@ -1,12 +1,23 @@
 #!/usr/bin/env node
 /**
- * seam-host-node — Native 60 FPS Windows ConPTY + @xterm/headless split-pane TUI host.
+ * seam-host-node (v0.1.1) — Live Dual-Native Split-Screen Launcher & Clickable Vertical Control Dock.
  *
- * Screen 1: Dual-engine split launcher (Left: Codex | Crisp Vertical Divider | Right: Claude Code)
- * Screen 2: Left ~80% 100% Native Official Codex/Claude CLI | Right ~20% Vertical HUD Sidebar
- * Screen 3: Interactive Sessions History & Multi-Part Lineage Overlays + Sidebar `:` Command Bar
+ * Screen 1 (Dual-Native Split):
+ *   Left 50%: REAL official `codex.exe` TUI running live inside ConPTY + @xterm/headless
+ *   Divider : Crisp full-height vertical line `│`
+ *   Right 50%: REAL official `claude.exe` TUI running live inside ConPTY + @xterm/headless
+ *   Clicking either side (or pressing 1/2 or ←/→+Enter) adopts THAT ALREADY-RUNNING native CLI
+ *   in-place (zero restart lag!) and unfolds the Right Vertical Control Dock!
  *
- * Communicates with Python WorkspaceSupervisor via `--ipc 127.0.0.1:<port>` JSON-lines.
+ * Screen 2 (Workspace):
+ *   Left ~78%: 100% Native Official Codex or Claude Code TUI (zero-translation key forwarding)
+ *   Right ~22%: Full Mouse-Clickable Vertical Control Dock:
+ *     - Live gauges (calls / context / cache / WS)
+ *     - Clickable `[-]` / `[+]` tuners for consecutive auto-rollovers & rollover call threshold
+ *     - Clickable toggles for live DLP shield, model, reasoning effort
+ *     - Clickable action buttons: [立即换段], [新会话], [切引擎], [清理空]
+ *     - Inline scrollable & clickable Past Sessions list (titles + click to switch + `[×]` to delete)
+ *     - Collapsible to a 2-col right edge tab `[«]` with 1 click!
  */
 
 import net from "node:net";
@@ -15,28 +26,29 @@ import xtermPkg from "@xterm/headless";
 
 const { Terminal } = xtermPkg;
 
-// --- ANSI Style Helpers ---
+// --- ANSI Palette ---
 const RST = "\x1b[0m";
 const BOLD = "\x1b[1m";
-const DIM = "\x1b[2m";
 const FG_CYAN = "\x1b[38;2;92;225;230m";
 const FG_CLAUDE = "\x1b[38;2;245;169;127m";
 const FG_GREEN = "\x1b[38;2;126;231;135m";
 const FG_YELLOW = "\x1b[38;2;242;204;96m";
 const FG_RED = "\x1b[38;2;255;123;114m";
-const FG_GRAY = "\x1b[38;2;180;188;204m";
-const FG_DARK = "\x1b[38;2;108;116;134m";
+const FG_GRAY = "\x1b[38;2;186;194;210m";
+const FG_DARK = "\x1b[38;2;112;120;138m";
 const FG_BORDER = "\x1b[38;2;64;72;90m";
-const FG_WHITE = "\x1b[38;2;240;244;252m";
-const BG_SEL_CODEX = "\x1b[48;2;32;96;110m\x1b[38;2;245;252;255m";
-const BG_SEL_CLAUDE = "\x1b[48;2;122;74;48m\x1b[38;2;255;248;242m";
-const BG_MODAL = "\x1b[48;2;20;24;32m";
+const FG_WHITE = "\x1b[38;2;242;246;255m";
+const BG_BTN = "\x1b[48;2;36;42;56m";
+const BG_BTN_ON = "\x1b[48;2;28;76;56m";
+const BG_BTN_OFF = "\x1b[48;2;78;56;28m";
+const BG_SEL_CODEX = "\x1b[48;2;30;88;104m\x1b[38;2;245;252;255m";
+const BG_SEL_CLAUDE = "\x1b[48;2;116;68;44m\x1b[38;2;255;248;242m";
+const BG_MODAL = "\x1b[48;2;18;22;30m";
+const BG_TOP_BAR = "\x1b[48;2;22;26;36m";
 
 function charWidth(cp) {
   if (cp === 0 || cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
-  // Combining marks
   if ((cp >= 0x0300 && cp <= 0x036f) || (cp >= 0xfe00 && cp <= 0xfe0f)) return 0;
-  // CJK / Fullwidth / Emoji wide ranges
   if (
     cp >= 0x1100 &&
     (cp <= 0x115f ||
@@ -59,9 +71,7 @@ function charWidth(cp) {
 
 function strWidth(s) {
   let w = 0;
-  for (const ch of String(s || "")) {
-    w += charWidth(ch.codePointAt(0));
-  }
+  for (const ch of String(s || "")) w += charWidth(ch.codePointAt(0));
   return w;
 }
 
@@ -83,13 +93,19 @@ function truncWidth(s, maxW) {
 
 function padWidth(s, targetW) {
   const t = truncWidth(s, targetW);
-  const rem = Math.max(0, targetW - strWidth(t));
-  return t + " ".repeat(rem);
+  return t + " ".repeat(Math.max(0, targetW - strWidth(t)));
 }
 
 function shortId(s) {
   const str = String(s || "");
-  return str.length <= 10 ? str : "…" + str.slice(-8);
+  return str.length <= 10 ? str : "…" + str.slice(-6);
+}
+
+function shortModel(m) {
+  const s = String(m || "");
+  if (s.includes("astra")) return "astra";
+  if (s.includes("sol")) return "sol";
+  return truncWidth(s || "model", 8);
 }
 
 function renderBar(pct, width) {
@@ -104,7 +120,6 @@ function gaugeColor(pct) {
   return FG_GREEN;
 }
 
-// --- Parse CLI Args ---
 function parseIpcAddr() {
   const idx = process.argv.indexOf("--ipc");
   if (idx === -1 || !process.argv[idx + 1]) {
@@ -115,17 +130,86 @@ function parseIpcAddr() {
   return { host: host || "127.0.0.1", port: Number(portStr) };
 }
 
+// --- ConPTY + xterm Instance Wrapper ---
+function createPtyInstance(spec, cols, rows, onDataDirty, onExitCb) {
+  const safeCols = Math.max(20, cols);
+  const safeRows = Math.max(6, rows);
+  const xterm = new Terminal({
+    cols: safeCols,
+    rows: safeRows,
+    scrollback: 2500,
+    allowProposedApi: true,
+  });
+  const proc = pty.spawn(spec.program, spec.args || [], {
+    name: "xterm-256color",
+    cols: safeCols,
+    rows: safeRows,
+    cwd: spec.cwd || process.cwd(),
+    env: { ...spec.env, TERM: "xterm-256color", COLORTERM: "truecolor" },
+    useConpty: true,
+  });
+  const inst = { engine: spec.engine, proc, xterm, cols: safeCols, rows: safeRows, alive: true };
+  proc.onData((data) => {
+    if (inst.alive) {
+      xterm.write(data, onDataDirty);
+    }
+  });
+  proc.onExit(({ exitCode }) => {
+    inst.alive = false;
+    if (onExitCb) onExitCb(inst, exitCode ?? 0);
+  });
+  return inst;
+}
+
+function resizePtyInstance(inst, cols, rows) {
+  if (!inst || !inst.alive) return;
+  const c = Math.max(20, cols);
+  const r = Math.max(6, rows);
+  if (c === inst.cols && r === inst.rows) return;
+  inst.cols = c;
+  inst.rows = r;
+  try {
+    inst.proc.resize(c, r);
+  } catch {
+    // ignore
+  }
+  try {
+    inst.xterm.resize(c, r);
+  } catch {
+    // ignore
+  }
+}
+
+function disposePtyInstance(inst) {
+  if (!inst) return;
+  inst.alive = false;
+  try {
+    inst.proc.kill();
+  } catch {
+    // ignore
+  }
+  try {
+    inst.xterm.dispose();
+  } catch {
+    // ignore
+  }
+}
+
 // --- Application State ---
 const state = {
   mode: "launcher", // "launcher" | "workspace"
-  launcher: {
-    cwd: process.cwd(),
-    codex: { installed: false, version: "...", model: "...", isolated_dir: "", recent_sessions: [] },
-    claude: { installed: false, version: "...", model: "...", isolated_dir: "", recent_sessions: [] },
-  },
+  cwd: process.cwd(),
   selectedSide: 0, // 0 = Codex, 1 = Claude
-  leftCursor: 0,
-  rightCursor: 0,
+
+  // Live dual-native launcher PTYs (0 API calls!)
+  dualCodex: null,
+  dualClaude: null,
+  dualCodexSpec: null,
+  dualClaudeSpec: null,
+
+  // Active workspace PTY
+  activePty: null,
+  scrollOffset: 0,
 
   hud: {
     engine: "codex",
@@ -143,13 +227,18 @@ const state = {
     dlp_guard: true,
     redacted_hits: 0,
     ws_connected: false,
+    model: "gpt-6.3-astra",
+    effort: "xhigh",
     parts_chain: [],
+    recent_sessions: [],
     notice: "",
     elapsed_sec: 0,
   },
   showSidebar: true,
+  sidebarSessionsScroll: 0,
   cmdBarActive: false,
   cmdBarText: "",
+  clickZones: [], // [{ row, x1, x2, onClick }] rebuilt each sidebar render!
 
   modal: "none", // "none" | "sessions" | "parts"
   modalFilter: "",
@@ -160,13 +249,7 @@ const state = {
 
   toast: "",
   toastUntil: 0,
-
-  ptyProc: null,
-  xterm: null,
-  scrollOffset: 0,
   dirty: true,
-  lastClickTime: 0,
-  lastClickSide: -1,
 };
 
 let ipcSocket = null;
@@ -189,135 +272,182 @@ function setToast(text, secs = 5) {
 }
 
 function getLayout() {
-  const cols = Math.max(40, process.stdout.columns || 120);
-  const rows = Math.max(12, process.stdout.rows || 34);
-  if (!state.showSidebar || cols < 64) {
-    return { cols, rows, leftW: cols, sideW: 0 };
+  const cols = Math.max(44, process.stdout.columns || 120);
+  const rows = Math.max(16, process.stdout.rows || 34);
+  if (state.mode === "launcher") {
+    const halfL = Math.floor((cols - 1) / 2);
+    const halfR = cols - 1 - halfL;
+    return { cols, rows, halfL, halfR, bodyRows: Math.max(8, rows - 2), leftW: cols, sideW: 0 };
   }
-  const sideW = cols >= 130 ? 30 : 26;
-  return { cols, rows, leftW: Math.max(30, cols - sideW), sideW };
+  if (!state.showSidebar) {
+    // Collapsed 3-column right edge tab (`│« `) so user can re-expand with 1 click!
+    return { cols, rows, leftW: Math.max(30, cols - 3), sideW: 3, collapsed: true };
+  }
+  if (cols < 72) {
+    return { cols, rows, leftW: cols, sideW: 0, collapsed: false };
+  }
+  const sideW = cols >= 136 ? 32 : 29;
+  return { cols, rows, leftW: Math.max(36, cols - sideW), sideW, collapsed: false };
 }
 
-function killPty() {
-  if (state.ptyProc) {
-    try {
-      state.ptyProc.kill();
-    } catch {
-      // ignore
-    }
-    state.ptyProc = null;
-  }
-  if (state.xterm) {
-    try {
-      state.xterm.dispose();
-    } catch {
-      // ignore
-    }
-    state.xterm = null;
-  }
+function killAllPtys() {
+  disposePtyInstance(state.dualCodex);
+  disposePtyInstance(state.dualClaude);
+  disposePtyInstance(state.activePty);
+  state.dualCodex = null;
+  state.dualClaude = null;
+  state.activePty = null;
   state.scrollOffset = 0;
 }
 
-function spawnNativePty(cmd) {
-  killPty();
-  const { rows, leftW } = getLayout();
-  const xterm = new Terminal({
-    cols: leftW,
-    rows,
-    scrollback: 2500,
-    allowProposedApi: true,
+function startDualNativeLauncher(cmd) {
+  killAllPtys();
+  state.mode = "launcher";
+  state.cwd = cmd.cwd || process.cwd();
+  state.dualCodexSpec = cmd.codex || null;
+  state.dualClaudeSpec = cmd.claude || null;
+  state.allSessions = cmd.recent_sessions || [];
+  state.modal = "none";
+  state.cmdBarActive = false;
+
+  const { halfL, halfR, bodyRows } = getLayout();
+  if (state.dualCodexSpec) {
+    try {
+      state.dualCodex = createPtyInstance(
+        state.dualCodexSpec,
+        halfL,
+        bodyRows,
+        () => { state.dirty = true; },
+        null
+      );
+    } catch (e) {
+      setToast(`启动 Codex 预览失败: ${e?.message || e}`, 5);
+    }
+  }
+  if (state.dualClaudeSpec) {
+    try {
+      state.dualClaude = createPtyInstance(
+        state.dualClaudeSpec,
+        halfR,
+        bodyRows,
+        () => { state.dirty = true; },
+        null
+      );
+    } catch (e) {
+      setToast(`启动 Claude 预览失败: ${e?.message || e}`, 5);
+    }
+  }
+  state.dirty = true;
+}
+
+function adoptDualEngine(engine) {
+  const chosen = engine === "claude" ? state.dualClaude : state.dualCodex;
+  const other = engine === "claude" ? state.dualCodex : state.dualClaude;
+  disposePtyInstance(other);
+  state.dualCodex = null;
+  state.dualClaude = null;
+
+  if (!chosen || !chosen.alive) {
+    // Fallback: ask Python to spawn cleanly
+    sendEvent({ type: "select_engine", engine, resume_session_id: null });
+    return;
+  }
+
+  state.activePty = chosen;
+  state.mode = "workspace";
+  state.hud.engine = engine;
+  state.modal = "none";
+  state.cmdBarActive = false;
+  state.scrollOffset = 0;
+
+  // Wire workspace exit handler cleanly
+  chosen.proc.onExit(({ exitCode }) => {
+    if (state.activePty === chosen) {
+      state.activePty = null;
+      sendEvent({ type: "pty_exited", exit_code: exitCode ?? 0 });
+    }
   });
 
-  try {
-    const proc = pty.spawn(cmd.program, cmd.args || [], {
-      name: "xterm-256color",
-      cols: leftW,
-      rows,
-      cwd: cmd.cwd || process.cwd(),
-      env: cmd.env || process.env,
-      useConpty: true,
-    });
+  const { rows, leftW } = getLayout();
+  resizePtyInstance(chosen, leftW, rows);
+  sendEvent({ type: "adopt_engine", engine });
+  state.dirty = true;
+}
 
-    state.ptyProc = proc;
-    state.xterm = xterm;
-    state.scrollOffset = 0;
+function spawnWorkspacePty(cmd) {
+  killAllPtys();
+  state.mode = "workspace";
+  state.modal = "none";
+  state.cmdBarActive = false;
+  state.scrollOffset = 0;
+
+  const { rows, leftW } = getLayout();
+  try {
+    const inst = createPtyInstance(
+      cmd,
+      leftW,
+      rows,
+      () => { state.dirty = true; },
+      (exitedInst, code) => {
+        if (state.activePty === exitedInst) {
+          state.activePty = null;
+          sendEvent({ type: "pty_exited", exit_code: code });
+        }
+      }
+    );
+    state.activePty = inst;
     state.hud.engine = cmd.engine;
     state.hud.session_id = cmd.session_id;
     state.hud.part_index = cmd.part_index;
-    state.mode = "workspace";
-    state.modal = "none";
-    state.cmdBarActive = false;
     state.dirty = true;
-
-    proc.onData((data) => {
-      if (state.xterm === xterm) {
-        xterm.write(data, () => {
-          state.dirty = true;
-        });
-      }
-    });
-
-    proc.onExit(({ exitCode }) => {
-      if (state.ptyProc === proc) {
-        state.ptyProc = null;
-        state.mode = "launcher";
-        sendEvent({ type: "pty_exited", exit_code: exitCode ?? 0 });
-        setToast(`原生会话已退出 (exit=${exitCode ?? 0})，已返回双引擎大厅`, 4);
-        state.dirty = true;
-      }
-    });
 
     if (cmd.initial_input && String(cmd.initial_input).trim()) {
       const txt = String(cmd.initial_input);
       setTimeout(() => {
-        if (state.ptyProc === proc) {
-          proc.write(txt + "\r");
+        if (state.activePty === inst && inst.alive) {
+          inst.proc.write(txt + "\r");
         }
-      }, 1300);
+      }, 1500);
     }
   } catch (err) {
     setToast(`启动原生终端失败: ${err?.message || err}`, 6);
   }
 }
 
-function resizePtyToLayout() {
-  const { rows, leftW } = getLayout();
-  if (state.ptyProc) {
-    try {
-      state.ptyProc.resize(leftW, rows);
-    } catch {
-      // ignore
-    }
-  }
-  if (state.xterm) {
-    try {
-      state.xterm.resize(leftW, rows);
-    } catch {
-      // ignore
-    }
+function handleResize() {
+  const lay = getLayout();
+  if (state.mode === "launcher") {
+    resizePtyInstance(state.dualCodex, lay.halfL, lay.bodyRows);
+    resizePtyInstance(state.dualClaude, lay.halfR, lay.bodyRows);
+  } else if (state.activePty) {
+    resizePtyInstance(state.activePty, lay.leftW, lay.rows);
   }
   state.dirty = true;
 }
 
 function handleHostCommand(cmd) {
   switch (cmd.type) {
-    case "launcher_data": {
-      state.launcher = cmd;
-      state.leftCursor = Math.min(state.leftCursor, (cmd.codex?.recent_sessions || []).length);
-      state.rightCursor = Math.min(state.rightCursor, (cmd.claude?.recent_sessions || []).length);
+    case "spawn_dual_launcher":
+      startDualNativeLauncher(cmd);
+      break;
+    case "launcher_data":
+      // Backwards-compat fallback if launcher_data ever arrives
+      state.cwd = cmd.cwd || state.cwd;
       state.dirty = true;
       break;
-    }
     case "spawn_pty":
-      spawnNativePty(cmd);
+      spawnWorkspacePty(cmd);
       break;
     case "send_pty_input":
-      if (state.ptyProc && cmd.text) {
-        state.ptyProc.write(String(cmd.text));
+      if (state.activePty && state.activePty.alive && cmd.text) {
+        state.activePty.proc.write(String(cmd.text));
       }
       break;
     case "hud_update":
       state.hud = cmd;
+      if (Array.isArray(cmd.recent_sessions)) {
+        state.allSessions = cmd.recent_sessions;
+      }
       state.dirty = true;
       break;
     case "sessions_list":
@@ -339,7 +469,7 @@ function handleHostCommand(cmd) {
   }
 }
 
-// --- xterm Cell-to-ANSI Renderer (TrueColor + 256 + Bold/Dim/Italic/Underline/Inverse + CJK) ---
+// --- xterm Cell-to-ANSI Renderer ---
 function cellStyleSeq(cell) {
   const codes = ["0"];
   if (cell.isBold()) codes.push("1");
@@ -402,232 +532,402 @@ function renderXtermRow(buf, y, width, reusableCell) {
   return out + RST;
 }
 
-// --- Right Vertical HUD Sidebar Lines ---
-function buildSidebarRows(rows, sideW) {
-  const innerW = Math.max(10, sideW - 1);
+// --- Screen 1: LIVE Dual-Native Split Screen (Left: Real Codex | Vertical Divider | Right: Real Claude Code) ---
+function renderDualNativeLauncher(lay) {
+  const { cols, rows, halfL, halfR, bodyRows } = lay;
+  const out = [];
+
+  // Row 1: Ultra-clean interactive engine header bar
+  const codexFocus = state.selectedSide === 0;
+  const claudeFocus = state.selectedSide === 1;
+  const leftHdr = codexFocus
+    ? BOLD + BG_SEL_CODEX + padWidth(" ▸ CODEX（点此或按 1/Enter 进入）", halfL) + RST
+    : BG_TOP_BAR + FG_GRAY + padWidth("   CODEX  [点左屏或按 1]", halfL) + RST;
+  const rightHdr = claudeFocus
+    ? BOLD + BG_SEL_CLAUDE + padWidth(" ▸ CLAUDE CODE（点此或按 2/Enter 进入）", halfR) + RST
+    : BG_TOP_BAR + FG_GRAY + padWidth("   CLAUDE CODE  [点右屏或按 2]", halfR) + RST;
+  out.push(`\x1b[1;1H` + leftHdr + FG_BORDER + "│" + RST + rightHdr);
+
+  // Rows 2 .. rows-1: REAL LIVE ConPTY screens side by side!
+  const cBuf = state.dualCodex ? state.dualCodex.xterm.buffer.active : null;
+  const ccBuf = state.dualClaude ? state.dualClaude.xterm.buffer.active : null;
+  const cCell = cBuf ? cBuf.getNullCell() : null;
+  const ccCell = ccBuf ? ccBuf.getNullCell() : null;
+  const cBase = cBuf ? cBuf.viewportY : 0;
+  const ccBase = ccBuf ? ccBuf.viewportY : 0;
+
+  for (let r = 0; r < bodyRows; r++) {
+    const leftRow = cBuf
+      ? renderXtermRow(cBuf, cBase + r, halfL, cCell)
+      : FG_DARK + padWidth(r === 2 ? "  正在启动原生 Codex…" : "", halfL) + RST;
+    const rightRow = ccBuf
+      ? renderXtermRow(ccBuf, ccBase + r, halfR, ccCell)
+      : FG_DARK + padWidth(r === 2 ? "  正在启动原生 Claude Code…" : "", halfR) + RST;
+    out.push(`\x1b[${r + 2};1H` + leftRow + FG_BORDER + "│" + RST + rightRow);
+  }
+
+  // Bottom 1-line calm status bar
+  const histCount = state.allSessions.length;
+  const footerTxt = state.toast
+    ? FG_YELLOW + padWidth(" " + state.toast, cols) + RST
+    : BG_TOP_BAR +
+      FG_DARK +
+      padWidth(
+        ` ✦ SEAM 独立隔离 · 直接点击左/右原生界面进入 · ←/→ 切选 · 1/2 速启 · F3 追溯过往会话(${histCount}) · Esc 退出`,
+        cols
+      ) +
+      RST;
+  out.push(`\x1b[${rows};1H` + footerTxt);
+  return out.join("");
+}
+
+// --- Screen 2: Clickable Right Vertical Control Dock ---
+function buildClickableSidebar(rows, sideW, leftW) {
+  state.clickZones = [];
+  const xBase = leftW + 2; // 1-indexed terminal column right after the vertical divider `│`
+
+  // Collapsed 3-col tab mode (`│« `)
+  if (sideW <= 3) {
+    const out = [];
+    for (let r = 0; r < rows; r++) {
+      if (r === 0) {
+        out.push(BOLD + FG_CYAN + "« " + RST);
+        state.clickZones.push({
+          row: 1,
+          x1: leftW + 1,
+          x2: leftW + 3,
+          onClick: () => {
+            state.showSidebar = true;
+            handleResize();
+          },
+        });
+      } else {
+        out.push("  ");
+      }
+    }
+    return out;
+  }
+
+  const innerW = sideW - 1;
   const hud = state.hud;
   const accent = hud.engine === "claude" ? FG_CLAUDE : FG_CYAN;
   const engBadge = hud.engine === "claude" ? "CLAUDE" : "CODEX";
-  const barW = Math.max(8, Math.min(20, innerW - 3));
+  const barW = Math.max(8, Math.min(18, innerW - 12));
   const callsPct = hud.soft_calls > 0 ? Math.min(100, Math.round((hud.api_calls * 100) / hud.soft_calls)) : 0;
   const tokPct = hud.soft_tokens > 0 ? Math.min(100, Math.round((hud.input_tokens * 100) / hud.soft_tokens)) : 0;
 
   const lines = [];
-  const push = (ansiPrefix, rawText) => {
-    lines.push(ansiPrefix + padWidth(rawText, innerW) + RST);
-  };
-  const pushDual = (leftAnsi, leftTxt, rightAnsi, rightTxt) => {
-    const lw = strWidth(leftTxt);
-    const availR = Math.max(0, innerW - lw);
-    const rt = truncWidth(rightTxt, availR);
-    const pad = Math.max(0, innerW - lw - strWidth(rt));
-    lines.push(leftAnsi + leftTxt + RST + rightAnsi + rt + RST + " ".repeat(pad));
+  const addZone = (row1, colOffset, width, onClick) => {
+    state.clickZones.push({
+      row: row1,
+      x1: xBase + colOffset,
+      x2: xBase + colOffset + Math.max(1, width) - 1,
+      onClick,
+    });
   };
 
-  pushDual(BOLD + FG_WHITE, " ✦ SEAM · ", BOLD + accent, engBadge);
-  push(FG_GRAY, " " + hud.title);
-  push(FG_DARK, ` id:${shortId(hud.session_id)} · 独立隔离`);
-  push(FG_BORDER, " " + "─".repeat(Math.max(4, innerW - 2)));
-
-  if (hud.stage === "running") {
-    pushDual(FG_GREEN, " ● ", FG_WHITE, `运行中 ${hud.elapsed_sec}s`);
-  } else if (hud.stage === "rolling") {
-    push(FG_YELLOW, " ↻ 无感换段中…");
-  } else {
-    pushDual(FG_DARK, " ○ ", FG_GRAY, "就绪 · 原生模式");
-  }
-
-  pushDual(
-    BOLD + accent,
-    ` Part ${hud.part_index} `,
-    hud.ws_connected ? FG_GREEN : FG_DARK,
-    hud.ws_connected ? " ● WS" : " HTTP"
-  );
-  push("", "");
-
-  pushDual(FG_DARK, " 轮次 ", BOLD + gaugeColor(callsPct), `${hud.api_calls}/${hud.soft_calls}`);
-  push(gaugeColor(callsPct), " " + renderBar(callsPct, barW));
-
-  pushDual(
-    FG_DARK,
-    " 上下文 ",
-    BOLD + gaugeColor(tokPct),
-    `${Math.floor(hud.input_tokens / 1000)}K/${Math.floor(hud.soft_tokens / 1000)}K`
-  );
-  push(gaugeColor(tokPct), " " + renderBar(tokPct, barW));
-
-  const cacheStr = hud.cache_pct != null ? `${hud.cache_pct}%` : "--";
-  pushDual(FG_DARK, " 缓存 ", FG_GREEN, `${cacheStr}   续接 ${hud.auto_used}/${hud.auto_max}`);
-  pushDual(
-    FG_DARK,
-    " 脱敏 ",
-    hud.dlp_guard ? FG_GREEN : FG_YELLOW,
-    `${hud.dlp_guard ? "ON" : "OFF"} (洗${hud.redacted_hits})`
-  );
-
-  const chain = hud.parts_chain || [];
-  if (chain.length > 0) {
-    push("", "");
-    push(FG_DARK, " ── 段链路 ──");
-    for (const p of chain.slice(-4)) {
-      const active = p.status === "active";
-      push(active ? accent : FG_DARK, ` ${active ? "●" : "✓"} P${p.part_index} · ${p.api_calls}轮`);
-    }
-  }
-
-  const noticeText = state.toast || hud.notice;
-  if (noticeText) {
-    push("", "");
-    push(FG_YELLOW, " " + noticeText);
-  }
-
-  // Reserve bottom lines for shortcuts + `:` command box
-  const shortcuts = [
-    [FG_DARK, " ── 快捷键 ──"],
-    [FG_GRAY, " F2 手动换段"],
-    [FG_GRAY, " F3 追溯过往会话"],
-    [FG_GRAY, " F4 实时脱敏开关"],
-    [FG_GRAY, " F5 返回双引擎大厅"],
-    [FG_GRAY, " F6 查看段链路"],
-    [FG_GRAY, " F9 折叠右侧栏"],
-  ];
-
-  const footerHeight = shortcuts.length + 2;
-  const maxBody = Math.max(0, rows - footerHeight);
-  const out = lines.slice(0, maxBody);
-  while (out.length < maxBody) {
-    out.push(" ".repeat(innerW));
-  }
-  for (const [st, txt] of shortcuts) {
-    if (out.length < rows - 2) {
-      out.push(st + padWidth(txt, innerW) + RST);
-    }
-  }
-
-  // Bottom `:` command bar inside right sidebar
-  if (out.length < rows - 1) {
-    out.push((state.cmdBarActive ? accent : FG_BORDER) + "─".repeat(innerW) + RST);
-  }
-  if (out.length < rows) {
-    if (state.cmdBarActive) {
-      out.push(BOLD + accent + " :" + FG_WHITE + padWidth(state.cmdBarText, innerW - 2) + RST);
-    } else {
-      out.push(FG_DARK + padWidth(" Ctrl+P 侧栏指令", innerW) + RST);
-    }
-  }
-  while (out.length < rows) {
-    out.push(" ".repeat(innerW));
-  }
-  return out;
-}
-
-// --- Screen 1: Dual-Engine Split Launcher ---
-function renderLauncher(cols, rows) {
-  const halfL = Math.floor((cols - 1) / 2);
-  const halfR = cols - 1 - halfL;
-  const out = [];
-
-  // Header (row 1..2)
-  out.push(
-    `\x1b[1;1H` +
-      BOLD +
-      FG_CYAN +
-      " ✦ SEAM " +
-      RST +
-      FG_DARK +
-      "· 双引擎完全隔离工作台 · " +
-      FG_GRAY +
-      padWidth(state.launcher.cwd || "", Math.max(4, cols - 34)) +
-      RST
-  );
-  out.push(`\x1b[2;1H` + FG_BORDER + "─".repeat(cols) + RST);
-
-  const bodyRows = Math.max(6, rows - 4);
-  const buildCardLines = (title, hotkey, accent, selBg, info, focused, cursor, w) => {
-    const padX = 2;
-    const iw = Math.max(10, w - padX * 2);
-    const L = [];
-    const add = (ansi, txt) => L.push(" ".repeat(padX) + ansi + padWidth(txt, iw) + RST + " ".repeat(padX));
-
-    add("", "");
-    add(
-      focused ? BOLD + accent : FG_GRAY,
-      `${focused ? "▸ " : "  "}${title}   [按 ${hotkey} 速启]`
-    );
-    add("", "");
-    add(
-      info.installed ? FG_GREEN : FG_RED,
-      `  引擎状态  ${info.installed ? "● " + info.version : "○ 未检测到本机 CLI"}`
-    );
-    add(FG_WHITE, `  默认模型  ${info.model || "--"}`);
-    add(FG_DARK, `  隔离配置  ${info.isolated_dir || "--"}`);
-    add("", "");
-    add(focused ? accent : FG_BORDER, "─".repeat(iw));
-
-    const newSel = focused && cursor === 0;
-    add(
-      newSel ? BOLD + selBg : accent,
-      newSel ? " ▸ + 新建独立隔离会话 (Enter) " : "   + 新建独立隔离会话"
-    );
-
-    const rec = info.recent_sessions || [];
-    if (rec.length === 0) {
-      add(FG_DARK, "   (暂无独立过往会话，回车直接开启)");
-    } else {
-      add(FG_DARK, "   ── 过往会话（↑/↓ 选择直接续接）──");
-      for (let i = 0; i < Math.min(rec.length, Math.max(1, bodyRows - 12)); i++) {
-        const s = rec[i];
-        const sel = focused && cursor === i + 1;
-        const suffix = ` (${s.parts_count}段·${s.total_calls}轮)`;
-        const titleMax = Math.max(6, iw - strWidth(suffix) - 4);
-        const rowTxt = ` ${sel ? "▸" : "•"} ${truncWidth(s.title, titleMax)}${suffix}`;
-        add(sel ? BOLD + selBg : FG_GRAY, rowTxt);
+  // Helper to compose a row out of clickable/plain segments: [{ text, style, onClick? }]
+  const pushRow = (segments) => {
+    const row1 = lines.length + 1;
+    let rendered = "";
+    let col = 0;
+    for (const seg of segments) {
+      const rem = innerW - col;
+      if (rem <= 0) break;
+      const t = truncWidth(seg.text, rem);
+      const tw = strWidth(t);
+      if (seg.onClick && tw > 0) {
+        addZone(row1, col, tw, seg.onClick);
       }
+      rendered += (seg.style || "") + t + RST;
+      col += tw;
     }
-
-    while (L.length < bodyRows) {
-      L.push(" ".repeat(w));
-    }
-    return L.slice(0, bodyRows);
+    if (col < innerW) rendered += " ".repeat(innerW - col);
+    lines.push(rendered);
   };
 
-  const leftLines = buildCardLines(
-    "C O D E X",
-    "1",
-    FG_CYAN,
-    BG_SEL_CODEX,
-    state.launcher.codex,
-    state.selectedSide === 0,
-    state.leftCursor,
-    halfL
-  );
-  const rightLines = buildCardLines(
-    "C L A U D E   C O D E",
-    "2",
-    FG_CLAUDE,
-    BG_SEL_CLAUDE,
-    state.launcher.claude,
-    state.selectedSide === 1,
-    state.rightCursor,
-    halfR
-  );
+  const pushSep = () => {
+    lines.push(FG_BORDER + "─".repeat(innerW) + RST);
+  };
 
-  for (let i = 0; i < bodyRows; i++) {
-    out.push(`\x1b[${i + 3};1H` + leftLines[i] + FG_BORDER + "│" + RST + rightLines[i]);
+  // Row 1: Brand + Clickable [大厅] & [»] collapse buttons
+  const leftTag = ` ✦ ${engBadge}`;
+  const rightBtnsW = 11; // " [大厅] [»]"
+  const gap1 = Math.max(1, innerW - strWidth(leftTag) - rightBtnsW);
+  pushRow([
+    { text: leftTag, style: BOLD + accent },
+    { text: " ".repeat(gap1) },
+    {
+      text: "[大厅]",
+      style: BG_BTN + FG_GRAY,
+      onClick: () => {
+        killAllPtys();
+        sendEvent({ type: "action", name: "back_launcher", arg: null });
+      },
+    },
+    { text: " " },
+    {
+      text: "[»]",
+      style: BG_BTN + FG_DARK,
+      onClick: () => {
+        state.showSidebar = false;
+        handleResize();
+      },
+    },
+  ]);
+
+  // Row 2: Status + Part + WS
+  const stDot = hud.stage === "running" ? "●" : hud.stage === "rolling" ? "↻" : "○";
+  const stColor = hud.stage === "running" ? FG_GREEN : hud.stage === "rolling" ? FG_YELLOW : FG_DARK;
+  const stText = hud.stage === "running" ? `运行 ${hud.elapsed_sec}s` : hud.stage === "rolling" ? "换段中" : "就绪";
+  pushRow([
+    { text: ` ${stDot} ${stText}  `, style: stColor },
+    { text: `P${hud.part_index}`, style: BOLD + accent },
+    { text: hud.ws_connected ? "  ●WS" : "  HTTP", style: hud.ws_connected ? FG_GREEN : FG_DARK },
+    { text: hud.cache_pct != null ? `  ${hud.cache_pct}%` : "", style: FG_GREEN },
+  ]);
+
+  // Row 3..4: Calls & Context Gauges
+  pushRow([
+    { text: " 轮次 ", style: FG_DARK },
+    { text: padWidth(`${hud.api_calls}/${hud.soft_calls}`, 6), style: BOLD + gaugeColor(callsPct) },
+    { text: renderBar(callsPct, barW), style: gaugeColor(callsPct) },
+  ]);
+  pushRow([
+    { text: " 文本 ", style: FG_DARK },
+    {
+      text: padWidth(`${Math.floor(hud.input_tokens / 1000)}K`, 6),
+      style: BOLD + gaugeColor(tokPct),
+    },
+    { text: renderBar(tokPct, barW), style: gaugeColor(tokPct) },
+  ]);
+  pushSep();
+
+  // --- Clickable Tuners (Direct Mouse Control!) ---
+  pushRow([{ text: " 快捷调节（直接点）", style: FG_DARK }]);
+
+  // Consecutive auto-rollover tuner [-] 0/5 [+]
+  pushRow([
+    { text: " 连续续接 ", style: FG_GRAY },
+    {
+      text: "[-]",
+      style: BOLD + BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "adjust_auto", arg: "-1" }),
+    },
+    { text: ` ${hud.auto_used}/${hud.auto_max} `, style: BOLD + FG_WHITE },
+    {
+      text: "[+]",
+      style: BOLD + BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "adjust_auto", arg: "1" }),
+    },
+  ]);
+
+  // Rollover calls watermark tuner [-] 85轮 [+]
+  pushRow([
+    { text: " 换段水位 ", style: FG_GRAY },
+    {
+      text: "[-]",
+      style: BOLD + BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "adjust_calls", arg: "-5" }),
+    },
+    { text: ` ${hud.soft_calls}轮 `, style: BOLD + FG_WHITE },
+    {
+      text: "[+]",
+      style: BOLD + BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "adjust_calls", arg: "5" }),
+    },
+  ]);
+
+  // Live DLP Redaction Toggle
+  pushRow([
+    { text: " 实时脱敏 ", style: FG_GRAY },
+    {
+      text: hud.dlp_guard ? " ● ON  " : " ○ OFF ",
+      style: BOLD + (hud.dlp_guard ? BG_BTN_ON + FG_GREEN : BG_BTN_OFF + FG_YELLOW),
+      onClick: () => sendEvent({ type: "action", name: "toggle_dlp", arg: null }),
+    },
+    { text: ` 洗${hud.redacted_hits}处`, style: hud.redacted_hits > 0 ? FG_CYAN : FG_DARK },
+  ]);
+
+  // Model & Effort Cyclers
+  const modelSegs = [
+    { text: " 模型 ", style: FG_GRAY },
+    {
+      text: `[${shortModel(hud.model)}▾]`,
+      style: BG_BTN + FG_WHITE,
+      onClick: () => sendEvent({ type: "action", name: "cycle_model", arg: null }),
+    },
+  ];
+  if (hud.engine === "codex") {
+    modelSegs.push({ text: " " });
+    modelSegs.push({
+      text: `[${hud.effort || "xhigh"}▾]`,
+      style: BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "cycle_effort", arg: null }),
+    });
+  }
+  pushRow(modelSegs);
+  pushSep();
+
+  // --- One-Click Action Buttons ---
+  pushRow([
+    { text: " " },
+    {
+      text: " ↻ 立即换段 ",
+      style: BOLD + BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "new_part", arg: null }),
+    },
+    { text: " " },
+    {
+      text: " + 新会话 ",
+      style: BOLD + BG_BTN + FG_GREEN,
+      onClick: () => sendEvent({ type: "action", name: "new_session", arg: null }),
+    },
+  ]);
+  pushRow([
+    { text: " " },
+    {
+      text: " ⇄ 双引擎 ",
+      style: BG_BTN + FG_CLAUDE,
+      onClick: () => {
+        killAllPtys();
+        sendEvent({ type: "action", name: "back_launcher", arg: null });
+      },
+    },
+    { text: " " },
+    {
+      text: " 段链路 ",
+      style: BG_BTN + FG_GRAY,
+      onClick: () => {
+        state.modal = "parts";
+        state.modalCursor = 0;
+        sendEvent({ type: "action", name: "open_parts", arg: null });
+        state.dirty = true;
+      },
+    },
+    { text: " " },
+    {
+      text: "清空",
+      style: BG_BTN + FG_DARK,
+      onClick: () => sendEvent({ type: "action", name: "prune_empty", arg: null }),
+    },
+  ]);
+  pushSep();
+
+  // --- Inline Scrollable & Clickable Past Sessions List (Titles + Switch + Delete!) ---
+  const sessions = hud.recent_sessions || state.allSessions || [];
+  const hdrTitle = ` 过往会话(${sessions.length})`;
+  const hdrGap = Math.max(1, innerW - strWidth(hdrTitle) - 6);
+  pushRow([
+    { text: hdrTitle, style: FG_DARK },
+    { text: " ".repeat(hdrGap) },
+    {
+      text: "[🔍搜]",
+      style: BG_BTN + FG_CYAN,
+      onClick: () => {
+        state.modal = "sessions";
+        state.modalAllEngines = true;
+        state.modalFilter = "";
+        state.modalCursor = 0;
+        sendEvent({ type: "action", name: "open_sessions", arg: null });
+        state.dirty = true;
+      },
+    },
+  ]);
+
+  // Reserve bottom 4 rows: notice + lineage pill + sep + command bar
+  const reserveBottom = 4;
+  const availSessRows = Math.max(1, rows - lines.length - reserveBottom);
+
+  // Current active session header line
+  pushRow([
+    { text: " ● ", style: accent },
+    { text: truncWidth(hud.title || "新会话", innerW - 4), style: BOLD + FG_WHITE },
+  ]);
+
+  const otherSessions = sessions.filter((s) => s.session_id !== hud.session_id);
+  const listSlots = Math.max(0, availSessRows - 1);
+  if (otherSessions.length === 0) {
+    if (listSlots > 0) {
+      pushRow([{ text: "   (暂无其他历史会话)", style: FG_DARK }]);
+    }
+  } else {
+    state.sidebarSessionsScroll = Math.max(
+      0,
+      Math.min(state.sidebarSessionsScroll, Math.max(0, otherSessions.length - listSlots))
+    );
+    const slice = otherSessions.slice(state.sidebarSessionsScroll, state.sidebarSessionsScroll + listSlots);
+    for (const s of slice) {
+      const badge = s.engine === "claude" ? "CC" : "CX";
+      const bColor = s.engine === "claude" ? FG_CLAUDE : FG_CYAN;
+      const titleBudget = Math.max(6, innerW - 10);
+      const tStr = padWidth(s.title || shortId(s.session_id), titleBudget);
+      pushRow([
+        { text: " " },
+        {
+          text: `[${badge}]`,
+          style: bColor,
+          onClick: () => sendEvent({ type: "action", name: "resume_session", arg: s.session_id }),
+        },
+        {
+          text: " " + tStr,
+          style: FG_GRAY,
+          onClick: () => sendEvent({ type: "action", name: "resume_session", arg: s.session_id }),
+        },
+        {
+          text: "[×]",
+          style: FG_DARK,
+          onClick: () => sendEvent({ type: "action", name: "delete_session", arg: s.session_id }),
+        },
+      ]);
+    }
   }
 
-  // Footer
-  out.push(`\x1b[${rows - 1};1H` + FG_BORDER + "─".repeat(cols) + RST);
-  const footerMsg = state.toast
-    ? FG_YELLOW + padWidth(" " + state.toast, cols) + RST
-    : FG_DARK +
-      padWidth(
-        " ←/→ 或点击切引擎 · ↑/↓ 选新建或过往会话 · Enter 进入原生界面 · 1/2 速启 · F3 全局追溯 · Esc 退出",
-        cols
-      ) +
-      RST;
-  out.push(`\x1b[${rows};1H` + footerMsg);
-  return out.join("");
+  while (lines.length < rows - reserveBottom) {
+    lines.push(" ".repeat(innerW));
+  }
+
+  // Notice / Toast line
+  const msg = state.toast || hud.notice;
+  if (msg) {
+    pushRow([{ text: " " + msg, style: FG_YELLOW }]);
+  } else {
+    const chainStr = (hud.parts_chain || [])
+      .slice(-4)
+      .map((p) => `${p.status === "active" ? "●" : "✓"}P${p.part_index}`)
+      .join(" ");
+    pushRow([
+      {
+        text: " 链路 " + (chainStr || `●P${hud.part_index}`),
+        style: FG_DARK,
+        onClick: () => {
+          state.modal = "parts";
+          state.modalCursor = 0;
+          sendEvent({ type: "action", name: "open_parts", arg: null });
+          state.dirty = true;
+        },
+      },
+    ]);
+  }
+
+  // Quick isolation badge
+  pushRow([{ text: " 🔒 独立隔离 · 不碰原配置", style: FG_DARK }]);
+
+  // Bottom `:` command bar
+  pushSep();
+  const cmdRow1 = lines.length + 1;
+  addZone(cmdRow1, 0, innerW, () => {
+    state.cmdBarActive = true;
+    state.dirty = true;
+  });
+  if (state.cmdBarActive) {
+    lines.push(BOLD + accent + " :" + FG_WHITE + padWidth(state.cmdBarText, innerW - 2) + RST);
+  } else {
+    lines.push(FG_DARK + padWidth(" : 点此 / Ctrl+P 输指令", innerW) + RST);
+  }
+
+  while (lines.length < rows) lines.push(" ".repeat(innerW));
+  return lines.slice(0, rows);
 }
 
 // --- Overlay Modals (`sessions` & `parts`) ---
@@ -646,7 +946,7 @@ function getFilteredSessions() {
 
 function renderModalOverlay(cols, rows) {
   if (state.modal === "none") return "";
-  const w = Math.max(44, Math.min(cols - 4, Math.floor(cols * 0.78)));
+  const w = Math.max(46, Math.min(cols - 4, Math.floor(cols * 0.78)));
   const h = Math.max(10, Math.min(rows - 4, Math.floor(rows * 0.68)));
   const x0 = Math.floor((cols - w) / 2) + 1;
   const y0 = Math.floor((rows - h) / 2) + 1;
@@ -657,12 +957,9 @@ function renderModalOverlay(cols, rows) {
     state.modal === "sessions"
       ? ` 追溯过往会话 [${state.modalAllEngines ? "全部引擎" : state.hud.engine}] · Tab切范围 · Enter续接 · d删除 · Esc关闭 `
       : ` 多段血缘链路 · Enter 从该段分支继续 · Esc 关闭 `;
-
-  buf.push(`\x1b[${y0};${x0}H` + BG_MODAL + FG_CYAN + "╭" + padWidth(title, iw).replace(/ /g, "─") + "╮" + RST);
-  // Actually render clean title inside top border
   const tTrunc = truncWidth(title, Math.max(4, iw - 2));
   const remBar = Math.max(0, iw - strWidth(tTrunc));
-  buf[0] = `\x1b[${y0};${x0}H` + BG_MODAL + FG_CYAN + "╭" + BOLD + tTrunc + RST + BG_MODAL + FG_CYAN + "─".repeat(remBar) + "╮" + RST;
+  buf.push(`\x1b[${y0};${x0}H` + BG_MODAL + FG_CYAN + "╭" + BOLD + tTrunc + RST + BG_MODAL + FG_CYAN + "─".repeat(remBar) + "╮" + RST);
 
   const contentRows = [];
   if (state.modal === "sessions") {
@@ -721,18 +1018,18 @@ function renderFrame() {
   if (!state.dirty) return;
   state.dirty = false;
 
-  const { cols, rows, leftW, sideW } = getLayout();
-  let frame = "\x1b[?2026h\x1b[?25l"; // Synchronized update start + hide cursor
-
+  const lay = getLayout();
+  let frame = "\x1b[?2026h\x1b[?25l";
   let cursorSeq = "";
+
   if (state.mode === "launcher") {
-    frame += renderLauncher(cols, rows);
+    frame += renderDualNativeLauncher(lay);
   } else {
-    const sideRows = sideW > 0 ? buildSidebarRows(rows, sideW) : null;
-    if (state.xterm) {
-      const buf = state.xterm.buffer.active;
-      const baseY = buf.viewportY;
-      const topY = Math.max(0, baseY - state.scrollOffset);
+    const { cols, rows, leftW, sideW } = lay;
+    const sideRows = sideW > 0 ? buildClickableSidebar(rows, sideW, leftW) : null;
+    if (state.activePty) {
+      const buf = state.activePty.xterm.buffer.active;
+      const topY = Math.max(0, buf.viewportY - state.scrollOffset);
       const cell = buf.getNullCell();
       for (let r = 0; r < rows; r++) {
         const leftStr = renderXtermRow(buf, topY + r, leftW, cell);
@@ -751,21 +1048,21 @@ function renderFrame() {
         frame += `\x1b[${r + 1};1H` + msg + rightStr;
       }
     }
-    if (state.cmdBarActive && state.modal === "none" && sideW > 0) {
+    if (state.cmdBarActive && state.modal === "none" && sideW > 3) {
       const cx = Math.min(cols, leftW + 4 + strWidth(state.cmdBarText));
       cursorSeq = `\x1b[${rows};${cx}H\x1b[?25h`;
     }
   }
 
   if (state.modal !== "none") {
-    frame += renderModalOverlay(cols, rows);
+    frame += renderModalOverlay(lay.cols, lay.rows);
   }
 
-  frame += cursorSeq + "\x1b[?2026l"; // Synchronized update end
+  frame += cursorSeq + "\x1b[?2026l";
   process.stdout.write(frame);
 }
 
-// --- Input Dispatcher (Zero-Translation Forwarding to Native CLI + Hotkey/Mouse Interception) ---
+// --- Input & Hit-Tested Mouse Dispatcher ---
 const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/;
 
 function submitSidebarCommand(raw) {
@@ -773,7 +1070,7 @@ function submitSidebarCommand(raw) {
   if (!clean) return;
   if (clean === "sessions" || clean === "resume" || clean === "switch") {
     state.modal = "sessions";
-    state.modalAllEngines = false;
+    state.modalAllEngines = true;
     state.modalFilter = "";
     state.modalCursor = 0;
     sendEvent({ type: "action", name: "open_sessions", arg: null });
@@ -782,8 +1079,7 @@ function submitSidebarCommand(raw) {
     state.modalCursor = 0;
     sendEvent({ type: "action", name: "open_parts", arg: null });
   } else if (clean === "launcher" || clean === "home") {
-    killPty();
-    state.mode = "launcher";
+    killAllPtys();
     sendEvent({ type: "action", name: "back_launcher", arg: null });
   } else {
     sendEvent({ type: "action", name: "command", arg: clean });
@@ -792,42 +1088,27 @@ function submitSidebarCommand(raw) {
 }
 
 function handleMouse(btn, x, y, kind) {
-  const { cols, leftW } = getLayout();
+  const lay = getLayout();
+
   if (state.modal === "sessions") {
     if (btn === 64) state.modalCursor = Math.max(0, state.modalCursor - 1);
     else if (btn === 65) state.modalCursor += 1;
     state.dirty = true;
     return;
   }
+
+  // Screen 1 (Dual-Native Split): Clicking Left half adopts Codex, Right half adopts Claude Code!
   if (state.mode === "launcher") {
     if (kind === "M" && btn === 0) {
-      const side = x <= Math.floor(cols / 2) ? 0 : 1;
-      const now = Date.now();
-      const isDouble = side === state.lastClickSide && now - state.lastClickTime < 400;
-      state.selectedSide = side;
-      state.lastClickSide = side;
-      state.lastClickTime = now;
-      if (isDouble) {
-        launchCurrentLauncherSelection();
-      }
-      state.dirty = true;
-    } else if (btn === 64) {
-      if (state.selectedSide === 0) state.leftCursor = Math.max(0, state.leftCursor - 1);
-      else state.rightCursor = Math.max(0, state.rightCursor - 1);
-      state.dirty = true;
-    } else if (btn === 65) {
-      if (state.selectedSide === 0) {
-        state.leftCursor = Math.min((state.launcher.codex?.recent_sessions || []).length, state.leftCursor + 1);
-      } else {
-        state.rightCursor = Math.min((state.launcher.claude?.recent_sessions || []).length, state.rightCursor + 1);
-      }
-      state.dirty = true;
+      const engine = x <= lay.halfL ? "codex" : "claude";
+      state.selectedSide = engine === "codex" ? 0 : 1;
+      adoptDualEngine(engine);
     }
     return;
   }
 
-  // Workspace mouse
-  if (x <= leftW) {
+  // Screen 2 (Workspace): Left pane scroll / focus vs Right Dock clickable hit zones!
+  if (x <= lay.leftW) {
     if (kind === "M" && btn === 0) {
       state.cmdBarActive = false;
       state.dirty = true;
@@ -838,25 +1119,34 @@ function handleMouse(btn, x, y, kind) {
       state.scrollOffset = Math.max(0, state.scrollOffset - 3);
       state.dirty = true;
     }
-  } else if (kind === "M" && btn === 0) {
-    state.cmdBarActive = true;
-    state.dirty = true;
+    return;
   }
-}
 
-function launchCurrentLauncherSelection() {
-  const isCodex = state.selectedSide === 0;
-  const eng = isCodex ? "codex" : "claude";
-  const cur = isCodex ? state.leftCursor : state.rightCursor;
-  const list = isCodex ? state.launcher.codex?.recent_sessions || [] : state.launcher.claude?.recent_sessions || [];
-  const resumeSid = cur > 0 && list[cur - 1] ? list[cur - 1].session_id : null;
-  sendEvent({ type: "select_engine", engine: eng, resume_session_id: resumeSid });
+  // Right sidebar interactions
+  if (btn === 64) {
+    state.sidebarSessionsScroll = Math.max(0, state.sidebarSessionsScroll - 1);
+    state.dirty = true;
+    return;
+  }
+  if (btn === 65) {
+    state.sidebarSessionsScroll += 1;
+    state.dirty = true;
+    return;
+  }
+  if (kind === "M" && btn === 0) {
+    for (const z of state.clickZones) {
+      if (y === z.row && x >= z.x1 && x <= z.x2) {
+        z.onClick();
+        state.dirty = true;
+        return;
+      }
+    }
+  }
 }
 
 function handleRawInput(chunkBuf) {
   let s = chunkBuf.toString("utf8");
 
-  // Extract SGR mouse sequences cleanly
   while (s.length > 0) {
     const mm = SGR_MOUSE_RE.exec(s);
     if (mm) {
@@ -865,52 +1155,39 @@ function handleRawInput(chunkBuf) {
       continue;
     }
 
-    // Check seam global function keys (Windows Terminal / xterm sequences)
-    // F2 = \x1bOQ or \x1b[12~
-    // F3 = \x1bOR or \x1b[13~
-    // F4 = \x1bOS or \x1b[14~
-    // F5 = \x1b[15~
-    // F6 = \x1b[17~
-    // F9 = \x1b[20~
-    const fkeyMatch = /^(?:\x1bO([QRS])|\x1b\[(12|13|14|15|17|20)~)/.exec(s);
+    // Global function keys (leaving F2 free for Codex's native warning viewer!)
+    // F3 = \x1bOR or \x1b[13~ | F4 = \x1bOS or \x1b[14~ | F5 = \x1b[15~ | F6 = \x1b[17~ | F8 = \x1b[19~ | F9 = \x1b[20~
+    const fkeyMatch = /^(?:\x1bO([RS])|\x1b\[(13|14|15|17|19|20)~)/.exec(s);
     if (fkeyMatch) {
       const code = fkeyMatch[1] || fkeyMatch[2];
       s = s.slice(fkeyMatch[0].length);
-      if (state.mode === "workspace" && state.modal === "none") {
-        if (code === "Q" || code === "12") sendEvent({ type: "action", name: "new_part", arg: null });
-        else if (code === "R" || code === "13") {
-          state.modal = "sessions";
-          state.modalAllEngines = false;
-          state.modalFilter = "";
-          state.modalCursor = 0;
-          sendEvent({ type: "action", name: "open_sessions", arg: null });
-        } else if (code === "S" || code === "14") sendEvent({ type: "action", name: "toggle_dlp", arg: null });
-        else if (code === "15") {
-          killPty();
-          state.mode = "launcher";
-          sendEvent({ type: "action", name: "back_launcher", arg: null });
-        } else if (code === "17") {
-          state.modal = "parts";
-          state.modalCursor = 0;
-          sendEvent({ type: "action", name: "open_parts", arg: null });
-        } else if (code === "20") {
-          state.showSidebar = !state.showSidebar;
-          resizePtyToLayout();
-        }
-        state.dirty = true;
-        continue;
-      } else if (state.mode === "launcher" && (code === "R" || code === "13")) {
+      if (code === "R" || code === "13") {
         state.modal = "sessions";
         state.modalAllEngines = true;
         state.modalFilter = "";
         state.modalCursor = 0;
         sendEvent({ type: "action", name: "open_sessions", arg: null });
-        state.dirty = true;
-        continue;
+      } else if (state.mode === "workspace" && state.modal === "none") {
+        if (code === "S" || code === "14") sendEvent({ type: "action", name: "toggle_dlp", arg: null });
+        else if (code === "15") {
+          killAllPtys();
+          sendEvent({ type: "action", name: "back_launcher", arg: null });
+        } else if (code === "17") {
+          state.modal = "parts";
+          state.modalCursor = 0;
+          sendEvent({ type: "action", name: "open_parts", arg: null });
+        } else if (code === "19") {
+          sendEvent({ type: "action", name: "new_part", arg: null });
+        } else if (code === "20") {
+          state.showSidebar = !state.showSidebar;
+          handleResize();
+        }
       }
+      state.dirty = true;
+      continue;
     }
 
-    // Modal input handling
+    // Modal keys
     if (state.modal !== "none") {
       if (s === "\x1b") {
         state.modal = "none";
@@ -953,7 +1230,7 @@ function handleRawInput(chunkBuf) {
       return;
     }
 
-    // Screen 1: Launcher input handling
+    // Screen 1: Dual-Native Split Launcher keys
     if (state.mode === "launcher") {
       if (s === "\x1b" || s === "q" || s === "\x03") {
         cleanupAndExit(0);
@@ -964,38 +1241,23 @@ function handleRawInput(chunkBuf) {
         state.selectedSide = 1;
       } else if (s === "\t") {
         state.selectedSide = 1 - state.selectedSide;
-      } else if (s.startsWith("\x1b[A") || s === "k") {
-        if (state.selectedSide === 0) state.leftCursor = Math.max(0, state.leftCursor - 1);
-        else state.rightCursor = Math.max(0, state.rightCursor - 1);
-      } else if (s.startsWith("\x1b[B") || s === "j") {
-        if (state.selectedSide === 0) {
-          state.leftCursor = Math.min((state.launcher.codex?.recent_sessions || []).length, state.leftCursor + 1);
-        } else {
-          state.rightCursor = Math.min((state.launcher.claude?.recent_sessions || []).length, state.rightCursor + 1);
-        }
       } else if (s === "1") {
-        sendEvent({ type: "select_engine", engine: "codex", resume_session_id: null });
+        adoptDualEngine("codex");
       } else if (s === "2") {
-        sendEvent({ type: "select_engine", engine: "claude", resume_session_id: null });
-      } else if (s === "r") {
-        state.modal = "sessions";
-        state.modalAllEngines = true;
-        state.modalFilter = "";
-        state.modalCursor = 0;
-        sendEvent({ type: "action", name: "open_sessions", arg: null });
+        adoptDualEngine("claude");
       } else if (s === "\r" || s === "\n") {
-        launchCurrentLauncherSelection();
+        adoptDualEngine(state.selectedSide === 0 ? "codex" : "claude");
       }
       state.dirty = true;
       return;
     }
 
-    // Screen 2: Workspace — Ctrl+P toggles sidebar `:` command bar
+    // Screen 2: Workspace — Ctrl+P toggles sidebar `:` bar
     if (s === "\x10") {
       state.showSidebar = true;
       state.cmdBarActive = !state.cmdBarActive;
       state.cmdBarText = "";
-      resizePtyToLayout();
+      handleResize();
       state.dirty = true;
       return;
     }
@@ -1019,12 +1281,12 @@ function handleRawInput(chunkBuf) {
     }
 
     // Forward ALL remaining raw bytes verbatim straight into native Codex / Claude Code ConPTY!
-    if (state.ptyProc) {
+    if (state.activePty && state.activePty.alive) {
       if (state.scrollOffset > 0) {
         state.scrollOffset = 0;
         state.dirty = true;
       }
-      state.ptyProc.write(s);
+      state.activePty.proc.write(s);
     }
     return;
   }
@@ -1033,14 +1295,13 @@ function handleRawInput(chunkBuf) {
 function cleanupAndExit(code = 0) {
   if (exiting) return;
   exiting = true;
-  killPty();
+  killAllPtys();
   sendEvent({ type: "exit" });
   try {
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
   } catch {
     // ignore
   }
-  // Disable SGR mouse, show cursor, leave alternate screen
   process.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
   if (ipcSocket) ipcSocket.end();
   process.exit(code);
@@ -1064,7 +1325,7 @@ ipcSocket.on("data", (chunk) => {
     try {
       handleHostCommand(JSON.parse(line));
     } catch {
-      // ignore malformed IPC line
+      // ignore
     }
   }
 });
@@ -1072,22 +1333,20 @@ ipcSocket.on("data", (chunk) => {
 ipcSocket.on("close", () => cleanupAndExit(0));
 ipcSocket.on("error", () => cleanupAndExit(1));
 
-// Enter alternate screen + SGR mouse capture + raw mode
 process.stdout.write("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l");
 if (process.stdin.isTTY) {
   process.stdin.setRawMode(true);
 }
 process.stdin.resume();
 process.stdin.on("data", handleRawInput);
-process.stdout.on("resize", resizePtyToLayout);
+process.stdout.on("resize", handleResize);
 
 const renderTimer = setInterval(renderFrame, 16);
 renderTimer.unref();
 
 process.on("SIGINT", () => {
-  // Forward Ctrl+C to native CLI when inside workspace, never kill outer host unexpectedly
-  if (state.mode === "workspace" && state.ptyProc) {
-    state.ptyProc.write("\x03");
+  if (state.mode === "workspace" && state.activePty && state.activePty.alive) {
+    state.activePty.proc.write("\x03");
   } else {
     cleanupAndExit(0);
   }

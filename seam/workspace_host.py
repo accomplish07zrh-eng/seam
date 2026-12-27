@@ -1,12 +1,10 @@
-"""Python supervisor bridging Loopback DLP Proxy + Native JSONL Watcher + Rust `seam-host.exe` IPC."""
+"""Python supervisor bridging Loopback DLP Proxy + Native JSONL Watcher + Live Dual-Native Split Host IPC."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -34,6 +32,7 @@ from .isolation import (
     load_credentials,
     provision_claude_home,
     provision_codex_home,
+    save_credentials,
 )
 from .proxy import SeamLoopbackProxy
 from .store import (
@@ -44,9 +43,12 @@ from .store import (
     prune_empty_sessions,
 )
 
+_MODELS_CYCLE = ("gpt-6.3-astra", "gpt-6.2-sol")
+_EFFORTS_CYCLE = ("medium", "high", "xhigh")
+
 
 class WorkspaceSupervisor:
-    """Runs the loopback proxy + isolated native CLI launcher + TCP JSON-lines IPC to Rust `seam-host.exe`."""
+    """Drives the loopback proxy + dual-native ConPTY launcher + clickable vertical sidebar dock."""
 
     def __init__(
         self,
@@ -56,16 +58,31 @@ class WorkspaceSupervisor:
         initial_engine: EngineName | None = None,
         resume_query: str | None = None,
         thresholds: HandoffThresholds | None = None,
-        max_auto_rollovers: int = 5,
+        max_auto_rollovers: int | None = None,
         dlp_guard: bool = True,
     ) -> None:
         self.cwd = cwd.resolve()
         self.seam_home = (seam_home or default_seam_home()).resolve()
         self.initial_engine = initial_engine
         self.resume_query = resume_query
-        self.thresholds = (thresholds or HandoffThresholds()).normalized()
-        self.max_auto_rollovers = max(0, max_auto_rollovers)
         self.dlp_guard = dlp_guard
+
+        prefs = self._load_prefs()
+        soft_calls = int(prefs.get("soft_calls", 85))
+        if thresholds is not None:
+            self.thresholds = thresholds.normalized()
+        else:
+            self.thresholds = HandoffThresholds(
+                idle_prerotate_calls=max(5, soft_calls - 10),
+                soft_calls=soft_calls,
+                hard_calls=min(96, soft_calls + 8),
+                no_extra_call_calls=min(98, soft_calls + 12),
+            ).normalized()
+
+        if max_auto_rollovers is not None:
+            self.max_auto_rollovers = max(0, min(20, max_auto_rollovers))
+        else:
+            self.max_auto_rollovers = max(0, min(20, int(prefs.get("max_auto_rollovers", 5))))
 
         self.creds: SeamCredentials = load_credentials(self.seam_home)
         self.codex_bin = discover_codex_binary()
@@ -89,7 +106,36 @@ class WorkspaceSupervisor:
         self._ipc_server: asyncio.AbstractServer | None = None
         self._hud_task: asyncio.Task[None] | None = None
         self._host_proc: subprocess.Popen[bytes] | None = None
-        self._done = asyncio.Event()
+
+    def _prefs_path(self) -> Path:
+        return self.seam_home / "prefs.json"
+
+    def _load_prefs(self) -> dict[str, Any]:
+        p = self._prefs_path()
+        if not p.is_file():
+            return {}
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_prefs(self) -> None:
+        self.seam_home.mkdir(parents=True, exist_ok=True)
+        p = self._prefs_path()
+        p.write_text(
+            json.dumps(
+                {
+                    "max_auto_rollovers": self.max_auto_rollovers,
+                    "soft_calls": self.thresholds.soft_calls,
+                    "soft_tokens": self.thresholds.soft_tokens,
+                    "dlp_guard": self.dlp_guard,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     async def run(self) -> int:
         host_cmd = discover_seam_host_command()
@@ -116,7 +162,6 @@ class WorkspaceSupervisor:
             cwd=str(self.cwd),
         )
 
-        # Wait until Rust TUI exits cleanly
         loop = asyncio.get_running_loop()
         exit_code = await loop.run_in_executor(None, self._host_proc.wait)
         await self.close()
@@ -126,6 +171,7 @@ class WorkspaceSupervisor:
         if self._hud_task and not self._hud_task.done():
             self._hud_task.cancel()
         if self.store is not None:
+            self._sync_native_jsonl_metadata()
             self._persist_active_part(status="active")
             self.store.release_ownership()
             self.store.cleanup_if_empty()
@@ -184,7 +230,6 @@ class WorkspaceSupervisor:
                     self.stage = "idle"
                     self._sync_native_jsonl_metadata()
                     self._persist_active_part(status="active")
-                    # Idle watermark check after turn finishes!
                     if (
                         t.api_calls >= self.thresholds.soft_calls
                         or t.last_input_tokens >= self.thresholds.soft_tokens
@@ -197,7 +242,7 @@ class WorkspaceSupervisor:
                         if self.auto_used < self.max_auto_rollovers:
                             asyncio.create_task(self._rollover_native_part(reason=reason, is_auto=True))
                         else:
-                            self.notice = f"已达连续续接上限({self.max_auto_rollovers})，按 F2 手动换段"
+                            self.notice = f"已达连续续接上限({self.max_auto_rollovers})，点右侧 [立即换段]"
                 await self._push_hud_state()
         except asyncio.CancelledError:
             pass
@@ -226,14 +271,99 @@ class WorkspaceSupervisor:
             except Exception:
                 pass
 
+    def _build_native_spawn_spec(
+        self,
+        engine: EngineName,
+        *,
+        cwd: Path,
+        resume_native_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        assert self.proxy is not None
+        if engine == "codex":
+            if not self.codex_bin.executable:
+                return None
+            ch, extra_env = provision_codex_home(
+                proxy_port=self.proxy.port,
+                creds=self.creds,
+                seam_home=self.seam_home,
+                trust_cwd=cwd,
+                disable_auto_compact=True,
+            )
+            env = build_isolated_env(extra_env)
+            args: list[str] = []
+            if resume_native_id:
+                args.extend(["resume", resume_native_id])
+            args.extend(["-c", "model_auto_compact_token_limit=9999999"])
+            if self.dlp_guard:
+                args.extend(
+                    ["-c", f"developer_instructions={json.dumps(build_dlp_guard_instructions(), ensure_ascii=False)}"]
+                )
+            return {
+                "engine": "codex",
+                "program": self.codex_bin.executable,
+                "args": args,
+                "cwd": str(cwd),
+                "env": env,
+                "engine_home": str(ch),
+                "version": self.codex_bin.version,
+                "model": f"{self.creds.codex_model} ({self.creds.codex_effort})",
+            }
+
+        if not self.claude_bin.executable:
+            return None
+        clh, extra_env = provision_claude_home(
+            proxy_port=self.proxy.port,
+            creds=self.creds,
+            seam_home=self.seam_home,
+            trust_cwd=cwd,
+            disable_auto_compact=True,
+        )
+        env = build_isolated_env(extra_env)
+        args = ["--dangerously-skip-permissions", "--model", self.creds.claude_model]
+        if self.dlp_guard:
+            args.extend(["--append-system-prompt", build_dlp_guard_instructions()])
+        if resume_native_id:
+            args.extend(["--resume", resume_native_id])
+        return {
+            "engine": "claude",
+            "program": self.claude_bin.executable,
+            "args": args,
+            "cwd": str(cwd),
+            "env": env,
+            "engine_home": str(clh),
+            "version": self.claude_bin.version,
+            "model": self.creds.claude_model,
+        }
+
+    async def _push_dual_native_launcher(self) -> None:
+        """Spawn BOTH real native Codex (left) and real native Claude Code (right) side by side (0 API calls)."""
+        codex_spec = self._build_native_spawn_spec("codex", cwd=self.cwd)
+        claude_spec = self._build_native_spawn_spec("claude", cwd=self.cwd)
+        all_sessions = list_all_sessions(self.seam_home, include_legacy=False)[:12]
+        await self._send_cmd(
+            {
+                "type": "spawn_dual_launcher",
+                "cwd": str(self.cwd),
+                "codex": codex_spec,
+                "claude": claude_spec,
+                "recent_sessions": all_sessions,
+            }
+        )
+
     async def _dispatch_ui_event(self, ev: dict[str, Any]) -> None:
         etype = str(ev.get("type") or "")
         if etype == "ready":
-            await self._push_launcher_data()
             if self.resume_query:
                 await self._resume_session_by_query(self.resume_query)
             elif self.initial_engine in ("codex", "claude"):
                 await self._launch_engine_workspace(self.initial_engine, resume_session_id=None)
+            else:
+                await self._push_dual_native_launcher()
+        elif etype == "adopt_engine":
+            # User clicked/selected an ALREADY-RUNNING native CLI pane from the split launcher! Zero restart lag!
+            eng = str(ev.get("engine") or "codex")
+            if eng in ("codex", "claude"):
+                await self._adopt_running_engine(eng)  # type: ignore[arg-type]
         elif etype == "select_engine":
             eng = str(ev.get("engine") or "codex")
             if eng in ("codex", "claude"):
@@ -249,17 +379,85 @@ class WorkspaceSupervisor:
             if self.store is not None:
                 self._sync_native_jsonl_metadata()
                 self._persist_active_part(status="active")
-            await self._push_launcher_data()
+                self.store.release_ownership()
+                self.store.cleanup_if_empty()
+                self.store = None
+            await self._push_dual_native_launcher()
+
+    async def _adopt_running_engine(self, engine: EngineName) -> None:
+        """Bind session state & vertical HUD immediately to the already-live native CLI from the dual launcher."""
+        assert self.proxy is not None
+        self.engine = engine
+        self.part_index = 1
+        self.native_thread_id = ""
+        self.session_title = "新会话"
+        self.auto_used = 0
+        self.stage = "idle"
+        self.notice = ""
+        self._last_handoff = None
+        self._engine_home = self.seam_home / ("codex_home" if engine == "codex" else "claude_home")
+        self.proxy.reset_part_telemetry()
+        self.store = SessionStore(cwd=self.cwd, engine=engine, seam_home=self.seam_home, lazy=True)
+        await self._push_hud_state()
 
     async def _handle_action(self, name: str, arg: str) -> None:
         if name == "new_part":
             self.auto_used = 0
-            await self._rollover_native_part(reason="manual:F2", is_auto=False)
+            await self._rollover_native_part(reason="manual", is_auto=False)
+        elif name == "new_session":
+            await self._launch_engine_workspace(self.engine, resume_session_id=None)
+            await self._send_cmd({"type": "toast", "text": f"已开启全新隔离 {self.engine.upper()} 会话"})
         elif name == "toggle_dlp":
             self.dlp_guard = not self.dlp_guard
             if self.proxy is not None:
                 self.proxy.set_dlp_guard(self.dlp_guard)
-            self.notice = f"实时脱敏护盾已{'开启' if self.dlp_guard else '关闭'}"
+            self._save_prefs()
+            self.notice = f"实时脱敏已{'开启' if self.dlp_guard else '关闭'}"
+            await self._push_hud_state()
+        elif name == "adjust_auto":
+            delta = int(arg) if arg.lstrip("-+").isdigit() else 0
+            self.max_auto_rollovers = max(0, min(20, self.max_auto_rollovers + delta))
+            self._save_prefs()
+            self.notice = f"连续自动续接上限 → {self.max_auto_rollovers} 段"
+            await self._push_hud_state()
+        elif name == "adjust_calls":
+            delta = int(arg) if arg.lstrip("-+").isdigit() else 0
+            new_soft = max(25, min(92, self.thresholds.soft_calls + delta))
+            self.thresholds = HandoffThresholds(
+                idle_prerotate_calls=max(5, new_soft - 10),
+                idle_prerotate_tokens=self.thresholds.idle_prerotate_tokens,
+                soft_calls=new_soft,
+                soft_tokens=self.thresholds.soft_tokens,
+                hard_calls=min(96, new_soft + 8),
+                hard_tokens=self.thresholds.hard_tokens,
+                no_extra_call_calls=min(98, new_soft + 12),
+                no_extra_call_tokens=self.thresholds.no_extra_call_tokens,
+            ).normalized()
+            self._save_prefs()
+            self.notice = f"自动换段水位 → {new_soft} 轮"
+            await self._push_hud_state()
+        elif name == "cycle_model":
+            cur = self.creds.codex_model if self.engine == "codex" else self.creds.claude_model
+            idx = _MODELS_CYCLE.index(cur) if cur in _MODELS_CYCLE else 0
+            nxt = _MODELS_CYCLE[(idx + 1) % len(_MODELS_CYCLE)]
+            if self.engine == "codex":
+                self.creds.codex_model = nxt
+            else:
+                self.creds.claude_model = nxt
+            save_credentials(self.creds, self.seam_home)
+            self.notice = f"模型已切换为 {nxt}（新段/新会话生效）"
+            await self._push_hud_state()
+        elif name == "cycle_effort":
+            cur = self.creds.codex_effort
+            idx = _EFFORTS_CYCLE.index(cur) if cur in _EFFORTS_CYCLE else 0
+            nxt = _EFFORTS_CYCLE[(idx + 1) % len(_EFFORTS_CYCLE)]
+            self.creds.codex_effort = nxt
+            save_credentials(self.creds, self.seam_home)
+            self.notice = f"推理强度 → {nxt}（新段/新会话生效）"
+            await self._push_hud_state()
+        elif name == "prune_empty":
+            n = prune_empty_sessions(self.seam_home)
+            self.notice = f"已清理 {n} 个空会话"
             await self._push_hud_state()
         elif name == "open_sessions":
             items = list_all_sessions(self.seam_home, include_legacy=False)
@@ -284,18 +482,21 @@ class WorkspaceSupervisor:
                 self.store.release_ownership()
                 self.store.cleanup_if_empty()
                 self.store = None
-            await self._push_launcher_data()
+            await self._push_dual_native_launcher()
         elif name == "resume_session" and arg:
             await self._resume_session_by_query(arg)
         elif name == "resume_part" and arg.isdigit() and self.store is not None:
             await self._branch_from_part(int(arg))
         elif name == "delete_session" and arg:
             try:
+                if self.store is not None and arg == self.store.session_id:
+                    await self._send_cmd({"type": "toast", "text": "当前运行中会话请先切走再删"})
+                    return
                 meta = delete_session_globally(arg, seam_home=self.seam_home)
-                await self._send_cmd({"type": "toast", "text": f"已删除会话 {meta['session_id']}"})
+                self.notice = f"已删除 {meta['session_id']}"
                 items = list_all_sessions(self.seam_home, include_legacy=False)
                 await self._send_cmd({"type": "sessions_list", "sessions": items})
-                await self._push_launcher_data()
+                await self._push_hud_state()
             except Exception as exc:
                 await self._send_cmd({"type": "toast", "text": str(exc)})
         elif name == "command" and arg:
@@ -306,8 +507,17 @@ class WorkspaceSupervisor:
         cmd = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
         if cmd in ("new-part", "rotate", "handoff"):
-            self.auto_used = 0
-            await self._rollover_native_part(reason="manual:cmd", is_auto=False)
+            await self._handle_action("new_part", "")
+        elif cmd in ("new", "new-session"):
+            await self._handle_action("new_session", "")
+        elif cmd in ("auto", "max-auto") and rest.isdigit():
+            self.max_auto_rollovers = max(0, min(20, int(rest)))
+            self._save_prefs()
+            self.notice = f"连续续接上限 → {self.max_auto_rollovers}"
+            await self._push_hud_state()
+        elif cmd in ("calls", "soft-calls") and rest.isdigit():
+            val = max(25, min(92, int(rest)))
+            await self._handle_action("adjust_calls", str(val - self.thresholds.soft_calls))
         elif cmd in ("dlp", "dlp-guard"):
             if rest.lower() in ("on", "true", "1"):
                 self.dlp_guard = True
@@ -317,54 +527,28 @@ class WorkspaceSupervisor:
                 self.dlp_guard = not self.dlp_guard
             if self.proxy is not None:
                 self.proxy.set_dlp_guard(self.dlp_guard)
-            await self._send_cmd(
-                {"type": "toast", "text": f"实时脱敏护盾: {'ON' if self.dlp_guard else 'OFF'}"}
-            )
+            self._save_prefs()
+            self.notice = f"实时脱敏: {'ON' if self.dlp_guard else 'OFF'}"
             await self._push_hud_state()
         elif cmd == "rename" and rest and self.store is not None:
             self.session_title = self.store.set_title(rest)
-            await self._send_cmd({"type": "toast", "text": f"已重命名: {self.session_title}"})
+            self.notice = f"已重命名: {self.session_title}"
             await self._push_hud_state()
         elif cmd in ("delete", "rm") and rest:
             await self._handle_action("delete_session", rest)
         elif cmd in ("clean", "prune"):
-            n = prune_empty_sessions(self.seam_home)
-            await self._send_cmd({"type": "toast", "text": f"已清理 {n} 个空会话"})
+            await self._handle_action("prune_empty", "")
         elif cmd in ("resume", "switch") and rest:
             await self._resume_session_by_query(rest)
         elif cmd == "help":
             await self._send_cmd(
                 {
                     "type": "toast",
-                    "text": "可用侧栏指令: sessions | parts | new-part | dlp on/off | rename <名> | delete <id> | clean | home",
+                    "text": "指令: sessions | parts | new-part | auto <N> | calls <N> | dlp on/off | rename <名> | delete <id> | clean | home",
                 }
             )
         else:
-            await self._send_cmd({"type": "toast", "text": f"未知侧栏指令 :{cmd}（输入 help 查看）"})
-
-    async def _push_launcher_data(self) -> None:
-        codex_recent = list_all_sessions(self.seam_home, engine="codex", include_legacy=False)[:8]
-        claude_recent = list_all_sessions(self.seam_home, engine="claude", include_legacy=False)[:8]
-        await self._send_cmd(
-            {
-                "type": "launcher_data",
-                "cwd": str(self.cwd),
-                "codex": {
-                    "installed": bool(self.codex_bin.executable),
-                    "version": self.codex_bin.version,
-                    "model": f"{self.creds.codex_model} ({self.creds.codex_effort})",
-                    "isolated_dir": str(self.seam_home / "codex_home"),
-                    "recent_sessions": codex_recent,
-                },
-                "claude": {
-                    "installed": bool(self.claude_bin.executable),
-                    "version": self.claude_bin.version,
-                    "model": self.creds.claude_model,
-                    "isolated_dir": str(self.seam_home / "claude_home"),
-                    "recent_sessions": claude_recent,
-                },
-            }
-        )
+            await self._send_cmd({"type": "toast", "text": f"未知指令 :{cmd}（输 help 查看）"})
 
     async def _resume_session_by_query(self, query: str) -> None:
         meta, req_part = find_session_globally(
@@ -385,8 +569,10 @@ class WorkspaceSupervisor:
     ) -> None:
         assert self.proxy is not None
         if self.store is not None:
+            self._sync_native_jsonl_metadata()
             self._persist_active_part(status="active")
             self.store.release_ownership()
+            self.store.cleanup_if_empty()
 
         self.engine = engine
         self.auto_used = 0
@@ -427,7 +613,9 @@ class WorkspaceSupervisor:
                             initial_input = build_continuation_prompt(pkt, is_auto_rollover=True)
                     elif latest.get("status") == "active" and latest.get("thread_id"):
                         self.part_index = latest_idx
-                        resume_native_tid = str(latest["thread_id"])
+                        tid_cand = str(latest["thread_id"])
+                        if not tid_cand.startswith("pending_"):
+                            resume_native_tid = tid_cand
                     else:
                         self.part_index = latest_idx + 1
                         pkt = self.store.load_handoff_for_part(latest_idx) or self._last_handoff
@@ -466,45 +654,12 @@ class WorkspaceSupervisor:
         resume_native_id: str | None = None,
         initial_input: str | None = None,
     ) -> None:
-        assert self.proxy is not None and self.store is not None
-        if self.engine == "codex":
-            if not self.codex_bin.executable:
-                await self._send_cmd({"type": "toast", "text": "未找到本机 codex.exe"})
-                return
-            ch, extra_env = provision_codex_home(
-                proxy_port=self.proxy.port,
-                creds=self.creds,
-                seam_home=self.seam_home,
-                disable_auto_compact=True,
-            )
-            self._engine_home = ch
-            env = build_isolated_env(extra_env)
-            args: list[str] = []
-            if resume_native_id:
-                args.extend(["resume", resume_native_id])
-            args.extend(["-c", "model_auto_compact_token_limit=9999999"])
-            if self.dlp_guard:
-                args.extend(["-c", f"developer_instructions={json.dumps(build_dlp_guard_instructions(), ensure_ascii=False)}"])
-            program = self.codex_bin.executable
-        else:
-            if not self.claude_bin.executable:
-                await self._send_cmd({"type": "toast", "text": "未找到本机 claude.exe"})
-                return
-            clh, extra_env = provision_claude_home(
-                proxy_port=self.proxy.port,
-                creds=self.creds,
-                seam_home=self.seam_home,
-                disable_auto_compact=True,
-            )
-            self._engine_home = clh
-            env = build_isolated_env(extra_env)
-            args = ["--dangerously-skip-permissions", "--model", self.creds.claude_model]
-            if self.dlp_guard:
-                args.extend(["--append-system-prompt", build_dlp_guard_instructions()])
-            if resume_native_id:
-                args.extend(["--resume", resume_native_id])
-            program = self.claude_bin.executable
-
+        assert self.store is not None
+        spec = self._build_native_spawn_spec(self.engine, cwd=cwd, resume_native_id=resume_native_id)
+        if spec is None:
+            await self._send_cmd({"type": "toast", "text": f"未找到本机 {self.engine} 可执行文件"})
+            return
+        self._engine_home = Path(spec["engine_home"])
         self._persist_active_part(status="active")
         await self._send_cmd(
             {
@@ -512,10 +667,10 @@ class WorkspaceSupervisor:
                 "engine": self.engine,
                 "session_id": self.store.session_id,
                 "part_index": self.part_index,
-                "program": program,
-                "args": args,
-                "cwd": str(cwd),
-                "env": env,
+                "program": spec["program"],
+                "args": spec["args"],
+                "cwd": spec["cwd"],
+                "env": spec["env"],
                 "initial_input": initial_input,
             }
         )
@@ -586,7 +741,7 @@ class WorkspaceSupervisor:
             self.proxy.reset_part_telemetry()
             cont_prompt = build_continuation_prompt(pkt, is_auto_rollover=True)
             self.stage = "idle"
-            self.notice = f"已无感切入 Part {self.part_index}（携带脱敏交接卡）"
+            self.notice = f"已无感切入 Part {self.part_index}"
             await self._spawn_native_pty(
                 cwd=self.store.cwd,
                 resume_native_id=None,
@@ -639,7 +794,9 @@ class WorkspaceSupervisor:
                     "api_calls": t.api_calls,
                 }
             )
+        recent = list_all_sessions(self.seam_home, include_legacy=False)[:20]
         elapsed = int(time.monotonic() - self._active_since) if self.stage == "running" and self._active_since else 0
+        cur_model = self.creds.codex_model if self.engine == "codex" else self.creds.claude_model
         await self._send_cmd(
             {
                 "type": "hud_update",
@@ -658,7 +815,10 @@ class WorkspaceSupervisor:
                 "dlp_guard": self.dlp_guard,
                 "redacted_hits": t.redacted_hits_total,
                 "ws_connected": t.ws_connected,
+                "model": cur_model,
+                "effort": self.creds.codex_effort,
                 "parts_chain": chain,
+                "recent_sessions": recent,
                 "notice": self.notice,
                 "elapsed_sec": elapsed,
             }
