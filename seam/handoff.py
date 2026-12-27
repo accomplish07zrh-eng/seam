@@ -318,20 +318,55 @@ def render_sanitized_transcript(
     return redact_secrets(raw_md)
 
 
-def find_latest_native_jsonl(engine: str, engine_home: Path) -> Path | None:
-    """Locate the most recently modified native Codex rollout or Claude Code session JSONL under isolated home."""
-    candidates: list[Path] = []
+def list_native_jsonls(engine: str, engine_home: Path) -> list[Path]:
+    """Return all native JSONL transcript files currently under the isolated engine home."""
     if engine == "codex":
         sess_root = engine_home / "sessions"
-        if sess_root.is_dir():
-            candidates = list(sess_root.rglob("*.jsonl"))
-    elif engine == "claude":
+        return list(sess_root.rglob("*.jsonl")) if sess_root.is_dir() else []
+    if engine == "claude":
         proj_root = engine_home / "projects"
-        if proj_root.is_dir():
-            candidates = list(proj_root.rglob("*.jsonl"))
+        return list(proj_root.rglob("*.jsonl")) if proj_root.is_dir() else []
+    return []
+
+
+def find_latest_native_jsonl(
+    engine: str,
+    engine_home: Path,
+    *,
+    exclude_paths: set[str] | None = None,
+    expected_session_id: str | None = None,
+    expected_cwd: Path | None = None,
+) -> Path | None:
+    """Locate THIS Part's exact native Codex rollout or Claude Code JSONL (safe across parallel terminals!)."""
+    candidates = list_native_jsonls(engine, engine_home)
     if not candidates:
         return None
+    # 1. Deterministic exact session UUID match (Claude Code `--session-id <uuid>` or resumed thread_id!)
+    if expected_session_id:
+        eid = expected_session_id.lower()
+        for p in candidates:
+            if p.stem.lower() == eid or eid in p.name.lower():
+                return p
+    # 2. Prefer strictly newly-created JSONL files (not present before this Part spawned)
+    if exclude_paths:
+        fresh = [p for p in candidates if str(p.resolve()).lower() not in exclude_paths]
+        if fresh:
+            candidates = fresh
+        else:
+            return None
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    # 3. For Codex, verify session_meta cwd match when multiple parallel terminals spawn simultaneously
+    if engine == "codex" and expected_cwd is not None and len(candidates) > 1:
+        cwd_norm = str(expected_cwd.resolve()).lower()
+        for p in candidates[:6]:
+            try:
+                first_line = p.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+                meta = json.loads(first_line)
+                mcwd = str((meta.get("payload") or {}).get("cwd") or "")
+                if mcwd and str(Path(mcwd).resolve()).lower() == cwd_norm:
+                    return p
+            except Exception:
+                continue
     return candidates[0]
 
 

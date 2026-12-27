@@ -227,6 +227,7 @@ class DualEngineOrchestrator:
                     proxy_port=proxy_port,
                     creds=self.creds,
                     seam_home=self.config.seam_home,
+                    trust_cwd=self.config.cwd,
                     disable_auto_compact=self.config.disable_auto_compact,
                     model_override=self.config.model,
                     effort_override=self.config.effort,
@@ -254,6 +255,7 @@ class DualEngineOrchestrator:
                     proxy_port=proxy_port,
                     creds=self.creds,
                     seam_home=self.config.seam_home,
+                    trust_cwd=self.config.cwd,
                     disable_auto_compact=self.config.disable_auto_compact,
                     model_override=self.config.model,
                 )

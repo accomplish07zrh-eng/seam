@@ -15,8 +15,10 @@ Capabilities:
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urljoin
@@ -30,7 +32,7 @@ from .metrics import (
     compute_openai_context_tokens,
     detect_upstream_limit_reason,
 )
-from .redact import redact_api_payload
+from .redact import redact_api_payload, redact_text
 
 TelemetryCallback = Callable[["ProxyTelemetrySnapshot"], None]
 ErrorCallback = Callable[[int, str, str | None], None]
@@ -62,6 +64,7 @@ class ProxyTelemetrySnapshot:
     redacted_hits_total: int = 0
     recent_redacted_rules: list[str] = field(default_factory=list)
     in_flight: int = 0
+    last_response_has_tool_call: bool = False
     ws_connected: bool = False
     last_status_code: int = 0
     last_error: str | None = None
@@ -87,6 +90,7 @@ class ProxyTelemetrySnapshot:
             "redacted_hits_total": self.redacted_hits_total,
             "recent_redacted_rules": list(self.recent_redacted_rules),
             "in_flight": self.in_flight,
+            "last_response_has_tool_call": self.last_response_has_tool_call,
             "ws_connected": self.ws_connected,
             "last_status_code": self.last_status_code,
             "last_error": self.last_error,
@@ -191,15 +195,19 @@ class SeamLoopbackProxy:
                 pass
 
     def _record_error(self, status_code: int, body_text: str) -> None:
-        limit_reason = detect_upstream_limit_reason(body_text)
+        safe_txt = body_text
+        if self.creds.api_key:
+            safe_txt = safe_txt.replace(self.creds.api_key, "[REDACTED:seam_upstream_key]")
+        safe_txt = redact_text(safe_txt)
+        limit_reason = detect_upstream_limit_reason(safe_txt)
         self.telemetry.last_status_code = status_code
-        self.telemetry.last_error = body_text[:600]
+        self.telemetry.last_error = safe_txt[:600]
         self.telemetry.last_limit_reason = limit_reason
         self.telemetry.last_activity_ts = time.time()
         self._emit_telemetry()
         if self.on_upstream_error:
             try:
-                self.on_upstream_error(status_code, body_text[:1200], limit_reason)
+                self.on_upstream_error(status_code, safe_txt[:1200], limit_reason)
             except Exception:
                 pass
 
@@ -216,7 +224,7 @@ class SeamLoopbackProxy:
 
         for k, v in request.headers.items():
             kl = k.lower()
-            if kl in _HOP_BY_HOP:
+            if kl in _HOP_BY_HOP or kl == "content-encoding":
                 continue
             if is_ws and kl.startswith("sec-websocket-"):
                 continue
@@ -251,22 +259,40 @@ class SeamLoopbackProxy:
             headers["Accept-Encoding"] = "identity"
         return headers
 
-    def _maybe_scrub_json_bytes(self, raw_body: bytes, path: str) -> bytes:
+    def _maybe_scrub_json_bytes(
+        self, raw_body: bytes, path: str, content_encoding: str = ""
+    ) -> tuple[bytes, bool]:
+        """Handle both aiohttp-decoded and raw gzip/deflate JSON bodies and scrub outbound secrets."""
         if not self.dlp_guard or not raw_body:
-            return raw_body
+            return raw_body, False
         if not any(seg in path for seg in ("/responses", "/messages")):
-            return raw_body
+            return raw_body, False
+        decoded_bytes = raw_body
+        if raw_body[:2] == b"\x1f\x8b":
+            try:
+                decoded_bytes = gzip.decompress(raw_body)
+            except Exception:
+                return raw_body, False
+        elif (content_encoding or "").strip().lower() == "deflate" and not raw_body.lstrip().startswith((b"{", b"[")):
+            try:
+                decoded_bytes = zlib.decompress(raw_body)
+            except Exception:
+                try:
+                    decoded_bytes = zlib.decompress(raw_body, -zlib.MAX_WBITS)
+                except Exception:
+                    return raw_body, False
         try:
-            payload = json.loads(raw_body.decode("utf-8"))
+            payload = json.loads(decoded_bytes.decode("utf-8"))
         except Exception:
-            return raw_body
+            return raw_body, False
         if not isinstance(payload, dict):
-            return raw_body
+            return raw_body, False
         cleaned, hits = redact_api_payload(payload)
         if not hits:
-            return raw_body
+            return decoded_bytes, True
         self._record_redaction(hits)
-        return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        scrubbed_bytes = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return scrubbed_bytes, True
 
     def _maybe_scrub_ws_text(self, text: str) -> str:
         if not self.dlp_guard or not text:
@@ -288,12 +314,21 @@ class SeamLoopbackProxy:
         # OpenAI / Codex Responses SSE or WS completion
         if etype in ("response.completed", "response.done"):
             resp_obj = evt.get("response") if isinstance(evt.get("response"), dict) else evt
+            outputs = resp_obj.get("output") if isinstance(resp_obj, dict) else None
+            has_tool = False
+            if isinstance(outputs, list):
+                has_tool = any(
+                    isinstance(o, dict) and str(o.get("type") or "") in ("function_call", "custom_tool_call", "local_shell_call")
+                    for o in outputs
+                )
+            self.telemetry.last_response_has_tool_call = has_tool
             usage = resp_obj.get("usage") if isinstance(resp_obj, dict) else None
             if isinstance(usage, dict):
                 eff_in, cached, out = compute_openai_context_tokens(usage)
                 self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
             return
         if etype in ("response.failed", "error"):
+            self.telemetry.last_response_has_tool_call = False
             err_txt = json.dumps(evt, ensure_ascii=False)
             self._record_error(400, err_txt)
             return
@@ -307,8 +342,12 @@ class SeamLoopbackProxy:
                 anthropic_state["in"] = eff_in
                 anthropic_state["cached"] = cached
                 anthropic_state["out"] = out
+            anthropic_state["tool_use"] = 0
             return
         if etype == "message_delta":
+            delta = evt.get("delta") if isinstance(evt.get("delta"), dict) else {}
+            if delta.get("stop_reason") == "tool_use":
+                anthropic_state["tool_use"] = 1
             usage = evt.get("usage")
             if isinstance(usage, dict):
                 anthropic_state["out"] = max(
@@ -316,6 +355,7 @@ class SeamLoopbackProxy:
                 )
             return
         if etype == "message_stop":
+            self.telemetry.last_response_has_tool_call = bool(anthropic_state.get("tool_use", 0))
             if anthropic_state.get("in", 0) > 0 or anthropic_state.get("out", 0) > 0:
                 self._record_usage(
                     input_tokens=anthropic_state.get("in", 0),
@@ -433,8 +473,17 @@ class SeamLoopbackProxy:
             seg in request.path for seg in ("/responses", "/messages")
         ) and not request.path.endswith("/count_tokens")
 
-        body_to_send = self._maybe_scrub_json_bytes(raw_body, request.path) if raw_body else None
+        if raw_body:
+            body_to_send, stripped_enc = self._maybe_scrub_json_bytes(
+                raw_body, request.path, request.headers.get("Content-Encoding", "")
+            )
+        else:
+            body_to_send, stripped_enc = None, False
         headers = self._build_upstream_headers(request, is_ws=False)
+        if stripped_enc:
+            for k in list(headers.keys()):
+                if k.lower() == "content-encoding":
+                    headers.pop(k, None)
 
         if is_inference:
             self.telemetry.in_flight += 1

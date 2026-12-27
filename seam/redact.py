@@ -8,6 +8,7 @@ or `process.env.TOKEN`, git SHAs, stack traces, or API protocol metadata).
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -68,29 +69,29 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "jwt_token",
         re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b"),
     ),
-    # 3. HTTP auth-header literals & auth schemes (Pirten compliance filter triggers!)
+    # 3. HTTP auth-header literals & auth schemes (Pirten compliance filter triggers, incl. JSON-escaped quotes!)
     (
         "auth_header_call",
         re.compile(
-            r"(?i)\b(?:setHeader|append|set)\s*\(\s*['\"`](?:proxy-)?authorization['\"`]\s*,\s*[^)\n]{1,120}\)"
+            r"(?i)\b(?:setHeader|append|set)\s*\(\s*\\?['\"`](?:proxy-)?authorization\\?['\"`]\s*,\s*[^)\n]{1,120}\)"
         ),
     ),
     (
         "auth_header_bracket_assign",
         re.compile(
-            r"(?i)\[\s*['\"`](?:proxy-)?authorization['\"`]\s*\]\s*=\s*[^\n,;}\]]{1,120}"
+            r"(?i)\[\s*\\?['\"`](?:proxy-)?authorization\\?['\"`]\s*\]\s*=\s*[^\n,;}\]]{1,120}"
         ),
     ),
     (
         "auth_header_quoted",
         re.compile(
-            r"(?i)(['\"`])(?:proxy-)?authorization\s*:\s*[^'\"`\n]{1,120}\1"
+            r"(?i)(\\?['\"`])(?:proxy-)?authorization\s*:\s*[^'\"`\n]{1,120}\1"
         ),
     ),
     (
         "auth_header_code",
         re.compile(
-            r"(?i)(['\"`]?\b(?:proxy-)?authorization\b['\"`]?\s*[:=]\s*)((?:['\"`][^'\"`\n]{1,120}['\"`])|[^\n,;}\]]{1,120})"
+            r"(?i)((?:\\?['\"`])?\b(?:proxy-)?authorization\b(?:\\?['\"`])?\s*[:=]\s*)((?:\\?['\"`][^'\"`\n]{1,120}\\?['\"`])|[^\n,;}\]]{1,120})"
         ),
     ),
     (
@@ -323,6 +324,21 @@ def _scrub_json_node(node: Any, hits: list[str], *, parent_key: str = "") -> Any
         # Only scrub meaningful text/content/output fields (never short identifiers)
         if len(node) < 6:
             return node
+        # Handle JSON-inside-JSON strings (e.g. OpenAI function_call.arguments or JSON tool_result)
+        stripped = node.strip()
+        if len(stripped) >= 12 and ((stripped[0] == "{" and stripped[-1] == "}") or (stripped[0] == "[" and stripped[-1] == "]")):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, (dict, list)):
+                    inner_hits: list[str] = []
+                    scrubbed_obj = _scrub_json_node(parsed, inner_hits, parent_key="")
+                    if inner_hits:
+                        for h in inner_hits:
+                            if h not in hits:
+                                hits.append(h)
+                        node = json.dumps(scrubbed_obj, ensure_ascii=False, separators=(",", ":"))
+            except Exception:
+                pass
         cleaned, local_hits = redact_secrets(node)
         for h in local_hits:
             if h not in hits:

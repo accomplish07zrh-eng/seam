@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 from pathlib import Path
 
 import aiohttp
 
+from seam.handoff import find_latest_native_jsonl
 from seam.isolation import (
     PROXY_PLACEHOLDER_TOKEN,
     SeamCredentials,
+    build_isolated_env,
     provision_claude_home,
     provision_codex_home,
     verify_global_configs_untouched,
@@ -45,6 +48,105 @@ def test_isolation_never_touches_global_configs(tmp_path: Path):
     assert "http://127.0.0.1:19876" in claude_json
     assert (claude_home / ".claude.json").exists()
     assert (claude_home / "hooks" / "block_compact.py").exists()
+
+    # build_isolated_env strips ambient vars and sets NO_PROXY for 127.0.0.1 + TrueColor TERM
+    iso_env = build_isolated_env(codex_env)
+    assert "127.0.0.1" in iso_env["NO_PROXY"]
+    assert "localhost" in iso_env["NO_PROXY"]
+    assert iso_env["TERM"] == "xterm-256color"
+    assert iso_env["COLORTERM"] == "truecolor"
+    assert "bypassPermissions" in claude_json
+
+
+def test_gzip_proxy_redaction_nested_json_args_and_parallel_jsonl_isolation(tmp_path: Path):
+    """Hardened DLP tests: gzip POST redaction, JSON-in-JSON tool arguments, and parallel JSONL isolation."""
+    # 1. Nested JSON-in-JSON tool arguments containing escaped \"Authorization\": \"Bearer ...\"
+    nested_payload = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "type": "function_call",
+                "call_id": "call_999",
+                "name": "shell",
+                "arguments": json.dumps(
+                    {
+                        "command": 'curl -H "Authorization: Bearer nestedTok99" https://api.example.com',
+                        "headers": {"Authorization": "Bearer deepHeader88"},
+                    }
+                ),
+            }
+        ],
+    }
+    scrubbed, hits = redact_api_payload(nested_payload)
+    assert hits
+    args_str = scrubbed["input"][0]["arguments"]
+    assert "nestedTok99" not in args_str
+    assert "deepHeader88" not in args_str
+    assert "https://api.example.com" in args_str
+
+    # 2. Parallel terminal JSONL isolation: Claude exact UUID match & Codex fresh-file exclusion
+    cc_proj = tmp_path / "claude_home" / "projects" / "p1"
+    cc_proj.mkdir(parents=True)
+    (cc_proj / "other-uuid-1111.jsonl").write_text('{"type":"user"}\n', encoding="utf-8")
+    (cc_proj / "my-uuid-2222.jsonl").write_text('{"type":"user"}\n', encoding="utf-8")
+    hit_cc = find_latest_native_jsonl("claude", tmp_path / "claude_home", expected_session_id="my-uuid-2222")
+    assert hit_cc is not None and hit_cc.name == "my-uuid-2222.jsonl"
+
+    cx_sess = tmp_path / "codex_home" / "sessions"
+    cx_sess.mkdir(parents=True)
+    old_f = cx_sess / "rollout-old.jsonl"
+    old_f.write_text('{"type":"session_meta","payload":{"id":"old"}}\n', encoding="utf-8")
+    excluded = {str(old_f.resolve()).lower()}
+    assert find_latest_native_jsonl("codex", tmp_path / "codex_home", exclude_paths=excluded) is None
+    new_f = cx_sess / "rollout-new.jsonl"
+    new_f.write_text('{"type":"session_meta","payload":{"id":"new"}}\n', encoding="utf-8")
+    hit_cx = find_latest_native_jsonl("codex", tmp_path / "codex_home", exclude_paths=excluded)
+    assert hit_cx is not None and hit_cx.name == "rollout-new.jsonl"
+
+    # 3. Gzip-compressed POST body through loopback proxy is decompressed, redacted, and forwarded cleanly!
+    async def _run_gzip():
+        upstream = MockPirtenServer(expected_key="sk-gzip-key-777")
+        uport = await upstream.start()
+        proxy = SeamLoopbackProxy(
+            SeamCredentials(upstream_url=f"http://127.0.0.1:{uport}", api_key="sk-gzip-key-777"),
+            dlp_guard=True,
+        )
+        pport = await proxy.start()
+        try:
+            body_gz = gzip.compress(
+                json.dumps(
+                    {
+                        "model": "gpt-6.3-astra",
+                        "input": [
+                            {
+                                "type": "function_call_output",
+                                "output": "ok $env:PGPASSWORD='MyRealPgPass99' Authorization: Bearer gzTok77",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+            )
+            async with aiohttp.ClientSession() as cli:
+                async with cli.post(
+                    f"http://127.0.0.1:{pport}/v1/responses",
+                    headers={
+                        "Authorization": f"Bearer {PROXY_PLACEHOLDER_TOKEN}",
+                        "Content-Type": "application/json",
+                        "Content-Encoding": "gzip",
+                    },
+                    data=body_gz,
+                ) as resp:
+                    assert resp.status == 200
+                    assert proxy.telemetry.redacted_requests == 1
+                    assert proxy.telemetry.last_response_has_tool_call is False
+            sent = json.dumps(upstream.received_payloads[-1])
+            assert "MyRealPgPass99" not in sent
+            assert "gzTok77" not in sent
+        finally:
+            await proxy.stop()
+            await upstream.stop()
+
+    asyncio.run(_run_gzip())
 
 
 def test_api_payload_redaction_preserves_protocol_and_normal_code():

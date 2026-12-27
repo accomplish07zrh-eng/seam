@@ -222,6 +222,7 @@ const state = {
     input_tokens: 0,
     soft_tokens: 215000,
     cache_pct: null,
+    auto_enabled: true,
     auto_used: 0,
     auto_max: 5,
     dlp_guard: true,
@@ -402,12 +403,37 @@ function spawnWorkspacePty(cmd) {
     state.dirty = true;
 
     if (cmd.initial_input && String(cmd.initial_input).trim()) {
+      // Prompt-ready detection + Bracketed Paste injection (fallback when CLI positional prompt isn't used)
       const txt = String(cmd.initial_input);
-      setTimeout(() => {
-        if (state.activePty === inst && inst.alive) {
-          inst.proc.write(txt + "\r");
+      let waited = 0;
+      const pollReady = setInterval(() => {
+        waited += 150;
+        if (state.activePty !== inst || !inst.alive) {
+          clearInterval(pollReady);
+          return;
         }
-      }, 1500);
+        let screenTxt = "";
+        const b = inst.xterm.buffer.active;
+        for (let y = 0; y < inst.rows; y++) {
+          screenTxt += (b.getLine(b.viewportY + y)?.translateToString(true) || "") + "\n";
+        }
+        const ready =
+          screenTxt.includes("›") ||
+          screenTxt.includes("❯") ||
+          screenTxt.includes("Ask Codex") ||
+          waited >= 10000;
+        if (ready) {
+          clearInterval(pollReady);
+          setTimeout(() => {
+            if (state.activePty === inst && inst.alive) {
+              inst.proc.write("\x1b[200~" + txt + "\x1b[201~");
+              setTimeout(() => {
+                if (state.activePty === inst && inst.alive) inst.proc.write("\r");
+              }, 250);
+            }
+          }, 300);
+        }
+      }, 150);
     }
   } catch (err) {
     setToast(`启动原生终端失败: ${err?.message || err}`, 6);
@@ -706,9 +732,16 @@ function buildClickableSidebar(rows, sideW, leftW) {
   // --- Clickable Tuners (Direct Mouse Control!) ---
   pushRow([{ text: " 快捷调节（直接点）", style: FG_DARK }]);
 
-  // Consecutive auto-rollover tuner [-] 0/5 [+]
+  // Consecutive auto-rollover toggle + tuner [ON] [-] 0/5 [+]
+  const autoOn = hud.auto_enabled !== false && hud.auto_max > 0;
   pushRow([
-    { text: " 连续续接 ", style: FG_GRAY },
+    { text: " 续接 ", style: FG_GRAY },
+    {
+      text: autoOn ? "ON" : "停",
+      style: BOLD + (autoOn ? BG_BTN_ON + FG_GREEN : BG_BTN_OFF + FG_YELLOW),
+      onClick: () => sendEvent({ type: "action", name: "toggle_auto", arg: null }),
+    },
+    { text: " " },
     {
       text: "[-]",
       style: BOLD + BG_BTN + FG_CYAN,
@@ -724,7 +757,7 @@ function buildClickableSidebar(rows, sideW, leftW) {
 
   // Rollover calls watermark tuner [-] 85轮 [+]
   pushRow([
-    { text: " 换段水位 ", style: FG_GRAY },
+    { text: " 轮次水位 ", style: FG_GRAY },
     {
       text: "[-]",
       style: BOLD + BG_BTN + FG_CYAN,
@@ -735,6 +768,22 @@ function buildClickableSidebar(rows, sideW, leftW) {
       text: "[+]",
       style: BOLD + BG_BTN + FG_CYAN,
       onClick: () => sendEvent({ type: "action", name: "adjust_calls", arg: "5" }),
+    },
+  ]);
+
+  // Rollover context token watermark tuner [-] 215K [+]
+  pushRow([
+    { text: " 文本水位 ", style: FG_GRAY },
+    {
+      text: "[-]",
+      style: BOLD + BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "adjust_tokens", arg: "-15000" }),
+    },
+    { text: ` ${Math.floor(hud.soft_tokens / 1000)}K `, style: BOLD + FG_WHITE },
+    {
+      text: "[+]",
+      style: BOLD + BG_BTN + FG_CYAN,
+      onClick: () => sendEvent({ type: "action", name: "adjust_tokens", arg: "15000" }),
     },
   ]);
 

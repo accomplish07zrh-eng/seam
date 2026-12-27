@@ -107,21 +107,17 @@ def save_credentials(creds: SeamCredentials, seam_home: Path | None = None) -> P
 
 
 def _ensure_patched_codex_catalog(codex_home: Path) -> Path | None:
-    """Copy local Codex model catalog into isolated `~/.seam/codex_home` and disable auto-compact threshold."""
+    """Ensure self-contained Codex model catalog inside `~/.seam/codex_home` (zero ongoing touch to `~/.codex`)."""
     target = codex_home / "seam-model-catalog.json"
-    src_candidates = [
-        Path.home() / ".codex" / "cc-switch-model-catalog.json",
-    ]
-    data: dict[str, Any] | None = None
-    for src in src_candidates:
-        if src.exists():
-            try:
-                data = json.loads(src.read_text(encoding="utf-8"))
-                break
-            except Exception:
-                data = None
-    if data is None and target.exists():
+    if target.is_file():
         return target
+    src = Path.home() / ".codex" / "cc-switch-model-catalog.json"
+    data: dict[str, Any] | None = None
+    if src.exists():
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
     if data is None:
         return None
     for m in data.get("models") or []:
@@ -325,9 +321,16 @@ def build_isolated_env(extra_env: dict[str, str]) -> dict[str, str]:
         if k.upper().startswith(strip_prefixes):
             continue
         env[k] = v
-    # Guarantee rich TrueColor terminal detection (never inherit TERM=dumb!)
+    # Guarantee rich TrueColor terminal detection & direct loopback access bypassing external HTTP_PROXY
     env["TERM"] = "xterm-256color"
     env["COLORTERM"] = "truecolor"
+    existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    loopbacks = [x.strip() for x in existing_no_proxy.split(",") if x.strip()]
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in loopbacks:
+            loopbacks.append(host)
+    env["NO_PROXY"] = ",".join(loopbacks)
+    env["no_proxy"] = env["NO_PROXY"]
     env.update(extra_env)
     return env
 

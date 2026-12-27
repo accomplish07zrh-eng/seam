@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from .handoff import (
     build_dlp_guard_instructions,
     extract_or_synthesize_handoff,
     find_latest_native_jsonl,
+    list_native_jsonls,
     parse_native_jsonl_entries,
     render_sanitized_transcript,
 )
@@ -45,6 +47,8 @@ from .store import (
 
 _MODELS_CYCLE = ("gpt-6.3-astra", "gpt-6.2-sol")
 _EFFORTS_CYCLE = ("medium", "high", "xhigh")
+_IDLE_SETTLE_SECS = 3.5
+_MAX_CLI_PROMPT_CHARS = 3600
 
 
 class WorkspaceSupervisor:
@@ -65,19 +69,16 @@ class WorkspaceSupervisor:
         self.seam_home = (seam_home or default_seam_home()).resolve()
         self.initial_engine = initial_engine
         self.resume_query = resume_query
-        self.dlp_guard = dlp_guard
 
         prefs = self._load_prefs()
+        self.dlp_guard = bool(prefs.get("dlp_guard", True)) if dlp_guard else False
+        self.auto_enabled = bool(prefs.get("auto_enabled", True))
         soft_calls = int(prefs.get("soft_calls", 85))
+        soft_tokens = int(prefs.get("soft_tokens", 215_000))
         if thresholds is not None:
             self.thresholds = thresholds.normalized()
         else:
-            self.thresholds = HandoffThresholds(
-                idle_prerotate_calls=max(5, soft_calls - 10),
-                soft_calls=soft_calls,
-                hard_calls=min(96, soft_calls + 8),
-                no_extra_call_calls=min(98, soft_calls + 12),
-            ).normalized()
+            self.thresholds = self._thresholds_from_soft(soft_calls, soft_tokens)
 
         if max_auto_rollovers is not None:
             self.max_auto_rollovers = max(0, min(20, max_auto_rollovers))
@@ -98,14 +99,36 @@ class WorkspaceSupervisor:
         self.stage: str = "idle"
         self.notice: str = ""
         self._active_since: float = 0.0
+        self._last_jsonl_sync: float = 0.0
+        self._consecutive_error_recoveries: int = 0
+        self._hard_stop_triggered: bool = False
         self._rolling_lock = asyncio.Lock()
         self._last_handoff: HandoffPacket | None = None
         self._engine_home: Path | None = None
+        self._bound_jsonl_path: Path | None = None
+        self._pre_spawn_jsonls: set[str] = set()
+        self._dual_claude_uuid: str = ""
+        self._dual_codex_pre_jsonls: set[str] = set()
 
         self._ipc_writer: asyncio.StreamWriter | None = None
         self._ipc_server: asyncio.AbstractServer | None = None
         self._hud_task: asyncio.Task[None] | None = None
         self._host_proc: subprocess.Popen[bytes] | None = None
+
+    @staticmethod
+    def _thresholds_from_soft(soft_calls: int, soft_tokens: int) -> HandoffThresholds:
+        sc = max(25, min(92, soft_calls))
+        st = max(100_000, min(235_000, soft_tokens))
+        return HandoffThresholds(
+            idle_prerotate_calls=max(5, sc - 10),
+            idle_prerotate_tokens=max(80_000, st - 30_000),
+            soft_calls=sc,
+            soft_tokens=st,
+            hard_calls=min(96, sc + 8),
+            hard_tokens=min(244_000, st + 20_000),
+            no_extra_call_calls=min(98, sc + 12),
+            no_extra_call_tokens=min(247_000, st + 28_000),
+        ).normalized()
 
     def _prefs_path(self) -> Path:
         return self.seam_home / "prefs.json"
@@ -122,10 +145,10 @@ class WorkspaceSupervisor:
 
     def _save_prefs(self) -> None:
         self.seam_home.mkdir(parents=True, exist_ok=True)
-        p = self._prefs_path()
-        p.write_text(
+        self._prefs_path().write_text(
             json.dumps(
                 {
+                    "auto_enabled": self.auto_enabled,
                     "max_auto_rollovers": self.max_auto_rollovers,
                     "soft_calls": self.thresholds.soft_calls,
                     "soft_tokens": self.thresholds.soft_tokens,
@@ -193,8 +216,7 @@ class WorkspaceSupervisor:
 
     def _schedule_hud_push(self) -> None:
         try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._push_hud_state())
+            asyncio.get_running_loop().create_task(self._push_hud_state())
         except RuntimeError:
             pass
 
@@ -203,11 +225,24 @@ class WorkspaceSupervisor:
         self._schedule_hud_push()
 
     def _on_proxy_error(self, status_code: int, body_text: str, limit_reason: str | None) -> None:
-        if limit_reason:
+        if limit_reason and self.store is not None:
+            calls = self.proxy.telemetry.api_calls if self.proxy else 0
+            if calls <= 1:
+                self._consecutive_error_recoveries += 1
+            else:
+                self._consecutive_error_recoveries = 0
+            if self._consecutive_error_recoveries >= 2:
+                self.notice = f"连续拦截({limit_reason})已熔断，请检查后点 [立即换段]"
+                self._schedule_hud_push()
+                return
             self.notice = f"上游拦截({limit_reason})，正在脱敏切新段…"
             try:
                 asyncio.get_running_loop().create_task(
-                    self._rollover_native_part(reason=f"upstream_400({limit_reason})", is_auto=True)
+                    self._rollover_native_part(
+                        reason=f"upstream_400({limit_reason})",
+                        is_auto=True,
+                        settle_delay=1.5,
+                    )
                 )
             except RuntimeError:
                 pass
@@ -216,24 +251,72 @@ class WorkspaceSupervisor:
             self._schedule_hud_push()
 
     async def _hud_ticker(self) -> None:
+        """Monitors proxy telemetry, true idle settle, hard ceiling safety, and live JSONL sync."""
         try:
             while True:
                 await asyncio.sleep(0.5)
                 if self.store is None or self.proxy is None:
                     continue
+                now = time.time()
                 t = self.proxy.telemetry
-                if t.in_flight > 0:
-                    if self.stage != "running":
+
+                # Periodic live JSONL sync (every 2s) so title + native thread_id persist immediately!
+                if now - self._last_jsonl_sync >= 2.0:
+                    self._last_jsonl_sync = now
+                    self._sync_native_jsonl_metadata()
+                    if t.api_calls > 0 or self.native_thread_id:
+                        self._persist_active_part(status="active")
+
+                busy = (t.in_flight > 0) or (
+                    t.last_response_has_tool_call and (now - t.last_activity_ts) < 25.0
+                )
+                if busy:
+                    if self.stage != "running" and self.stage != "rolling":
                         self.stage = "running"
                         self._active_since = time.monotonic()
                 elif self.stage == "running":
                     self.stage = "idle"
                     self._sync_native_jsonl_metadata()
                     self._persist_active_part(status="active")
-                    if (
+
+                if self.stage != "rolling" and self.auto_enabled and not self._rolling_lock.locked():
+                    # 1. Hard safety ceiling (93 calls / 235K): interrupt runaway loop safely via Esc then rollover!
+                    hit_hard = (
+                        t.api_calls >= self.thresholds.hard_calls
+                        or t.last_input_tokens >= self.thresholds.hard_tokens
+                    )
+                    if hit_hard and not self._hard_stop_triggered:
+                        self._hard_stop_triggered = True
+                        reason = (
+                            f"hard_calls={t.api_calls}/{self.thresholds.hard_calls}"
+                            if t.api_calls >= self.thresholds.hard_calls
+                            else f"hard_ctx={t.last_input_tokens // 1000}K/{self.thresholds.hard_tokens // 1000}K"
+                        )
+                        if self.auto_used < self.max_auto_rollovers:
+                            self.notice = f"达硬保护水位({reason})，优雅中断并无感换段…"
+                            asyncio.create_task(
+                                self._rollover_native_part(
+                                    reason=reason,
+                                    is_auto=True,
+                                    send_esc_first=True,
+                                    settle_delay=2.0,
+                                )
+                            )
+                        else:
+                            self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
+
+                    # 2. Soft watermark (85 calls / 215K): ONLY rollover after TRUE idle settle (never mid-tool!)
+                    hit_soft = (
                         t.api_calls >= self.thresholds.soft_calls
                         or t.last_input_tokens >= self.thresholds.soft_tokens
-                    ):
+                    )
+                    truly_idle = (
+                        t.in_flight == 0
+                        and not t.last_response_has_tool_call
+                        and t.last_activity_ts > 0
+                        and (now - t.last_activity_ts) >= _IDLE_SETTLE_SECS
+                    )
+                    if hit_soft and truly_idle:
                         reason = (
                             f"calls={t.api_calls}/{self.thresholds.soft_calls}"
                             if t.api_calls >= self.thresholds.soft_calls
@@ -243,6 +326,7 @@ class WorkspaceSupervisor:
                             asyncio.create_task(self._rollover_native_part(reason=reason, is_auto=True))
                         else:
                             self.notice = f"已达连续续接上限({self.max_auto_rollovers})，点右侧 [立即换段]"
+
                 await self._push_hud_state()
         except asyncio.CancelledError:
             pass
@@ -277,8 +361,17 @@ class WorkspaceSupervisor:
         *,
         cwd: Path,
         resume_native_id: str | None = None,
+        fresh_session_uuid: str | None = None,
+        initial_prompt: str | None = None,
     ) -> dict[str, Any] | None:
         assert self.proxy is not None
+        prompt_arg: str | None = None
+        if initial_prompt and initial_prompt.strip():
+            p_clean = initial_prompt.strip()
+            if len(p_clean) > _MAX_CLI_PROMPT_CHARS:
+                p_clean = p_clean[: _MAX_CLI_PROMPT_CHARS - 60] + "\n...(完整内容请按需读脱敏轨迹文件)"
+            prompt_arg = p_clean
+
         if engine == "codex":
             if not self.codex_bin.executable:
                 return None
@@ -292,12 +385,17 @@ class WorkspaceSupervisor:
             env = build_isolated_env(extra_env)
             args: list[str] = []
             if resume_native_id:
-                args.extend(["resume", resume_native_id])
+                args.append("resume")
+            args.append("--dangerously-bypass-approvals-and-sandbox")
             args.extend(["-c", "model_auto_compact_token_limit=9999999"])
             if self.dlp_guard:
                 args.extend(
                     ["-c", f"developer_instructions={json.dumps(build_dlp_guard_instructions(), ensure_ascii=False)}"]
                 )
+            if resume_native_id:
+                args.append(resume_native_id)
+            elif prompt_arg:
+                args.append(prompt_arg)
             return {
                 "engine": "codex",
                 "program": self.codex_bin.executable,
@@ -324,6 +422,11 @@ class WorkspaceSupervisor:
             args.extend(["--append-system-prompt", build_dlp_guard_instructions()])
         if resume_native_id:
             args.extend(["--resume", resume_native_id])
+        else:
+            if fresh_session_uuid:
+                args.extend(["--session-id", fresh_session_uuid])
+            if prompt_arg:
+                args.append(prompt_arg)
         return {
             "engine": "claude",
             "program": self.claude_bin.executable,
@@ -331,14 +434,23 @@ class WorkspaceSupervisor:
             "cwd": str(cwd),
             "env": env,
             "engine_home": str(clh),
+            "session_uuid": fresh_session_uuid or resume_native_id or "",
             "version": self.claude_bin.version,
             "model": self.creds.claude_model,
         }
 
     async def _push_dual_native_launcher(self) -> None:
         """Spawn BOTH real native Codex (left) and real native Claude Code (right) side by side (0 API calls)."""
+        codex_home = self.seam_home / "codex_home"
+        self._dual_codex_pre_jsonls = {
+            str(p.resolve()).lower() for p in list_native_jsonls("codex", codex_home)
+        }
+        self._dual_claude_uuid = str(uuid.uuid4())
+
         codex_spec = self._build_native_spawn_spec("codex", cwd=self.cwd)
-        claude_spec = self._build_native_spawn_spec("claude", cwd=self.cwd)
+        claude_spec = self._build_native_spawn_spec(
+            "claude", cwd=self.cwd, fresh_session_uuid=self._dual_claude_uuid
+        )
         all_sessions = list_all_sessions(self.seam_home, include_legacy=False)[:12]
         await self._send_cmd(
             {
@@ -360,7 +472,6 @@ class WorkspaceSupervisor:
             else:
                 await self._push_dual_native_launcher()
         elif etype == "adopt_engine":
-            # User clicked/selected an ALREADY-RUNNING native CLI pane from the split launcher! Zero restart lag!
             eng = str(ev.get("engine") or "codex")
             if eng in ("codex", "claude"):
                 await self._adopt_running_engine(eng)  # type: ignore[arg-type]
@@ -389,9 +500,13 @@ class WorkspaceSupervisor:
         assert self.proxy is not None
         self.engine = engine
         self.part_index = 1
-        self.native_thread_id = ""
+        self.native_thread_id = self._dual_claude_uuid if engine == "claude" else ""
+        self._pre_spawn_jsonls = set(self._dual_codex_pre_jsonls) if engine == "codex" else set()
+        self._bound_jsonl_path = None
         self.session_title = "新会话"
         self.auto_used = 0
+        self._consecutive_error_recoveries = 0
+        self._hard_stop_triggered = False
         self.stage = "idle"
         self.notice = ""
         self._last_handoff = None
@@ -403,6 +518,7 @@ class WorkspaceSupervisor:
     async def _handle_action(self, name: str, arg: str) -> None:
         if name == "new_part":
             self.auto_used = 0
+            self._consecutive_error_recoveries = 0
             await self._rollover_native_part(reason="manual", is_auto=False)
         elif name == "new_session":
             await self._launch_engine_workspace(self.engine, resume_session_id=None)
@@ -414,27 +530,33 @@ class WorkspaceSupervisor:
             self._save_prefs()
             self.notice = f"实时脱敏已{'开启' if self.dlp_guard else '关闭'}"
             await self._push_hud_state()
+        elif name == "toggle_auto":
+            self.auto_enabled = not self.auto_enabled
+            self._save_prefs()
+            self.notice = f"自动换段已{'开启' if self.auto_enabled else '暂停'}"
+            await self._push_hud_state()
         elif name == "adjust_auto":
             delta = int(arg) if arg.lstrip("-+").isdigit() else 0
             self.max_auto_rollovers = max(0, min(20, self.max_auto_rollovers + delta))
+            self.auto_enabled = self.max_auto_rollovers > 0
             self._save_prefs()
             self.notice = f"连续自动续接上限 → {self.max_auto_rollovers} 段"
             await self._push_hud_state()
         elif name == "adjust_calls":
             delta = int(arg) if arg.lstrip("-+").isdigit() else 0
-            new_soft = max(25, min(92, self.thresholds.soft_calls + delta))
-            self.thresholds = HandoffThresholds(
-                idle_prerotate_calls=max(5, new_soft - 10),
-                idle_prerotate_tokens=self.thresholds.idle_prerotate_tokens,
-                soft_calls=new_soft,
-                soft_tokens=self.thresholds.soft_tokens,
-                hard_calls=min(96, new_soft + 8),
-                hard_tokens=self.thresholds.hard_tokens,
-                no_extra_call_calls=min(98, new_soft + 12),
-                no_extra_call_tokens=self.thresholds.no_extra_call_tokens,
-            ).normalized()
+            self.thresholds = self._thresholds_from_soft(
+                self.thresholds.soft_calls + delta, self.thresholds.soft_tokens
+            )
             self._save_prefs()
-            self.notice = f"自动换段水位 → {new_soft} 轮"
+            self.notice = f"换段轮次水位 → {self.thresholds.soft_calls} 轮"
+            await self._push_hud_state()
+        elif name == "adjust_tokens":
+            delta = int(arg) if arg.lstrip("-+").isdigit() else 0
+            self.thresholds = self._thresholds_from_soft(
+                self.thresholds.soft_calls, self.thresholds.soft_tokens + delta
+            )
+            self._save_prefs()
+            self.notice = f"上下文水位 → {self.thresholds.soft_tokens // 1000}K"
             await self._push_hud_state()
         elif name == "cycle_model":
             cur = self.creds.codex_model if self.engine == "codex" else self.creds.claude_model
@@ -445,7 +567,7 @@ class WorkspaceSupervisor:
             else:
                 self.creds.claude_model = nxt
             save_credentials(self.creds, self.seam_home)
-            self.notice = f"模型已切换为 {nxt}（新段/新会话生效）"
+            self.notice = f"模型 → {nxt}（新段/新会话生效）"
             await self._push_hud_state()
         elif name == "cycle_effort":
             cur = self.creds.codex_effort
@@ -512,12 +634,25 @@ class WorkspaceSupervisor:
             await self._handle_action("new_session", "")
         elif cmd in ("auto", "max-auto") and rest.isdigit():
             self.max_auto_rollovers = max(0, min(20, int(rest)))
+            self.auto_enabled = self.max_auto_rollovers > 0
             self._save_prefs()
             self.notice = f"连续续接上限 → {self.max_auto_rollovers}"
             await self._push_hud_state()
         elif cmd in ("calls", "soft-calls") and rest.isdigit():
-            val = max(25, min(92, int(rest)))
-            await self._handle_action("adjust_calls", str(val - self.thresholds.soft_calls))
+            self.thresholds = self._thresholds_from_soft(int(rest), self.thresholds.soft_tokens)
+            self._save_prefs()
+            self.notice = f"换段轮次水位 → {self.thresholds.soft_calls} 轮"
+            await self._push_hud_state()
+        elif cmd in ("tokens", "ctx", "soft-tokens"):
+            cleaned = rest.lower().rstrip("k")
+            if cleaned.isdigit():
+                val = int(cleaned)
+                if val < 1000:
+                    val *= 1000
+                self.thresholds = self._thresholds_from_soft(self.thresholds.soft_calls, val)
+                self._save_prefs()
+                self.notice = f"上下文水位 → {self.thresholds.soft_tokens // 1000}K"
+                await self._push_hud_state()
         elif cmd in ("dlp", "dlp-guard"):
             if rest.lower() in ("on", "true", "1"):
                 self.dlp_guard = True
@@ -544,7 +679,7 @@ class WorkspaceSupervisor:
             await self._send_cmd(
                 {
                     "type": "toast",
-                    "text": "指令: sessions | parts | new-part | auto <N> | calls <N> | dlp on/off | rename <名> | delete <id> | clean | home",
+                    "text": "指令: auto <N> | calls <N> | tokens <K> | dlp on/off | rename <名> | new-part | sessions | parts | clean | home",
                 }
             )
         else:
@@ -576,12 +711,14 @@ class WorkspaceSupervisor:
 
         self.engine = engine
         self.auto_used = 0
+        self._consecutive_error_recoveries = 0
+        self._hard_stop_triggered = False
         self.notice = ""
         self.proxy.reset_part_telemetry()
 
         target_cwd = self.cwd
         resume_native_tid: str | None = None
-        initial_input: str | None = None
+        initial_prompt: str | None = None
 
         if resume_session_id:
             meta, parsed_p = find_session_globally(
@@ -610,7 +747,7 @@ class WorkspaceSupervisor:
                         pkt = self.store.load_handoff_for_part(req_p) or self._last_handoff
                         self.part_index = latest_idx + 1
                         if pkt is not None:
-                            initial_input = build_continuation_prompt(pkt, is_auto_rollover=True)
+                            initial_prompt = build_continuation_prompt(pkt, is_auto_rollover=True)
                     elif latest.get("status") == "active" and latest.get("thread_id"):
                         self.part_index = latest_idx
                         tid_cand = str(latest["thread_id"])
@@ -620,7 +757,7 @@ class WorkspaceSupervisor:
                         self.part_index = latest_idx + 1
                         pkt = self.store.load_handoff_for_part(latest_idx) or self._last_handoff
                         if pkt is not None:
-                            initial_input = build_continuation_prompt(pkt, is_auto_rollover=True)
+                            initial_prompt = build_continuation_prompt(pkt, is_auto_rollover=True)
                 else:
                     self.part_index = 1
             else:
@@ -633,11 +770,10 @@ class WorkspaceSupervisor:
             self.session_title = "新会话"
             self._last_handoff = None
 
-        self.native_thread_id = resume_native_tid or ""
         await self._spawn_native_pty(
             cwd=target_cwd,
             resume_native_id=resume_native_tid,
-            initial_input=initial_input,
+            initial_prompt=initial_prompt,
         )
 
     async def _branch_from_part(self, part_index: int) -> None:
@@ -652,10 +788,30 @@ class WorkspaceSupervisor:
         *,
         cwd: Path,
         resume_native_id: str | None = None,
-        initial_input: str | None = None,
+        initial_prompt: str | None = None,
     ) -> None:
         assert self.store is not None
-        spec = self._build_native_spawn_spec(self.engine, cwd=cwd, resume_native_id=resume_native_id)
+        engine_home = self.seam_home / ("codex_home" if self.engine == "codex" else "claude_home")
+        self._pre_spawn_jsonls = {
+            str(p.resolve()).lower() for p in list_native_jsonls(self.engine, engine_home)
+        }
+        self._bound_jsonl_path = None
+        self._hard_stop_triggered = False
+
+        fresh_uuid = (
+            str(uuid.uuid4())
+            if (self.engine == "claude" and not resume_native_id)
+            else None
+        )
+        self.native_thread_id = resume_native_id or fresh_uuid or ""
+
+        spec = self._build_native_spawn_spec(
+            self.engine,
+            cwd=cwd,
+            resume_native_id=resume_native_id,
+            fresh_session_uuid=fresh_uuid,
+            initial_prompt=initial_prompt,
+        )
         if spec is None:
             await self._send_cmd({"type": "toast", "text": f"未找到本机 {self.engine} 可执行文件"})
             return
@@ -671,7 +827,8 @@ class WorkspaceSupervisor:
                 "args": spec["args"],
                 "cwd": spec["cwd"],
                 "env": spec["env"],
-                "initial_input": initial_input,
+                # Continuation prompt is passed natively via CLI positional arg (zero timing race!)
+                "initial_input": None,
             }
         )
         await self._push_hud_state()
@@ -679,25 +836,48 @@ class WorkspaceSupervisor:
     def _sync_native_jsonl_metadata(self) -> tuple[str | None, list[dict[str, str]]]:
         if self._engine_home is None:
             return None, []
-        jpath = find_latest_native_jsonl(self.engine, self._engine_home)
+        jpath = self._bound_jsonl_path
+        if jpath is None or not jpath.is_file():
+            jpath = find_latest_native_jsonl(
+                self.engine,
+                self._engine_home,
+                exclude_paths=None if self.native_thread_id else self._pre_spawn_jsonls,
+                expected_session_id=self.native_thread_id or None,
+                expected_cwd=self.store.cwd if self.store else self.cwd,
+            )
+            if jpath is not None:
+                self._bound_jsonl_path = jpath
         if jpath is None:
-            return None, []
+            return self.native_thread_id or None, []
         sid, entries = parse_native_jsonl_entries(self.engine, jpath)
-        if sid:
+        if sid and not self.native_thread_id:
             self.native_thread_id = sid
         if self.store is not None and self.session_title in ("", "新会话"):
             for e in entries:
                 if e.get("role") == "user" and e.get("text"):
                     self.session_title = self.store.set_title(e["text"], only_if_default=True)
                     break
-        return sid, entries
+        return sid or self.native_thread_id or None, entries
 
-    async def _rollover_native_part(self, *, reason: str, is_auto: bool) -> None:
+    async def _rollover_native_part(
+        self,
+        *,
+        reason: str,
+        is_auto: bool,
+        send_esc_first: bool = False,
+        settle_delay: float = 0.0,
+    ) -> None:
         async with self._rolling_lock:
             if self.store is None or self.proxy is None:
                 return
             self.stage = "rolling"
             await self._push_hud_state()
+
+            if send_esc_first:
+                # Gracefully interrupt active native CLI tool loop before snapshotting JSONL
+                await self._send_cmd({"type": "send_pty_input", "text": "\x1b"})
+            if settle_delay > 0:
+                await asyncio.sleep(settle_delay)
 
             sid, entries = self._sync_native_jsonl_metadata()
             tpath: str | None = None
@@ -720,7 +900,7 @@ class WorkspaceSupervisor:
 
             pkt = extract_or_synthesize_handoff(
                 part_index=self.part_index,
-                status="error_recovery" if "400" in reason else ("clean" if is_auto else "manual"),
+                status="error_recovery" if "400" in reason else ("hard_stop" if send_esc_first else ("clean" if is_auto else "manual")),
                 reason=reason,
                 agent_text=last_asst,
                 cwd=self.store.cwd,
@@ -738,6 +918,7 @@ class WorkspaceSupervisor:
                 self.auto_used += 1
             self.part_index += 1
             self.native_thread_id = ""
+            self._bound_jsonl_path = None
             self.proxy.reset_part_telemetry()
             cont_prompt = build_continuation_prompt(pkt, is_auto_rollover=True)
             self.stage = "idle"
@@ -745,7 +926,7 @@ class WorkspaceSupervisor:
             await self._spawn_native_pty(
                 cwd=self.store.cwd,
                 resume_native_id=None,
-                initial_input=cont_prompt,
+                initial_prompt=cont_prompt,
             )
 
     def _persist_active_part(self, *, status: str, reason: str | None = None) -> None:
@@ -753,6 +934,9 @@ class WorkspaceSupervisor:
             return
         t = self.proxy.telemetry
         if t.api_calls == 0 and not self.native_thread_id and status == "active":
+            return
+        if t.api_calls == 0 and status == "active" and self.session_title in ("", "新会话"):
+            # Stay lazy on disk until first real message or call occurs!
             return
         self.store.record_part(
             {
@@ -810,6 +994,7 @@ class WorkspaceSupervisor:
                 "input_tokens": t.last_input_tokens,
                 "soft_tokens": self.thresholds.soft_tokens,
                 "cache_pct": int(round(t.cache_hit_rate * 100)) if t.cache_hit_rate is not None else None,
+                "auto_enabled": self.auto_enabled,
                 "auto_used": self.auto_used,
                 "auto_max": self.max_auto_rollovers,
                 "dlp_guard": self.dlp_guard,

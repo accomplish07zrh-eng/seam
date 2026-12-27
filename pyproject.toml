@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seam"
-version = "0.1.1"
+version = "0.1.2"
 description = "Dual-engine (Codex + Claude Code) seamless split-pane terminal, isolated loopback DLP proxy, and MCP/ACP subagent platform"
 readme = "README.md"
 requires-python = ">=3.10"
