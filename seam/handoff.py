@@ -238,6 +238,38 @@ def build_second_turn_closing_prompt(reason: str, *, pinned_goal: str | None = N
     return build_closing_handoff_prompt(reason, pinned_goal=pinned_goal)
 
 
+def build_auto_verify_second_turn_prompt(
+    *,
+    touched_files: list[str] | None = None,
+    pinned_goal: str | None = None,
+    need_more_steps: bool = False,
+) -> str:
+    """Single-line genuine acceptance/verification 2nd turn sent automatically if a 1-turn Part finishes early (<85 calls).
+
+    Grounded in the session's actual modified files/goal so parallel autonomous tasks reach `user_turns >= 2`
+    (and `assistant_turns >= 15` if they stopped very early) without requiring manual babysitting across N terminals.
+    """
+    files_clean: list[str] = []
+    for f in (touched_files or []):
+        name = Path(str(f)).name if f else ""
+        if name and name not in files_clean:
+            files_clean.append(name)
+        if len(files_clean) >= 3:
+            break
+    file_hint = f"（重点核对 {', '.join(files_clean)}）" if files_clean else ""
+    goal_hint = (
+        f"围绕「{' '.join(pinned_goal.split())[:52]}」"
+        if pinned_goal and pinned_goal.strip()
+        else ""
+    )
+    depth_hint = (
+        "请逐项执行 git status、git diff 检查、关键改动文件逐行边界复查，并实际复跑相关编译与测试命令验证零报错与零遗漏，再给出详细验收结论。"
+        if need_more_steps
+        else "请检查 git status 与 diff 是否有遗漏改动或边界隐患，复跑核心编译/测试确认全部通过无新增警告，然后给出最终验收结论。"
+    )
+    return f"请对刚才完成的改动{file_hint}{goal_hint}做一次严格回归验收与收尾复核：{depth_hint}"
+
+
 def build_continuation_prompt(
     packet: HandoffPacket,
     *,

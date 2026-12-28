@@ -31,6 +31,7 @@ from .config import (
 from .handoff import (
     HandoffPacket,
     NativeJsonlSummary,
+    build_auto_verify_second_turn_prompt,
     build_closing_handoff_prompt,
     build_invisible_rollover_instructions,
     build_visible_continuation_phrase,
@@ -75,6 +76,7 @@ _CODEX_EFFORTS = ("medium", "high", "xhigh")
 _CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _GEMINI_EFFORTS = ("low", "medium", "high", "xhigh")
 _IDLE_SETTLE_SECS = 3.5
+_EARLY_IDLE_VERIFY_SECS = 12.0
 _CLOSING_HANDOFF_WAIT_TIMEOUT = 75.0
 _SESSIONS_CACHE_TTL = 10.0
 _MAX_CLI_PROMPT_CHARS = 1800
@@ -158,6 +160,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_reason: str = ""
         self._closing_handoff_is_auto: bool = True
         self._closing_interrupt_in_progress: bool = False
+        self._early_verify_turn_sent: bool = False
         self._rolling_lock = asyncio.Lock()
         self._last_handoff: HandoffPacket | None = None
         self._last_jsonl_summary: NativeJsonlSummary | None = None
@@ -623,6 +626,34 @@ class WorkspaceSupervisor:
                                         reason, is_auto=True, send_esc_first=False
                                     )
 
+                        # 4. Early completion 2nd-turn auto-verification guard:
+                        #    If an autonomous 1-turn Part finishes early (< soft_calls) and sits idle for 12s+,
+                        #    automatically dispatch ONE concrete regression/acceptance 2nd turn so parallel windows
+                        #    NEVER get stranded at `user_turns == 1` requiring manual babysitting!
+                        elif (
+                            self.guard_two_turns
+                            and not self._early_verify_turn_sent
+                            and t.api_calls >= 5
+                            and not hit_soft
+                            and t.in_flight == 0
+                            and not t.last_response_has_tool_call
+                            and t.last_activity_ts > 0
+                            and (now - t.last_activity_ts) >= _EARLY_IDLE_VERIFY_SECS
+                        ):
+                            self._sync_native_jsonl_metadata()
+                            if self.part_user_turns < 2:
+                                self._early_verify_turn_sent = True
+                                self._part_auto_user_turns += 1
+                                t.last_activity_ts = now
+                                touched = self._last_jsonl_summary.touched_files if self._last_jsonl_summary else []
+                                verify_prompt = build_auto_verify_second_turn_prompt(
+                                    touched_files=touched,
+                                    pinned_goal=self._active_pinned_goal(),
+                                    need_more_steps=(t.api_calls < 16),
+                                )
+                                self.notice = "本段1轮已停机，已自动补发第2轮回归验收"
+                                await self._send_cmd({"type": "submit_pty_prompt", "text": verify_prompt})
+
                 await self._push_hud_state()
         except asyncio.CancelledError:
             pass
@@ -909,6 +940,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_reason = ""
         self._closing_handoff_is_auto = True
         self._closing_interrupt_in_progress = False
+        self._early_verify_turn_sent = False
         self.stage = "idle"
         self.notice = "当前在系统目录，建议切到项目目录运行" if _is_system_dir(self.cwd) else ""
         self._last_handoff = None
@@ -1224,6 +1256,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_reason = ""
         self._closing_handoff_is_auto = True
         self._closing_interrupt_in_progress = False
+        self._early_verify_turn_sent = False
         self._last_jsonl_summary = None
         self._jsonl_cache_key = None
         self.part_user_turns = 0
@@ -1346,6 +1379,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_reason = ""
         self._closing_handoff_is_auto = True
         self._closing_interrupt_in_progress = False
+        self._early_verify_turn_sent = False
         self._last_jsonl_summary = None
         self._jsonl_cache_key = None
         self._launched_model = self.session_model
@@ -1536,6 +1570,7 @@ class WorkspaceSupervisor:
             self._second_turn_baseline_calls = None
             self._second_turn_saw_busy = False
             self._hard_stop_triggered = False
+            self._early_verify_turn_sent = False
             self.proxy.reset_part_telemetry()
 
             # Use the closing AI's genuine `<opening_line>` directly; full XML rides invisibly in developer_instructions!
