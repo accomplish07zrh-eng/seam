@@ -1,25 +1,25 @@
 # seam
 
-**Dual-engine (`Codex` + `Claude Code`) 100% isolated native split-pane terminal, live loopback DLP proxy, automatic multi-Part rollover, and external AI subagent platform (MCP + ACP).**
+**Tri-engine (`Codex` + `Claude Code` + `Gemini CLI`) 100% isolated native split-pane terminal, live loopback DLP proxy, zero-flash automatic multi-Part rollover, and external AI subagent platform (MCP + ACP).**
 
-## Highlights (v0.1.1)
+## Highlights (v0.1.4)
 
-- **Live Dual-Native Split-Screen Launcher (`seam`)**:
-  - Opens BOTH real official **`codex.exe`** (Left 50%) and real official **`claude.exe`** (Right 50%) side by side divided by a crisp vertical line (zero API calls at startup, zero onboarding/trust popups).
-  - Clicking either side (or pressing `1`/`2` or `←`/`→` + `Enter`) **adopts that already-running native CLI process in-place** (zero restart lag!) and unfolds the right vertical control dock.
-- **100% Native CLI UI + Fully Mouse-Clickable Right Vertical Control Dock**:
-  - Left ~78%: the literal official `codex.exe` or `claude.exe` running natively inside Windows ConPTY + `@xterm/headless`—not a single pixel recreated; all native rendering, Diffs, shortcuts, and `/` commands work 1:1.
-  - Right ~22%: live clickable vertical control dock with `[-]`/`[+]` tuners for consecutive auto-rollovers & rollover call thresholds (persisted in `~/.seam/prefs.json`), one-click DLP shield toggle, model/effort cyclers, one-click `[立即换段]` / `[新会话]` / `[双引擎]` / `[段链路]` / `[清空]`, an inline mouse-wheel scrollable **Past Sessions list** (click any title to switch, click `[×]` to delete), and 1-click `[»]`/`[«]` collapse tab.
+- **Live Tri-Native Split-Screen Launcher (`seam`)**:
+  - Opens real official **`codex.exe`**, **`claude.exe`**, and isolated **`@google/gemini-cli`** side by side (zero API calls at startup, zero onboarding/trust/auth popups).
+  - Clicking any pane (or pressing `1`/`2`/`3` or `←`/`→` + `Enter`) **adopts that already-running native CLI process in-place** and unfolds the 4-layer clickable right dock.
+- **100% Native CLI UI + 4-Layer Progressive Vertical Dock**:
+  - Left ~78%: literal official Codex / Claude Code / Gemini CLI running inside Windows ConPTY + `@xterm/headless` with zero-flash double-buffered rollover (`seamless_swap`), width-safe ANSI scrollback clipping, and guaranteed TCP flush on exit.
+  - Right ~22%: vitals & cache/call/context gauges, live **"接续实况"** feed with anytime `[🎯Goal]` ⇄ `[🌊自由]` toggle, collapsible `⚙ 调节` drawer, inline scrollable **Past Sessions** with 0ms optimistic delete + 8s `[↩ 撤销]` trash restore, and `F10` / `[复制]` mouse-capture pause for native drag-to-copy.
 - **100% Physical Config Isolation (Zero Cross-Contamination)**:
-  - Stores credentials strictly in `~/.seam/secrets.json` (never in Git).
-  - Isolates Codex inside `~/.seam/codex_home` (`CODEX_HOME`) and Claude Code inside `~/.seam/claude_home` (`CLAUDE_CONFIG_DIR` + `PreCompact` guard hook), stripping ambient `OPENAI_*` / `ANTHROPIC_*` / `CODEX_*` / `CLAUDE_*` env vars so your global `~/.codex`, `~/.claude`, and Codex Desktop CC-Switch remain completely untouched.
-- **Live Loopback Transparent Proxy (HTTP/SSE + WebSocket + Anthropic Messages)**:
-  - Child CLIs only receive `SEAM_PROXY_MANAGED`; the proxy injects the real upstream key solely in memory when forwarding to upstream.
-  - Real-time last-millisecond code-safe DLP scrubbing on outbound `input`/`messages` payloads (local auth/DB tests run completely real while secrets & `Authorization: Bearer ...` literals are scrubbed before hitting the gateway).
-  - Unified dual-engine usage accounting + instant HTTP 400 detection & automatic clean Part rollover.
+  - Stores per-engine credentials strictly in `~/.seam/secrets.json` (never in Git); supports separate Codex/Claude key and Gemini key.
+  - Isolates Codex in `~/.seam/codex_home` (`CODEX_HOME`), Claude Code in `~/.seam/claude_home` (`CLAUDE_CONFIG_DIR` + `PreCompact` hook), and Gemini CLI in `~/.seam/gemini_home` (`GEMINI_CLI_HOME`), stripping ambient `OPENAI_*` / `ANTHROPIC_*` / `CODEX_*` / `CLAUDE_*` / `GEMINI_*` / `GOOGLE_*` env vars so global `~/.codex`, `~/.claude`, and `~/.gemini` stay 100% untouched.
+  - Dynamic proxy ports & models live strictly in per-process env/CLI args (never clobbered in shared `settings.json`), with atomic locked config writes and Windows Job Object process-tree cleanup.
+- **Live Loopback Transparent Proxy (HTTP/SSE + WebSocket + Anthropic + Gemini)**:
+  - Child CLIs only receive `SEAM_PROXY_MANAGED`; real per-engine keys are injected strictly in proxy RAM (`Authorization` / `x-api-key` / `x-goog-api-key`, stripping any `?key=` query param).
+  - Real-time code-safe DLP scrubbing on `input` / `messages` / `contents` (preserving `thoughtSignature`, `encrypted_content`, and prompt-cache prefixes), micro-helper call filtering, strict WebSocket JSON `type == "response.create"` tracking, and invisible Gemini `systemInstruction` handoff injection.
 - **External AI Subagent Ready (MCP + ACP)**:
-  - `seam mcp-server` — native MCP Server over stdio for AGY, Claude Code, Codex, Cursor, Windsurf (async background turns + live `steer` + automatic rollover).
-  - `seam acp` — standard Agent Client Protocol (ACP) over stdio for Zed, JetBrains, and ACP hosts.
+  - `seam mcp-server` — native MCP Server over stdio supporting `codex`, `claude`, and `gemini`, async turns, live `steer`, `seam_set_goal`, and undoable `seam_delete_session`.
+  - `seam acp` — standard Agent Client Protocol (ACP) over stdio with aligned `dlp_on`/`dlp_off`/`goal_on`/`goal_off` mode switching.
 
 ## Quick Start
 
@@ -30,23 +30,26 @@ pip install -e D:\seam --no-build-isolation --no-deps
 # Offline diagnostics & isolation check (zero API calls)
 seam check
 
-# Open dual-engine split launcher (Left: Codex | Right: Claude Code)
+# Open tri-engine split launcher (Codex | Claude Code | Gemini CLI)
 seam
 
 # Jump straight into an engine
 seam codex
 seam claude
+seam gemini
 
 # Resume latest or trace any historical session / Part
 seam -c
 seam -r <id_or_suffix_or_title>
 seam sessions
+seam sessions --gemini
 seam lineage <id>
 seam delete <id>
 seam clean
 
-# Configure isolated upstream & API key (saved strictly to ~/.seam/secrets.json)
-seam config --upstream https://api.pirten.com --api-key <key>
+# Configure isolated upstream & per-engine API keys (saved strictly to ~/.seam/secrets.json)
+seam config --upstream https://api.pirten.com --api-key <codex_claude_key>
+seam config --gemini-api-key <gemini_key> --gemini-model gemini-4-neon
 
 # Run as external AI subagent server
 seam mcp-server
@@ -60,7 +63,8 @@ seam acp
 | `F2` | Manual lossless handoff to Part `N+1` |
 | `F3` | Open interactive session history & cross-engine search modal (`d` to delete) |
 | `F4` | Toggle live DLP redaction shield ON / OFF |
-| `F5` | Return to dual-engine split launcher (`Codex \| Claude Code`) |
+| `F5` | Return to tri-engine split launcher (`Codex \| Claude Code \| Gemini CLI`) |
 | `F6` | Open multi-Part lineage & branch picker |
 | `F9` | Collapse / expand right vertical HUD sidebar |
-| `Ctrl+P` | Focus sidebar `:` command bar (`sessions`, `parts`, `new-part`, `dlp on/off`, `rename`, `delete`, `clean`, `home`) |
+| `F10` | Toggle mouse capture ON / OFF (`[复制]` mode for effortless direct drag-to-copy) |
+| `Ctrl+P` | Focus sidebar `:` command bar (`goal <目标\|off>`, `auto <N>`, `calls <N>`, `tokens <K>`, `undo`, `sessions`, `parts`, `new-part`, `dlp on/off`, `rename`, `delete`, `clean`, `home`) |

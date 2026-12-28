@@ -34,6 +34,7 @@ def test_isolation_never_touches_global_configs(tmp_path: Path):
     info = verify_global_configs_untouched(tmp_path)
     assert info["codex_isolated"] is True
     assert info["claude_isolated"] is True
+    assert info["gemini_isolated"] is True
 
     # Real upstream API key MUST NOT appear in child config files or child env!
     codex_toml = (codex_home / "config.toml").read_text(encoding="utf-8")
@@ -45,7 +46,9 @@ def test_isolation_never_touches_global_configs(tmp_path: Path):
     assert codex_env["OPENAI_API_KEY"] == PROXY_PLACEHOLDER_TOKEN
     assert claude_env["ANTHROPIC_AUTH_TOKEN"] == PROXY_PLACEHOLDER_TOKEN
     assert "http://127.0.0.1:19876" in codex_toml
-    assert "http://127.0.0.1:19876" in claude_json
+    # Dynamic Claude proxy port & model MUST live ONLY in per-process env, NEVER in shared settings.json!
+    assert "19876" not in claude_json
+    assert claude_env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:19876"
     assert (claude_home / ".claude.json").exists()
     assert (claude_home / "hooks" / "block_compact.py").exists()
 

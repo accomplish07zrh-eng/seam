@@ -1,8 +1,8 @@
-"""Unified Dual-Engine (Codex + Claude Code) Seamless Orchestrator for MCP, ACP, and headless execution.
+"""Unified Tri-Engine (Codex + Claude Code + Gemini CLI) Seamless Orchestrator for MCP, ACP, and headless execution.
 
-Automatically provisions 100% isolated ~/.seam/codex_home or ~/.seam/claude_home + local loopback
-DLP proxy, tracks exact call/token watermarks, performs lossless in-memory Part rollover (up to
-max_auto_rollovers), recovers from Pirten HTTP 400 blocks, and emits uniform streaming hooks.
+Automatically provisions 100% isolated ~/.seam/codex_home, ~/.seam/claude_home, or ~/.seam/gemini_home
++ local loopback DLP proxy, tracks exact call/token watermarks, performs lossless in-memory Part rollover
+(up to max_auto_rollovers), recovers from Pirten HTTP 400 blocks, and emits uniform streaming hooks.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -19,8 +20,10 @@ from .config import (
     SeamSessionConfig,
     discover_claude_binary,
     discover_codex_binary,
+    discover_gemini_binary,
     summarize_shell_command,
 )
+from .gemini_runner import GeminiStreamRunner
 from .handoff import (
     HandoffPacket,
     build_continuation_prompt,
@@ -34,12 +37,19 @@ from .handoff import (
 )
 from .isolation import (
     SeamCredentials,
+    atomic_write_text,
     build_isolated_env,
     load_credentials,
     provision_claude_home,
     provision_codex_home,
+    provision_gemini_home,
 )
-from .metrics import PartMetrics, compute_anthropic_context_tokens, detect_upstream_limit_reason
+from .metrics import (
+    PartMetrics,
+    compute_anthropic_context_tokens,
+    compute_gemini_context_tokens,
+    detect_upstream_limit_reason,
+)
 from .proxy import SeamLoopbackProxy
 from .redact import redact_secrets
 from .rpc_client import CodexAppServerClient, CodexRpcError
@@ -89,6 +99,7 @@ class DualEngineOrchestrator:
             self._use_proxy = not (
                 (config.engine == "codex" and config.codex_cmd is not None)
                 or (config.engine == "claude" and config.claude_cmd is not None)
+                or (config.engine == "gemini" and config.gemini_cmd is not None)
             )
         else:
             self._use_proxy = use_proxy
@@ -110,6 +121,7 @@ class DualEngineOrchestrator:
 
         self._codex: CodexAppServerClient | None = None
         self._claude: ClaudeStreamRunner | None = None
+        self._gemini: GeminiStreamRunner | None = None
         self._codex_turn: _CodexTurnState | None = None
         self._turn_lock = asyncio.Lock()
         self._auto_rollovers_used: int = 0
@@ -195,6 +207,7 @@ class DualEngineOrchestrator:
                 dlp_guard=self.config.dlp_guard,
                 on_redact=lambda hits: self._on_proxy_redact(hits),
                 on_upstream_error=lambda code, txt, reason: self._on_proxy_error(code, txt, reason),
+                on_model_observed=lambda m, e: self._on_proxy_model(m, e),
             )
             proxy_port = await self.proxy.start()
 
@@ -214,7 +227,7 @@ class DualEngineOrchestrator:
                 if target_meta.get("legacy"):
                     adopt_legacy_session(target_meta, self.config.seam_home)
                 eng = target_meta.get("engine")
-                if eng in ("codex", "claude"):
+                if eng in ("codex", "claude", "gemini"):
                     self.config.engine = eng  # type: ignore[assignment]
                 tcwd = target_meta.get("cwd")
                 if tcwd and Path(tcwd).is_dir():
@@ -257,6 +270,10 @@ class DualEngineOrchestrator:
                 if not bin_info.executable:
                     raise RuntimeError("未找到本机 codex 可执行文件。")
                 cmd = [bin_info.executable, "app-server", "--stdio"]
+                if self._use_proxy and proxy_port:
+                    cmd.extend(
+                        ["-c", f"model_providers.seam.base_url={json.dumps(f'http://127.0.0.1:{proxy_port}/v1')}"]
+                    )
                 if self.config.disable_auto_compact:
                     cmd.extend(["-c", "model_auto_compact_token_limit=9999999"])
             self._codex = CodexAppServerClient(
@@ -266,7 +283,7 @@ class DualEngineOrchestrator:
                 on_notification=self._on_codex_notification,
             )
             await self._codex.start()
-        else:
+        elif self.config.engine == "claude":
             if self._use_proxy:
                 clh, extra_env = provision_claude_home(
                     proxy_port=proxy_port,
@@ -278,6 +295,41 @@ class DualEngineOrchestrator:
                 )
                 self._engine_home = clh
                 self._isolated_env = build_isolated_env(extra_env)
+        else:
+            if self._use_proxy:
+                gh, extra_env = provision_gemini_home(
+                    proxy_port=proxy_port,
+                    creds=self.creds,
+                    seam_home=self.config.seam_home,
+                    trust_cwd=self.config.cwd,
+                    disable_auto_compact=self.config.disable_auto_compact,
+                    model_override=self.config.model,
+                )
+                self._engine_home = gh
+                self._isolated_env = build_isolated_env(extra_env)
+
+    def _on_proxy_model(self, model: str | None, effort: str | None) -> None:
+        changed = False
+        if model and model != self.config.model:
+            self.config.model = model
+            changed = True
+        if effort and effort != self.config.effort:
+            self.config.effort = effort
+            changed = True
+        if changed and self.store._materialized:
+            self.store.update_metadata(model=self.config.model, effort=self.config.effort)
+
+    def _build_gemini_cmd(self) -> list[str]:
+        if self.config.gemini_cmd is not None:
+            return list(self.config.gemini_cmd)
+        bin_info = discover_gemini_binary(self.config.seam_home)
+        if not bin_info.executable:
+            raise RuntimeError("未找到本机 gemini CLI 可执行文件。")
+        cmd = [*bin_info.base_cmd(), "--yolo", "--skip-trust"]
+        model = self.config.model or self.creds.gemini_model
+        if model:
+            cmd.extend(["-m", model])
+        return cmd
 
     def _build_claude_cmd(self, *, resume_session_id: str | None = None) -> list[str]:
         if self.config.claude_cmd is not None:
@@ -307,7 +359,16 @@ class DualEngineOrchestrator:
                 dlp_guard=self.config.dlp_guard,
             )
             if instr:
-                cmd.extend(["--append-system-prompt", instr])
+                if self.store._materialized:
+                    sys_f = self.store.write_system_prompt_file(
+                        self.metrics.part_index if self.metrics else 1, instr
+                    )
+                else:
+                    tmp_dir = self.config.seam_home / "tmp_prompts"
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    sys_f = tmp_dir / f"orch-claude-{uuid.uuid4().hex[:8]}.txt"
+                    atomic_write_text(sys_f, instr)
+                cmd.extend(["--append-system-prompt-file", str(sys_f)])
         if resume_session_id:
             cmd.extend(["--resume", resume_session_id])
         return cmd
@@ -405,6 +466,38 @@ class DualEngineOrchestrator:
                         "part_index": latest_idx,
                         "carried_handoff": False,
                     }
+                elif self.config.engine == "gemini":
+                    self._gemini = GeminiStreamRunner(
+                        self._build_gemini_cmd(),
+                        self.config.cwd,
+                        env=self._isolated_env,
+                        session_id=tid,
+                        on_event=self._on_gemini_event,
+                    )
+                    if self.proxy is not None:
+                        self.proxy.set_gemini_system_append(
+                            build_invisible_rollover_instructions(
+                                pinned_goal=self._active_pinned_goal(), dlp_guard=self.config.dlp_guard
+                            )
+                        )
+                    self.metrics = PartMetrics(
+                        part_index=latest_idx,
+                        thread_id=tid,
+                        engine="gemini",
+                        user_turns=int(latest.get("user_turns") or 0),
+                        api_calls=int(latest.get("api_calls") or 0),
+                        last_input_tokens=int(latest.get("last_input_tokens") or 0),
+                        last_cached_tokens=int(latest.get("last_cached_tokens") or 0),
+                    )
+                    self.stage = "idle"
+                    self._emit_status()
+                    return {
+                        "resumed": True,
+                        "session_id": self.store.session_id,
+                        "engine": "gemini",
+                        "part_index": latest_idx,
+                        "carried_handoff": False,
+                    }
 
             self.pending_handoff = self.store.load_handoff_for_part(latest_idx) or self.last_handoff
             await self._start_new_part(latest_idx + 1, reason="resume")
@@ -446,7 +539,7 @@ class DualEngineOrchestrator:
                     params["developerInstructions"] = instr
             resp = await self._codex.request("thread/start", params, timeout=30.0)
             thread_id = str(resp["thread"]["id"])
-        else:
+        elif self.config.engine == "claude":
             if self._claude is not None:
                 await self._claude.close()
             self._claude = ClaudeStreamRunner(
@@ -457,6 +550,23 @@ class DualEngineOrchestrator:
             )
             await self._claude.start()
             thread_id = self._claude.session_id or f"cc_part_{part_index}_{int(time.time())}"
+        else:
+            if self._gemini is not None:
+                await self._gemini.close()
+            self._gemini = GeminiStreamRunner(
+                self._build_gemini_cmd(),
+                self.config.cwd,
+                env=self._isolated_env,
+                on_event=self._on_gemini_event,
+            )
+            if self.proxy is not None:
+                self.proxy.set_gemini_system_append(
+                    build_invisible_rollover_instructions(
+                        pinned_goal=self._active_pinned_goal(),
+                        dlp_guard=self.config.dlp_guard,
+                    )
+                )
+            thread_id = self._gemini.session_id
 
         self.metrics = PartMetrics(part_index=part_index, thread_id=thread_id, engine=self.config.engine)
         self._part_commands = []
@@ -553,6 +663,9 @@ class DualEngineOrchestrator:
         elif self.config.engine == "claude" and self._claude is not None:
             await self._claude.interrupt()
             return True
+        elif self.config.engine == "gemini" and self._gemini is not None:
+            await self._gemini.interrupt()
+            return True
         return False
 
     async def manual_new_part(self, next_prompt: str = "") -> dict[str, Any]:
@@ -602,8 +715,10 @@ class DualEngineOrchestrator:
 
         if self.config.engine == "codex":
             res_status, final_text, err, soft_sent, hard_sent, trig = await self._run_codex_turn(effective_prompt)
-        else:
+        elif self.config.engine == "claude":
             res_status, final_text, err, soft_sent, hard_sent, trig = await self._run_claude_turn(effective_prompt)
+        else:
+            res_status, final_text, err, soft_sent, hard_sent, trig = await self._run_gemini_turn(effective_prompt)
 
         if final_text.strip():
             self._part_last_agent_text = final_text
@@ -717,8 +832,10 @@ class DualEngineOrchestrator:
             try:
                 if self.config.engine == "codex":
                     _, txt, _, _, _, _ = await self._run_codex_turn(snap_prompt, allow_watermarks=False)
-                else:
+                elif self.config.engine == "claude":
                     _, txt, _, _, _, _ = await self._run_claude_turn(snap_prompt, allow_watermarks=False)
+                else:
+                    _, txt, _, _, _, _ = await self._run_gemini_turn(snap_prompt, allow_watermarks=False)
                 if txt.strip():
                     agent_text = txt
             except Exception:
@@ -970,6 +1087,65 @@ class DualEngineOrchestrator:
                         if self.hooks.on_tool_event:
                             self.hooks.on_tool_event(str(block.get("name") or "tool"), "started", block)
 
+    # --- Gemini CLI stream-json turn driver ---
+
+    async def _run_gemini_turn(
+        self, prompt: str, *, allow_watermarks: bool = True
+    ) -> tuple[str, str, str | None, bool, bool, str]:
+        assert self._gemini is not None and self.metrics is not None
+        self._gemini_allow_watermarks = allow_watermarks
+        self._gemini_soft_hit = False
+        self._gemini_hard_hit = False
+        self._gemini_trigger_reason = ""
+        res = await self._gemini.send_turn(prompt)
+        if res.session_id:
+            self.metrics.thread_id = res.session_id
+        self._persist_current_part(status="active")
+        self._emit_status()
+        if allow_watermarks:
+            hard = self.metrics.hit_hard_limit(self.config.thresholds)
+            soft = self.metrics.hit_soft_limit(self.config.thresholds)
+            if hard:
+                self._gemini_hard_hit = True
+                self._gemini_trigger_reason = hard
+            elif soft:
+                self._gemini_soft_hit = True
+                self._gemini_trigger_reason = soft
+        return (
+            res.status,
+            res.final_text,
+            res.error,
+            self._gemini_soft_hit,
+            self._gemini_hard_hit,
+            self._gemini_trigger_reason,
+        )
+
+    def _on_gemini_event(self, evt: dict[str, Any]) -> None:
+        if self.metrics is None:
+            return
+        etype = str(evt.get("type") or "")
+        if evt.get("session_id"):
+            self.metrics.thread_id = str(evt["session_id"])
+        if etype == "message":
+            role = str(evt.get("role") or "")
+            if role in ("assistant", "model", "gemini") and evt.get("content") and self.hooks.on_text_delta:
+                self.hooks.on_text_delta(str(evt["content"]))
+        elif etype == "tool_use":
+            tname = str(evt.get("tool_name") or evt.get("name") or "tool")
+            self._part_commands.append({"command": tname, "exit_code": 0})
+            self._part_entries.append(
+                {"role": "tool", "text": f"{tname}({str(evt.get('parameters') or evt.get('input'))[:180]})"}
+            )
+            if self.hooks.on_tool_event:
+                self.hooks.on_tool_event(tname, "started", evt)
+        elif etype == "result":
+            stats = evt.get("stats") if isinstance(evt.get("stats"), dict) else {}
+            eff_in, cached, out = compute_gemini_context_tokens(stats)
+            if eff_in > 0 or stats.get("total_tokens"):
+                self.metrics.record_call(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
+                self._persist_current_part(status="active")
+                self._emit_status()
+
     def status_summary(self) -> dict[str, Any]:
         proxy_t = self.proxy.telemetry.to_dict() if self.proxy else None
         return {
@@ -1007,6 +1183,9 @@ class DualEngineOrchestrator:
         if self._claude is not None:
             await self._claude.close()
             self._claude = None
+        if self._gemini is not None:
+            await self._gemini.close()
+            self._gemini = None
         if self.proxy is not None:
             await self.proxy.stop()
             self.proxy = None

@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from .isolation import default_seam_home
 
-EngineName = Literal["codex", "claude"]
+EngineName = Literal["codex", "claude", "gemini"]
 
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?")
 
@@ -59,6 +59,12 @@ class BinaryInfo:
     executable: str | None
     version: str
     source: str
+    args_prefix: list[str] = field(default_factory=list)
+
+    def base_cmd(self) -> list[str]:
+        if not self.executable:
+            return []
+        return [self.executable, *self.args_prefix]
 
 
 @dataclass
@@ -74,7 +80,7 @@ class SeamSessionConfig:
     collaboration_mode: str = "code"
     auto_continue: bool = True
     max_auto_rollovers: int = 5
-    guard_two_turns: bool = False
+    guard_two_turns: bool = True
     goal_enabled: bool = False
     pinned_goal: str = ""
     disable_auto_compact: bool = True
@@ -83,6 +89,7 @@ class SeamSessionConfig:
     session_title: str | None = None
     codex_cmd: list[str] | None = None
     claude_cmd: list[str] | None = None
+    gemini_cmd: list[str] | None = None
 
 
 def _parse_version_key(version_text: str) -> tuple[int, int, int, int, str]:
@@ -95,13 +102,15 @@ def _parse_version_key(version_text: str) -> tuple[int, int, int, int, str]:
     return (major, minor, patch, is_stable, pre)
 
 
-def _probe_version(exe: str) -> str:
+def _probe_version(cmd: str | list[str], *, env: dict[str, str] | None = None) -> str:
     try:
+        argv = [cmd, "--version"] if isinstance(cmd, str) else [*cmd, "--version"]
         proc = subprocess.run(
-            [exe, "--version"],
+            argv,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=6,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         out = (proc.stdout or proc.stderr or "").strip().splitlines()
@@ -213,9 +222,76 @@ def discover_claude_binary() -> BinaryInfo:
     return BinaryInfo(engine="claude", executable=best[1], version=best[2], source=best[3])
 
 
+def discover_gemini_binary(seam_home: Path | None = None) -> BinaryInfo:
+    """Discover Gemini CLI (`@google/gemini-cli`), preferring isolated `~/.seam/runtime/gemini` via direct node.exe."""
+    home = (seam_home or default_seam_home()).resolve()
+    node_bin = shutil.which("node.exe") or shutil.which("node")
+    candidates: list[tuple[str, list[str], str]] = []
+    seen: set[str] = set()
+
+    def _add(exe: str, prefix: list[str], source: str) -> None:
+        key = (exe + "|" + "|".join(prefix)).lower()
+        if key not in seen and Path(exe).is_file():
+            seen.add(key)
+            candidates.append((exe, prefix, source))
+
+    # 1. Isolated seam-managed Gemini CLI runtime (direct `node bundle/gemini.js`, zero .cmd wrapper quirks)
+    isolated_js = home / "runtime" / "gemini" / "node_modules" / "@google" / "gemini-cli" / "bundle" / "gemini.js"
+    if node_bin and isolated_js.is_file():
+        _add(node_bin, [str(isolated_js)], "seam-isolated-runtime")
+
+    # 2. Global PATH fallback (resolving npm gemini.cmd to bundle/gemini.js when present)
+    for name in ("gemini.exe", "gemini.cmd", "gemini"):
+        found = shutil.which(name)
+        if not found:
+            continue
+        if os.name == "nt" and found.lower().endswith(".cmd") and node_bin:
+            bundle = Path(found).parent / "node_modules" / "@google" / "gemini-cli" / "bundle" / "gemini.js"
+            if bundle.is_file():
+                _add(node_bin, [str(bundle)], "npm-bundle")
+                continue
+        _add(found, [], "path")
+
+    # Always probe with isolated GEMINI_CLI_HOME so `--version` NEVER touches global ~/.gemini!
+    probe_env = dict(os.environ)
+    iso_g_home = home / "gemini_home"
+    iso_g_home.mkdir(parents=True, exist_ok=True)
+    probe_env["GEMINI_CLI_HOME"] = str(iso_g_home)
+    probe_env["NO_BROWSER"] = "1"
+
+    best: tuple[tuple[int, int, int, int, str], str, list[str], str, str] | None = None
+    for exe, prefix, source in candidates:
+        ver = _probe_version([exe, *prefix], env=probe_env)
+        key = _parse_version_key(ver)
+        if best is None or key > best[0]:
+            best = (key, exe, prefix, ver, source)
+
+    if best is None:
+        return BinaryInfo(engine="gemini", executable=None, version="not-found", source="missing")
+    return BinaryInfo(
+        engine="gemini",
+        executable=best[1],
+        version=best[3],
+        source=best[4],
+        args_prefix=best[2],
+    )
+
+
 def discover_seam_host_command() -> list[str] | None:
-    """Locate split-pane TUI host: prefers compiled Rust `seam-host.exe`, else Node + prebuilt ConPTY/xterm host."""
+    """Locate split-pane TUI host: prefers authoritative Node ConPTY/xterm host (`host-node/host.mjs`).
+
+    Legacy `host-rs` binary is only used if `SEAM_PREFER_RUST_HOST=1` is explicitly set or Node host is unavailable.
+    """
     pkg_dir = Path(__file__).resolve().parent
+    node_host = pkg_dir.parent / "host-node" / "host.mjs"
+    node_mods = pkg_dir.parent / "host-node" / "node_modules"
+    node_bin = shutil.which("node.exe") or shutil.which("node")
+    node_cmd = [node_bin, str(node_host)] if (node_host.is_file() and node_mods.is_dir() and node_bin) else None
+
+    prefer_rust = os.environ.get("SEAM_PREFER_RUST_HOST", "").strip().lower() in ("1", "true", "yes")
+    if node_cmd and not prefer_rust:
+        return node_cmd
+
     exe_name = "seam-host.exe" if os.name == "nt" else "seam-host"
     for candidate in (
         pkg_dir / "bin" / exe_name,
@@ -225,13 +301,7 @@ def discover_seam_host_command() -> list[str] | None:
         if candidate.is_file():
             return [str(candidate)]
 
-    node_host = pkg_dir.parent / "host-node" / "host.mjs"
-    node_mods = pkg_dir.parent / "host-node" / "node_modules"
-    if node_host.is_file() and node_mods.is_dir():
-        node_bin = shutil.which("node.exe") or shutil.which("node")
-        if node_bin:
-            return [node_bin, str(node_host)]
-    return None
+    return node_cmd
 
 
 def discover_seam_host_binary() -> Path | None:

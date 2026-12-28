@@ -1,14 +1,13 @@
 """Python supervisor bridging Loopback DLP Proxy + Native JSONL Watcher + Double-Buffered Split Host IPC.
 
-v0.1.3 capabilities:
-- Per-session live model & reasoning effort inheritance (sniffed from proxy + synced to session.json;
-  per-process CLI flags eliminate multi-terminal config.toml overwrite races!).
-- Anytime toggleable Goal mode (`pinned_goal`) vs Free-flow mode, carried strictly in invisible
-  `developer_instructions` / `--append-system-prompt` alongside the full `<handoff_packet>`.
-- Clean 1-sentence visible continuation phrase distilled from the closing Part AI's own handoff card,
-  displayed live in the right sidebar's "接续实况" feed.
-- Optional Pirten `user_turns >= 2` guard on auto-rolled Parts + zero-flash double-buffered swap
-  + multi-Part sanitized ANSI scrollback persistence + 8s undoable trash delete.
+v0.1.4 capabilities:
+- Tri-engine 100% isolated native terminal host (Codex + Claude Code + Gemini CLI).
+- Bulletproof `guard_two_turns` barrier (waits for the 2nd turn to actually run and settle before rolling over).
+- Real human turns automatically reset `auto_used` consecutive rollover counter.
+- Cached `recent_sessions` list (no 2Hz full disk/Win32 OpenProcess polling).
+- Per-session live model & reasoning effort inheritance without first-turn sidebar overwrite races.
+- Claude `--append-system-prompt-file` + Gemini proxy-side `systemInstruction` appendix (zero Windows argv limit risk).
+- Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) preventing orphan ConPTY child processes.
 """
 
 from __future__ import annotations
@@ -26,6 +25,7 @@ from .config import (
     HandoffThresholds,
     discover_claude_binary,
     discover_codex_binary,
+    discover_gemini_binary,
     discover_seam_host_command,
 )
 from .handoff import (
@@ -41,11 +41,14 @@ from .handoff import (
 )
 from .isolation import (
     SeamCredentials,
+    WindowsProcessJobGuard,
+    atomic_write_text,
     build_isolated_env,
     default_seam_home,
     load_credentials,
     provision_claude_home,
     provision_codex_home,
+    provision_gemini_home,
 )
 from .proxy import SeamLoopbackProxy
 from .store import (
@@ -57,10 +60,21 @@ from .store import (
     restore_deleted_session,
 )
 
-_MODELS_CYCLE = ("gpt-6.3-astra", "gpt-6.2-sol")
+_CODEX_CLAUDE_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol")
+_GEMINI_MODELS = (
+    "gemini-4-neon",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-carbon",
+    "gemini-3.1-pro-preview",
+    "gemini-2.5-pro",
+)
 _CODEX_EFFORTS = ("medium", "high", "xhigh")
 _CLAUDE_EFFORTS = ("low", "medium", "high", "max")
+_GEMINI_EFFORTS = ("low", "medium", "high", "xhigh")
 _IDLE_SETTLE_SECS = 3.5
+_SECOND_TURN_WAIT_TIMEOUT = 45.0
+_SESSIONS_CACHE_TTL = 10.0
 _MAX_CLI_PROMPT_CHARS = 1800
 
 
@@ -70,7 +84,7 @@ def _is_system_dir(cwd: Path) -> bool:
 
 
 class WorkspaceSupervisor:
-    """Drives loopback proxy + dual-native ConPTY launcher + 4-layer clickable right dock."""
+    """Drives loopback proxy + tri-native ConPTY launcher + 4-layer clickable right dock."""
 
     def __init__(
         self,
@@ -107,20 +121,25 @@ class WorkspaceSupervisor:
         self.creds: SeamCredentials = load_credentials(self.seam_home)
         self.codex_bin = discover_codex_binary()
         self.claude_bin = discover_claude_binary()
+        self.gemini_bin = discover_gemini_binary(self.seam_home)
 
         self.proxy: SeamLoopbackProxy | None = None
         self.store: SessionStore | None = None
         self.engine: EngineName = initial_engine or "codex"
 
         # Per-session live state (persisted in session.json — NEVER clobbers other terminals!)
-        self.session_model: str = self.creds.codex_model
-        self.session_effort: str = self.creds.codex_effort
+        self.session_model: str = self._default_model_for(self.engine)
+        self.session_effort: str = self._default_effort_for(self.engine)
+        self._launched_model: str = self.session_model
+        self._launched_effort: str = self.session_effort
+        self._sidebar_model_override: bool = False
         self.goal_enabled: bool = False
         self.pinned_goal: str = ""
         self.last_rollover_summary: dict[str, Any] | None = None
 
         self.part_index: int = 1
         self.part_user_turns: int = 0
+        self._part_auto_user_turns: int = 0
         self.native_thread_id: str = ""
         self.session_title: str = "新会话"
         self.auto_used: int = 0
@@ -131,19 +150,54 @@ class WorkspaceSupervisor:
         self._consecutive_error_recoveries: int = 0
         self._hard_stop_triggered: bool = False
         self._second_turn_sent: bool = False
+        self._second_turn_baseline_calls: int | None = None
+        self._second_turn_sent_at: float = 0.0
+        self._second_turn_saw_busy: bool = False
         self._rolling_lock = asyncio.Lock()
         self._last_handoff: HandoffPacket | None = None
         self._engine_home: Path | None = None
         self._bound_jsonl_path: Path | None = None
         self._pre_spawn_jsonls: set[str] = set()
         self._dual_claude_uuid: str = ""
+        self._dual_gemini_uuid: str = ""
         self._dual_codex_pre_jsonls: set[str] = set()
         self._last_deleted: dict[str, Any] | None = None  # {"session_id", "title", "until"}
+
+        # Cached sessions list (eliminates 2Hz disk + Win32 OpenProcess polling!)
+        self._cached_recent_sessions: list[dict[str, Any]] = []
+        self._recent_sessions_dirty: bool = True
+        self._last_sessions_refresh: float = 0.0
 
         self._ipc_writer: asyncio.StreamWriter | None = None
         self._ipc_server: asyncio.AbstractServer | None = None
         self._hud_task: asyncio.Task[None] | None = None
         self._host_proc: subprocess.Popen[bytes] | None = None
+        self._job_guard: WindowsProcessJobGuard | None = None
+
+    def _default_model_for(self, engine: EngineName) -> str:
+        if engine == "claude":
+            return self.creds.claude_model
+        if engine == "gemini":
+            return self.creds.gemini_model
+        return self.creds.codex_model
+
+    def _default_effort_for(self, engine: EngineName) -> str:
+        if engine == "claude":
+            return "medium"
+        if engine == "gemini":
+            return "high"
+        return self.creds.codex_effort
+
+    def _invalidate_sessions_cache(self) -> None:
+        self._recent_sessions_dirty = True
+
+    def _get_recent_sessions(self, *, force: bool = False, limit: int = 20) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if force or self._recent_sessions_dirty or (now - self._last_sessions_refresh) >= _SESSIONS_CACHE_TTL:
+            self._cached_recent_sessions = list_all_sessions(self.seam_home, include_legacy=False)
+            self._recent_sessions_dirty = False
+            self._last_sessions_refresh = now
+        return self._cached_recent_sessions[:limit]
 
     @staticmethod
     def _thresholds_from_soft(soft_calls: int, soft_tokens: int) -> HandoffThresholds:
@@ -228,10 +282,12 @@ class WorkspaceSupervisor:
         ipc_port = int(self._ipc_server.sockets[0].getsockname()[1])
 
         self._hud_task = asyncio.create_task(self._hud_ticker())
+        self._job_guard = WindowsProcessJobGuard()
         self._host_proc = subprocess.Popen(
             [*host_cmd, "--ipc", f"127.0.0.1:{ipc_port}"],
             cwd=str(self.cwd),
         )
+        self._job_guard.assign_pid(self._host_proc.pid)
 
         loop = asyncio.get_running_loop()
         exit_code = await loop.run_in_executor(None, self._host_proc.wait)
@@ -252,6 +308,9 @@ class WorkspaceSupervisor:
             await self._ipc_server.wait_closed()
         if self.proxy is not None:
             await self.proxy.stop()
+        if self._job_guard is not None:
+            self._job_guard.close()
+            self._job_guard = None
 
     async def _send_cmd(self, payload: dict[str, Any]) -> None:
         w = self._ipc_writer
@@ -270,14 +329,28 @@ class WorkspaceSupervisor:
             pass
 
     def _on_model_observed(self, model: str | None, effort: str | None) -> None:
-        """Inherit model & reasoning effort changes made inside the native CLI `/model` seamlessly!"""
+        """Inherit model & reasoning effort changes made inside native CLI `/model` without clobbering sidebar picks!"""
         changed = False
-        if model and model != self.session_model:
+        if model and model != self._launched_model:
+            self._launched_model = model
+            self._sidebar_model_override = False
+            if model != self.session_model:
+                self.session_model = model
+                changed = True
+        elif model and not self._sidebar_model_override and model != self.session_model:
             self.session_model = model
             changed = True
-        if effort and effort != self.session_effort:
+
+        if effort and effort != self._launched_effort:
+            self._launched_effort = effort
+            self._sidebar_model_override = False
+            if effort != self.session_effort:
+                self.session_effort = effort
+                changed = True
+        elif effort and not self._sidebar_model_override and effort != self.session_effort:
             self.session_effort = effort
             changed = True
+
         if changed:
             self._persist_session_settings()
             self.notice = f"已同步原生设置: {self.session_model} ({self.session_effort})"
@@ -359,6 +432,7 @@ class WorkspaceSupervisor:
                             else f"hard_ctx={t.last_input_tokens // 1000}K/{self.thresholds.hard_tokens // 1000}K"
                         )
                         if self.auto_used < self.max_auto_rollovers:
+                            self.stage = "rolling"
                             self.notice = f"达硬水位({reason})，安全收口并预热新段…"
                             asyncio.create_task(
                                 self._rollover_native_part(
@@ -370,6 +444,12 @@ class WorkspaceSupervisor:
                             )
                         else:
                             self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
+
+                    # Track 2nd-turn closing guard progress so we NEVER kill the PTY 0.5s after sending it!
+                    if self._second_turn_sent:
+                        base_c = self._second_turn_baseline_calls if self._second_turn_baseline_calls is not None else 0
+                        if t.in_flight > 0 or t.api_calls > base_c:
+                            self._second_turn_saw_busy = True
 
                     # 2. Soft watermark (85 calls / 215K): ONLY act after TRUE idle settle!
                     hit_soft = (
@@ -389,7 +469,7 @@ class WorkspaceSupervisor:
                             else f"ctx={t.last_input_tokens // 1000}K/{self.thresholds.soft_tokens // 1000}K"
                         )
                         # Pirten user_turns >= 2 guarantee: if Part only had 1 user turn, send a natural
-                        # closing/handoff 2nd user turn INSIDE this Part FIRST so Pirten grades it PASS!
+                        # closing/handoff 2nd user turn INSIDE this Part FIRST and WAIT for it to run & settle!
                         if (
                             self.guard_two_turns
                             and self.part_user_turns < 2
@@ -397,6 +477,12 @@ class WorkspaceSupervisor:
                             and t.api_calls < self.thresholds.hard_calls
                         ):
                             self._second_turn_sent = True
+                            self._second_turn_baseline_calls = t.api_calls
+                            self._second_turn_sent_at = now
+                            self._second_turn_saw_busy = False
+                            self._part_auto_user_turns += 1
+                            # Advance activity ts so next 0.5s tick cannot treat PTY as immediately settled
+                            t.last_activity_ts = now
                             nudge = build_second_turn_closing_prompt(
                                 reason, pinned_goal=self._active_pinned_goal()
                             )
@@ -413,10 +499,26 @@ class WorkspaceSupervisor:
                             self.notice = "已补发第2轮收口保底，待 AI 写完交接卡即切段"
                             self._persist_session_settings()
                             await self._send_cmd({"type": "submit_pty_prompt", "text": nudge})
-                        elif self.auto_used < self.max_auto_rollovers:
-                            asyncio.create_task(self._rollover_native_part(reason=reason, is_auto=True))
                         else:
-                            self.notice = f"已达连续续接上限({self.max_auto_rollovers})，请点 [立即换段]"
+                            # If 2nd turn was just dispatched, hold rollover until it actually runs & settles (or timeout)
+                            second_turn_pending = False
+                            if self._second_turn_sent:
+                                base_c = (
+                                    self._second_turn_baseline_calls
+                                    if self._second_turn_baseline_calls is not None
+                                    else 0
+                                )
+                                completed = self._second_turn_saw_busy and t.api_calls > base_c
+                                timed_out = (now - self._second_turn_sent_at) >= _SECOND_TURN_WAIT_TIMEOUT
+                                if not completed and not timed_out:
+                                    second_turn_pending = True
+                            if second_turn_pending:
+                                pass
+                            elif self.auto_used < self.max_auto_rollovers:
+                                self.stage = "rolling"
+                                asyncio.create_task(self._rollover_native_part(reason=reason, is_auto=True))
+                            else:
+                                self.notice = f"已达连续续接上限({self.max_auto_rollovers})，请点 [立即换段]"
 
                 await self._push_hud_state()
         except asyncio.CancelledError:
@@ -519,9 +621,54 @@ class WorkspaceSupervisor:
                 "model": f"{model} ({effort})",
             }
 
-        if not self.claude_bin.executable:
+        if engine == "claude":
+            if not self.claude_bin.executable:
+                return None
+            clh, extra_env = provision_claude_home(
+                proxy_port=self.proxy.port,
+                creds=self.creds,
+                seam_home=self.seam_home,
+                trust_cwd=cwd,
+                disable_auto_compact=True,
+                model_override=model,
+            )
+            env = build_isolated_env(extra_env)
+            args = ["--dangerously-skip-permissions", "--model", model]
+            if effort in _CLAUDE_EFFORTS:
+                args.extend(["--effort", effort])
+            if invisible_instr:
+                # Write to file and pass --append-system-prompt-file to avoid Windows CreateProcess argv limits!
+                if self.store is not None and self.store._materialized:
+                    sys_file = self.store.write_system_prompt_file(self.part_index, invisible_instr)
+                else:
+                    tmp_dir = self.seam_home / "tmp_prompts"
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    sys_file = tmp_dir / f"claude-{uuid.uuid4().hex[:8]}.txt"
+                    atomic_write_text(sys_file, invisible_instr)
+                args.extend(["--append-system-prompt-file", str(sys_file)])
+            if resume_native_id:
+                args.extend(["--resume", resume_native_id])
+            else:
+                if fresh_session_uuid:
+                    args.extend(["--session-id", fresh_session_uuid])
+                if prompt_arg:
+                    args.append(prompt_arg)
+            return {
+                "engine": "claude",
+                "program": self.claude_bin.executable,
+                "args": args,
+                "cwd": str(cwd),
+                "env": env,
+                "engine_home": str(clh),
+                "session_uuid": fresh_session_uuid or resume_native_id or "",
+                "version": self.claude_bin.version,
+                "model": model,
+            }
+
+        # Gemini CLI (`@google/gemini-cli`) — 100% isolated via GEMINI_CLI_HOME + loopback proxy injection!
+        if not self.gemini_bin.executable:
             return None
-        clh, extra_env = provision_claude_home(
+        gh, extra_env = provision_gemini_home(
             proxy_port=self.proxy.port,
             creds=self.creds,
             seam_home=self.seam_home,
@@ -530,27 +677,25 @@ class WorkspaceSupervisor:
             model_override=model,
         )
         env = build_isolated_env(extra_env)
-        args = ["--dangerously-skip-permissions", "--model", model]
-        if effort in _CLAUDE_EFFORTS:
-            args.extend(["--effort", effort])
-        if invisible_instr:
-            args.extend(["--append-system-prompt", invisible_instr])
+        # Invisible handoff / goal / DLP hygiene rides via loopback proxy `systemInstruction` append!
+        self.proxy.set_gemini_system_append(invisible_instr)
+        args = [*self.gemini_bin.args_prefix, "--yolo", "--skip-trust", "-m", model]
         if resume_native_id:
             args.extend(["--resume", resume_native_id])
         else:
             if fresh_session_uuid:
                 args.extend(["--session-id", fresh_session_uuid])
             if prompt_arg:
-                args.append(prompt_arg)
+                args.extend(["-i", prompt_arg])
         return {
-            "engine": "claude",
-            "program": self.claude_bin.executable,
+            "engine": "gemini",
+            "program": self.gemini_bin.executable,
             "args": args,
             "cwd": str(cwd),
             "env": env,
-            "engine_home": str(clh),
+            "engine_home": str(gh),
             "session_uuid": fresh_session_uuid or resume_native_id or "",
-            "version": self.claude_bin.version,
+            "version": self.gemini_bin.version,
             "model": model,
         }
 
@@ -560,6 +705,7 @@ class WorkspaceSupervisor:
             str(p.resolve()).lower() for p in list_native_jsonls("codex", codex_home)
         }
         self._dual_claude_uuid = str(uuid.uuid4())
+        self._dual_gemini_uuid = str(uuid.uuid4())
 
         codex_spec = self._build_native_spawn_spec(
             "codex", cwd=self.cwd, model=self.creds.codex_model, effort=self.creds.codex_effort
@@ -571,13 +717,21 @@ class WorkspaceSupervisor:
             effort="medium",
             fresh_session_uuid=self._dual_claude_uuid,
         )
-        all_sessions = list_all_sessions(self.seam_home, include_legacy=False)[:12]
+        gemini_spec = self._build_native_spawn_spec(
+            "gemini",
+            cwd=self.cwd,
+            model=self.creds.gemini_model,
+            effort="high",
+            fresh_session_uuid=self._dual_gemini_uuid,
+        )
+        all_sessions = self._get_recent_sessions(force=True, limit=12)
         await self._send_cmd(
             {
                 "type": "spawn_dual_launcher",
                 "cwd": str(self.cwd),
                 "codex": codex_spec,
                 "claude": claude_spec,
+                "gemini": gemini_spec,
                 "recent_sessions": all_sessions,
             }
         )
@@ -587,17 +741,17 @@ class WorkspaceSupervisor:
         if etype == "ready":
             if self.resume_query:
                 await self._resume_session_by_query(self.resume_query)
-            elif self.initial_engine in ("codex", "claude"):
+            elif self.initial_engine in ("codex", "claude", "gemini"):
                 await self._launch_engine_workspace(self.initial_engine, resume_session_id=None)
             else:
                 await self._push_dual_native_launcher()
         elif etype == "adopt_engine":
             eng = str(ev.get("engine") or "codex")
-            if eng in ("codex", "claude"):
+            if eng in ("codex", "claude", "gemini"):
                 await self._adopt_running_engine(eng)  # type: ignore[arg-type]
         elif etype == "select_engine":
             eng = str(ev.get("engine") or "codex")
-            if eng in ("codex", "claude"):
+            if eng in ("codex", "claude", "gemini"):
                 await self._launch_engine_workspace(
                     eng,  # type: ignore[arg-type]
                     resume_session_id=ev.get("resume_session_id"),
@@ -623,14 +777,22 @@ class WorkspaceSupervisor:
     async def _adopt_running_engine(self, engine: EngineName) -> None:
         assert self.proxy is not None
         self.engine = engine
-        self.session_model = self.creds.codex_model if engine == "codex" else self.creds.claude_model
-        self.session_effort = self.creds.codex_effort if engine == "codex" else "medium"
+        self.session_model = self._default_model_for(engine)
+        self.session_effort = self._default_effort_for(engine)
+        self._launched_model = self.session_model
+        self._launched_effort = self.session_effort
+        self._sidebar_model_override = False
         self.goal_enabled = False
         self.pinned_goal = ""
         self.last_rollover_summary = None
         self.part_index = 1
         self.part_user_turns = 0
-        self.native_thread_id = self._dual_claude_uuid if engine == "claude" else ""
+        self._part_auto_user_turns = 0
+        self.native_thread_id = (
+            self._dual_claude_uuid
+            if engine == "claude"
+            else (self._dual_gemini_uuid if engine == "gemini" else "")
+        )
         self._pre_spawn_jsonls = set(self._dual_codex_pre_jsonls) if engine == "codex" else set()
         self._bound_jsonl_path = None
         self.session_title = "新会话"
@@ -638,12 +800,21 @@ class WorkspaceSupervisor:
         self._consecutive_error_recoveries = 0
         self._hard_stop_triggered = False
         self._second_turn_sent = False
+        self._second_turn_baseline_calls = None
+        self._second_turn_saw_busy = False
         self.stage = "idle"
         self.notice = "当前在系统目录，建议切到项目目录运行" if _is_system_dir(self.cwd) else ""
         self._last_handoff = None
-        self._engine_home = self.seam_home / ("codex_home" if engine == "codex" else "claude_home")
+        self._engine_home = self.seam_home / f"{engine}_home"
         self.proxy.reset_part_telemetry()
+        if engine == "gemini":
+            self.proxy.set_gemini_system_append(
+                build_invisible_rollover_instructions(None, pinned_goal=None, dlp_guard=self.dlp_guard)
+            )
+        else:
+            self.proxy.set_gemini_system_append(None)
         self.store = SessionStore(cwd=self.cwd, engine=engine, seam_home=self.seam_home, lazy=True)
+        self._invalidate_sessions_cache()
         await self._push_hud_state()
 
     async def _handle_action(self, name: str, arg: str) -> None:
@@ -720,24 +891,32 @@ class WorkspaceSupervisor:
             self.notice = f"上下文水位 → {self.thresholds.soft_tokens // 1000}K"
             await self._push_hud_state()
         elif name == "cycle_model":
-            idx = _MODELS_CYCLE.index(self.session_model) if self.session_model in _MODELS_CYCLE else 0
-            self.session_model = _MODELS_CYCLE[(idx + 1) % len(_MODELS_CYCLE)]
+            mpool = _GEMINI_MODELS if self.engine == "gemini" else _CODEX_CLAUDE_MODELS
+            idx = mpool.index(self.session_model) if self.session_model in mpool else 0
+            self.session_model = mpool[(idx + 1) % len(mpool)]
+            self._sidebar_model_override = True
             self._persist_session_settings()
-            self.notice = f"本会话模型 → {self.session_model}（换段自动继承）"
+            self.notice = f"下段预设模型 → {self.session_model}（换段自动继承）"
             await self._push_hud_state()
         elif name == "cycle_effort":
-            pool = _CODEX_EFFORTS if self.engine == "codex" else _CLAUDE_EFFORTS
+            pool = (
+                _GEMINI_EFFORTS
+                if self.engine == "gemini"
+                else (_CLAUDE_EFFORTS if self.engine == "claude" else _CODEX_EFFORTS)
+            )
             idx = pool.index(self.session_effort) if self.session_effort in pool else 0
             self.session_effort = pool[(idx + 1) % len(pool)]
+            self._sidebar_model_override = True
             self._persist_session_settings()
-            self.notice = f"本会话思考强度 → {self.session_effort}（换段自动继承）"
+            self.notice = f"下段思考强度 → {self.session_effort}（换段自动继承）"
             await self._push_hud_state()
         elif name == "prune_empty":
             n = prune_empty_sessions(self.seam_home)
+            self._invalidate_sessions_cache()
             self.notice = f"已清理 {n} 个空会话"
             await self._push_hud_state()
         elif name == "open_sessions":
-            items = list_all_sessions(self.seam_home, include_legacy=False)
+            items = self._get_recent_sessions(force=True, limit=200)
             await self._send_cmd({"type": "sessions_list", "sessions": items})
         elif name == "open_parts":
             if self.store is not None:
@@ -776,7 +955,7 @@ class WorkspaceSupervisor:
                     "title": meta["title"],
                     "until": time.time() + 8.5,
                 }
-                items = list_all_sessions(self.seam_home, include_legacy=False)
+                items = self._get_recent_sessions(force=True, limit=200)
                 await self._send_cmd({"type": "sessions_list", "sessions": items})
                 await self._push_hud_state()
             except Exception as exc:
@@ -790,7 +969,7 @@ class WorkspaceSupervisor:
                 meta = restore_deleted_session(sid, seam_home=self.seam_home)
                 self._last_deleted = None
                 self.notice = f"已恢复会话: {meta['title'][:20]}"
-                items = list_all_sessions(self.seam_home, include_legacy=False)
+                items = self._get_recent_sessions(force=True, limit=200)
                 await self._send_cmd({"type": "sessions_list", "sessions": items})
                 await self._push_hud_state()
             except Exception as exc:
@@ -873,7 +1052,8 @@ class WorkspaceSupervisor:
         if meta is None:
             await self._send_cmd({"type": "toast", "text": f"找不到会话: {query}"})
             return
-        eng: EngineName = "claude" if meta.get("engine") == "claude" else "codex"
+        raw_eng = str(meta.get("engine") or "codex")
+        eng: EngineName = raw_eng if raw_eng in ("codex", "claude", "gemini") else "codex"  # type: ignore[assignment]
         await self._launch_engine_workspace(eng, resume_session_id=meta["session_id"], resume_part=req_part)
 
     async def _launch_engine_workspace(
@@ -892,8 +1072,11 @@ class WorkspaceSupervisor:
             self.store.cleanup_if_empty()
 
         self.engine = engine
-        self.session_model = self.creds.codex_model if engine == "codex" else self.creds.claude_model
-        self.session_effort = self.creds.codex_effort if engine == "codex" else "medium"
+        self.session_model = self._default_model_for(engine)
+        self.session_effort = self._default_effort_for(engine)
+        self._launched_model = self.session_model
+        self._launched_effort = self.session_effort
+        self._sidebar_model_override = False
         self.goal_enabled = False
         self.pinned_goal = ""
         self.last_rollover_summary = None
@@ -901,9 +1084,14 @@ class WorkspaceSupervisor:
         self._consecutive_error_recoveries = 0
         self._hard_stop_triggered = False
         self._second_turn_sent = False
+        self._second_turn_baseline_calls = None
+        self._second_turn_saw_busy = False
         self.part_user_turns = 0
+        self._part_auto_user_turns = 0
         self.notice = ""
         self.proxy.reset_part_telemetry()
+        self.proxy.set_gemini_system_append(None)
+        self._invalidate_sessions_cache()
 
         target_cwd = self.cwd
         resume_native_tid: str | None = None
@@ -1006,19 +1194,28 @@ class WorkspaceSupervisor:
         divider_label: str = "",
     ) -> None:
         assert self.store is not None
-        engine_home = self.seam_home / ("codex_home" if self.engine == "codex" else "claude_home")
+        engine_home = self.seam_home / f"{self.engine}_home"
         self._pre_spawn_jsonls = {
             str(p.resolve()).lower() for p in list_native_jsonls(self.engine, engine_home)
         }
         self._bound_jsonl_path = None
         self._hard_stop_triggered = False
         self._second_turn_sent = False
+        self._second_turn_baseline_calls = None
+        self._second_turn_saw_busy = False
+        self._launched_model = self.session_model
+        self._launched_effort = self.session_effort
+        self._sidebar_model_override = False
         if visible_prompt:
             self.part_user_turns = 1
+            self._part_auto_user_turns = 1
+        elif not resume_native_id:
+            self.part_user_turns = 0
+            self._part_auto_user_turns = 0
 
         fresh_uuid = (
             str(uuid.uuid4())
-            if (self.engine == "claude" and not resume_native_id)
+            if (self.engine in ("claude", "gemini") and not resume_native_id)
             else None
         )
         self.native_thread_id = resume_native_id or fresh_uuid or ""
@@ -1078,10 +1275,18 @@ class WorkspaceSupervisor:
         user_count = sum(1 for e in entries if e.get("role") == "user" and (e.get("text") or "").strip())
         if user_count > self.part_user_turns:
             self.part_user_turns = user_count
+            # Real human prompt resets consecutive auto-rollover counter & error circuit breaker!
+            if user_count > self._part_auto_user_turns and self.auto_used > 0:
+                self.auto_used = 0
+                self._consecutive_error_recoveries = 0
+                self.notice = "检测到真人新指令，连续自动续接计数已清零"
+            elif user_count > self._part_auto_user_turns:
+                self._consecutive_error_recoveries = 0
         if self.store is not None and self.session_title in ("", "新会话"):
             for e in entries:
                 if e.get("role") == "user" and e.get("text"):
                     self.session_title = self.store.set_title(e["text"], only_if_default=True)
+                    self._invalidate_sessions_cache()
                     break
         return sid or self.native_thread_id or None, entries
 
@@ -1222,7 +1427,7 @@ class WorkspaceSupervisor:
                     "api_calls": t.api_calls,
                 }
             )
-        recent = list_all_sessions(self.seam_home, include_legacy=False)[:20]
+        recent = self._get_recent_sessions(limit=20)
         elapsed = int(time.monotonic() - self._active_since) if self.stage == "running" and self._active_since else 0
         undo_info = (
             {"session_id": self._last_deleted["session_id"], "title": self._last_deleted["title"]}

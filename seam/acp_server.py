@@ -98,7 +98,7 @@ class SeamAcpServer:
                 cwd = Path(str(params.get("cwd") or Path.cwd())).expanduser().resolve()
                 meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
                 eng_raw = str(meta.get("engine") or self.default_engine)
-                engine: EngineName = "claude" if eng_raw == "claude" else "codex"
+                engine: EngineName = eng_raw if eng_raw in ("codex", "claude", "gemini") else "codex"  # type: ignore[assignment]
                 pinned_goal = str(meta.get("pinned_goal") or "")
                 orch = await self._create_orch(cwd=cwd, engine=engine, pinned_goal=pinned_goal)
                 await orch.start()
@@ -111,12 +111,15 @@ class SeamAcpServer:
                         "result": {
                             "sessionId": sid,
                             "modes": {
-                                "currentModeId": engine,
+                                "currentModeId": "dlp_on" if orch.config.dlp_guard else "dlp_off",
                                 "availableModes": [
-                                    {"id": "codex", "name": "Codex (Isolated)", "description": "Isolated Codex engine with auto-rollover"},
-                                    {"id": "claude", "name": "Claude Code (Isolated)", "description": "Isolated Claude Code engine with auto-rollover"},
+                                    {"id": "dlp_on", "name": "DLP Shield ON", "description": "Live outbound secret/auth-header scrubbing enabled"},
+                                    {"id": "dlp_off", "name": "DLP Shield OFF", "description": "Disable live outbound DLP scrubbing"},
+                                    {"id": "goal_on", "name": "Goal Mode ON", "description": "Anchor multi-Part rollovers to pinned_goal"},
+                                    {"id": "goal_off", "name": "Free-flow Mode", "description": "Roll over freely without pinned_goal"},
                                 ],
                             },
+                            "_meta": {"engine": engine},
                         },
                     }
                 )
@@ -180,13 +183,31 @@ class SeamAcpServer:
                 sid = str(params.get("sessionId") or "")
                 mode_id = str(params.get("modeId") or "")
                 orch = self._sessions.get(sid)
-                if orch is not None:
-                    if mode_id == "dlp_off":
-                        orch.set_dlp_guard(False)
-                    elif mode_id == "dlp_on":
-                        orch.set_dlp_guard(True)
+                if orch is None:
+                    raise KeyError(f"Unknown ACP sessionId: {sid}")
+                if mode_id == "dlp_off":
+                    orch.set_dlp_guard(False)
+                elif mode_id == "dlp_on":
+                    orch.set_dlp_guard(True)
+                elif mode_id == "goal_on":
+                    orch.set_goal(enabled=True)
+                elif mode_id == "goal_off":
+                    orch.set_goal(enabled=False)
+                else:
+                    if rid is not None:
+                        await self._send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "error": {
+                                    "code": -32602,
+                                    "message": f"Unsupported modeId: {mode_id}. Supported: dlp_on, dlp_off, goal_on, goal_off",
+                                },
+                            }
+                        )
+                    return
                 if rid is not None:
-                    await self._send({"jsonrpc": "2.0", "id": rid, "result": {}})
+                    await self._send({"jsonrpc": "2.0", "id": rid, "result": {"currentModeId": mode_id}})
                 return
 
             if rid is not None:

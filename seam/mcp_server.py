@@ -17,7 +17,7 @@ from . import __version__
 from .config import EngineName, HandoffThresholds, SeamSessionConfig
 from .isolation import default_seam_home
 from .orchestrator import DualEngineOrchestrator, OrchestratorHooks
-from .store import find_session_globally, list_all_sessions
+from .store import delete_session_globally, find_session_globally, list_all_sessions, restore_deleted_session
 
 
 @dataclass
@@ -32,11 +32,11 @@ class _ManagedSession:
 _MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "seam_start_session",
-        "description": "Start or resume an isolated dual-engine (codex or claude) seamless subagent session with automatic Part rollover and live DLP redaction.",
+        "description": "Start or resume an isolated tri-engine (codex, claude, or gemini) seamless subagent session with automatic Part rollover and live DLP redaction.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "engine": {"type": "string", "enum": ["codex", "claude"], "default": "codex"},
+                "engine": {"type": "string", "enum": ["codex", "claude", "gemini"], "default": "codex"},
                 "cwd": {"type": "string", "description": "Working directory path for the subagent."},
                 "title": {"type": "string", "description": "Optional human-readable title."},
                 "resume_session_id": {"type": "string", "description": "Optional existing seam session_id, suffix, thread_id, or <id>@<part>."},
@@ -110,7 +110,7 @@ _MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "engine": {"type": "string", "enum": ["codex", "claude"]},
+                "engine": {"type": "string", "enum": ["codex", "claude", "gemini"]},
                 "cwd": {"type": "string"},
             },
         },
@@ -138,6 +138,19 @@ _MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "seam_delete_session",
+        "description": "Soft-delete (undoable trash by default) or permanently remove a persisted seam session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "soft": {"type": "boolean", "default": True},
+                "restore": {"type": "boolean", "default": False},
+            },
+            "required": ["session_id"],
+        },
+    },
+    {
         "name": "seam_close_session",
         "description": "Persist and cleanly close an active seam subagent session.",
         "inputSchema": {
@@ -156,10 +169,12 @@ class SeamMcpServer:
         seam_home: Path | None = None,
         codex_cmd: list[str] | None = None,
         claude_cmd: list[str] | None = None,
+        gemini_cmd: list[str] | None = None,
     ) -> None:
         self.seam_home = (seam_home or default_seam_home()).resolve()
         self._codex_cmd = codex_cmd
         self._claude_cmd = claude_cmd
+        self._gemini_cmd = gemini_cmd
         self._sessions: dict[str, _ManagedSession] = {}
         self._write_lock = asyncio.Lock()
 
@@ -257,7 +272,8 @@ class SeamMcpServer:
 
     async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "seam_start_session":
-            engine: EngineName = "claude" if args.get("engine") == "claude" else "codex"
+            raw_eng = str(args.get("engine") or "codex")
+            engine: EngineName = raw_eng if raw_eng in ("codex", "claude", "gemini") else "codex"  # type: ignore[assignment]
             cwd = Path(str(args["cwd"])).expanduser().resolve()
             cfg = SeamSessionConfig(
                 cwd=cwd,
@@ -272,6 +288,7 @@ class SeamMcpServer:
                 session_title=args.get("title") or None,
                 codex_cmd=self._codex_cmd,
                 claude_cmd=self._claude_cmd,
+                gemini_cmd=self._gemini_cmd,
             )
             ms_holder: list[_ManagedSession] = []
 
@@ -361,7 +378,7 @@ class SeamMcpServer:
             cwd = Path(str(args["cwd"])).resolve() if args.get("cwd") else None
             items = list_all_sessions(
                 self.seam_home,
-                engine=eng if eng in ("codex", "claude") else None,
+                engine=eng if eng in ("codex", "claude", "gemini") else None,
                 cwd=cwd,
                 include_legacy=False,
             )
@@ -388,6 +405,17 @@ class SeamMcpServer:
                 "goal_enabled": ms.orch.config.goal_enabled,
                 "pinned_goal": ms.orch.config.pinned_goal,
             }
+
+        if name == "seam_delete_session":
+            sid = str(args["session_id"])
+            if bool(args.get("restore", False)):
+                meta = restore_deleted_session(sid, seam_home=self.seam_home)
+                return {"restored": True, "session": meta}
+            if sid in self._sessions:
+                ms = self._sessions.pop(sid)
+                await ms.orch.close()
+            meta = delete_session_globally(sid, seam_home=self.seam_home, soft=bool(args.get("soft", True)))
+            return {"deleted": True, "soft": bool(args.get("soft", True)), "session": meta}
 
         if name == "seam_close_session":
             sid = str(args["session_id"])

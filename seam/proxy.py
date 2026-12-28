@@ -1,15 +1,17 @@
-"""Transparent local loopback HTTP/SSE + WebSocket proxy for Codex & Claude Code.
+"""Transparent local loopback HTTP/SSE + WebSocket proxy for Codex, Claude Code & Gemini CLI.
 
 Capabilities:
-1. 100% isolated upstream auth injection: child CLI processes only hold `SEAM_PROXY_MANAGED`;
-   the proxy swaps in the real upstream API key solely in memory when forwarding to upstream.
+1. 100% isolated per-engine upstream auth injection: child CLI processes only hold `SEAM_PROXY_MANAGED`;
+   the proxy swaps in the matching real upstream API key solely in memory when forwarding upstream
+   (never putting keys in URL query params, which Pirten rejects with HTTP 400).
 2. Live last-millisecond code-safe DLP scrubbing on outbound OpenAI Responses (`/v1/responses`,
-   both HTTP POST and WebSocket frames) and Anthropic Messages (`/v1/messages`) payloads —
-   local dev/DB/auth tests run completely real while secrets & auth-header literals are scrubbed
-   right before hitting the upstream gateway.
-3. Unified dual-engine telemetry: parses real `usage` from OpenAI SSE/WS (`response.completed`)
-   and Anthropic SSE (`message_start` + `message_delta`), tracks in-flight status, and catches
-   HTTP 4xx/5xx Pirten DLP / no-compact / limit errors immediately.
+   HTTP POST & WebSocket), Anthropic Messages (`/v1/messages`), and Gemini GenerateContent
+   (`/v1beta/models/...:streamGenerateContent` / `:generateContent`) payloads.
+3. Optional invisible Gemini `systemInstruction` append for lossless rollover handoff packets & pinned goals
+   without modifying Gemini CLI's official core system prompt.
+4. Unified tri-engine telemetry: parses real `usage` / `usageMetadata`, filters out lightweight background
+   helper micro-calls so they never corrupt context watermarks or `api_calls`, strictly parses WS JSON
+   `type == "response.create"`, and catches HTTP 4xx/5xx Pirten DLP / no-compact / limit errors immediately.
 """
 
 from __future__ import annotations
@@ -17,11 +19,12 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import re
 import time
 import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp import WSMsgType, web
@@ -29,6 +32,7 @@ from aiohttp import WSMsgType, web
 from .isolation import PROXY_PLACEHOLDER_TOKEN, SeamCredentials
 from .metrics import (
     compute_anthropic_context_tokens,
+    compute_gemini_context_tokens,
     compute_openai_context_tokens,
     detect_upstream_limit_reason,
 )
@@ -38,6 +42,8 @@ TelemetryCallback = Callable[["ProxyTelemetrySnapshot"], None]
 ErrorCallback = Callable[[int, str, str | None], None]
 RedactCallback = Callable[[list[str]], None]
 ModelObservedCallback = Callable[[str | None, str | None], None]
+
+_GEMINI_MODEL_PATH_RE = re.compile(r"/models/([^/:?]+)(?::|$)", re.IGNORECASE)
 
 _HOP_BY_HOP = {
     "connection",
@@ -126,6 +132,7 @@ class SeamLoopbackProxy:
 
         self.telemetry = ProxyTelemetrySnapshot()
         self.port: int = 0
+        self._gemini_system_append: str = ""
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -134,6 +141,41 @@ class SeamLoopbackProxy:
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    def set_gemini_system_append(self, text: str | None) -> None:
+        """Set invisible systemInstruction appendix injected on outbound Gemini calls (empty clears)."""
+        self._gemini_system_append = (text or "").strip()
+
+    @staticmethod
+    def _is_gemini_path(path: str) -> bool:
+        p = (path or "").lower()
+        return (
+            "/v1beta" in p
+            or ":generatecontent" in p
+            or ":streamgeneratecontent" in p
+            or "/models/" in p
+        )
+
+    @staticmethod
+    def _is_helper_micro_call(payload: dict[str, Any], path: str) -> bool:
+        """Detect lightweight background helper calls (title/summary/classifier) that must not pollute watermarks."""
+        if not isinstance(payload, dict):
+            return False
+        p = (path or "").lower()
+        is_anthropic = "/messages" in p or ("messages" in payload and "input" not in payload and "contents" not in payload)
+        if is_anthropic:
+            has_tools = bool(payload.get("tools"))
+            max_tok = int(payload.get("max_tokens") or 0)
+            if not has_tools and 0 < max_tok <= 1024:
+                return True
+        is_gemini = SeamLoopbackProxy._is_gemini_path(p) or ("contents" in payload and "input" not in payload)
+        if is_gemini:
+            has_tools = bool(payload.get("tools"))
+            gcfg = payload.get("generationConfig") if isinstance(payload.get("generationConfig"), dict) else {}
+            max_tok = int(gcfg.get("maxOutputTokens") or 0)
+            if not has_tools and 0 < max_tok <= 1024:
+                return True
+        return False
 
     def reset_part_telemetry(self) -> None:
         """Reset per-Part counters cleanly when rolling over to Part N+1 (preserving observed model/effort!)."""
@@ -150,18 +192,16 @@ class SeamLoopbackProxy:
 
     def _observe_request_model_and_effort(self, payload: dict[str, Any], path: str = "") -> None:
         """Sniff live model & reasoning effort from main inference requests (ignoring tiny background helper calls)."""
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or self._is_helper_micro_call(payload, path):
             return
-        # Skip Claude Code lightweight helper micro-calls (title/haiku summaries without tools and tiny max_tokens)
-        is_anthropic = "/messages" in path or ("messages" in payload and "input" not in payload)
-        if is_anthropic:
-            has_tools = bool(payload.get("tools"))
-            max_tok = int(payload.get("max_tokens") or 0)
-            if not has_tools and 0 < max_tok <= 1024:
-                return
 
         model = payload.get("model")
         model_str = str(model).strip() if isinstance(model, str) and model.strip() else None
+        if not model_str and self._is_gemini_path(path):
+            m = _GEMINI_MODEL_PATH_RE.search(path)
+            if m:
+                model_str = m.group(1).strip()
+
         effort_str: str | None = None
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, dict) and reasoning.get("effort"):
@@ -169,6 +209,12 @@ class SeamLoopbackProxy:
         out_cfg = payload.get("output_config")
         if not effort_str and isinstance(out_cfg, dict) and out_cfg.get("effort"):
             effort_str = str(out_cfg["effort"]).strip()
+        if not effort_str and self._is_gemini_path(path):
+            gcfg = payload.get("generationConfig")
+            if isinstance(gcfg, dict):
+                tcfg = gcfg.get("thinkingConfig")
+                if isinstance(tcfg, dict) and tcfg.get("thinkingLevel"):
+                    effort_str = str(tcfg["thinkingLevel"]).strip().lower()
 
         changed = False
         if model_str and model_str != self.telemetry.active_model:
@@ -247,8 +293,8 @@ class SeamLoopbackProxy:
 
     def _record_error(self, status_code: int, body_text: str) -> None:
         safe_txt = body_text
-        if self.creds.api_key:
-            safe_txt = safe_txt.replace(self.creds.api_key, "[REDACTED:seam_upstream_key]")
+        for secret_key in self.creds.all_secret_keys():
+            safe_txt = safe_txt.replace(secret_key, "[REDACTED:seam_upstream_key]")
         safe_txt = redact_text(safe_txt)
         limit_reason = detect_upstream_limit_reason(safe_txt)
         self.telemetry.last_status_code = status_code
@@ -263,15 +309,25 @@ class SeamLoopbackProxy:
                 pass
 
     def _upstream_target_url(self, request: web.Request) -> str:
-        base = self.creds.upstream_url.rstrip("/") + "/"
+        is_gemini = self._is_gemini_path(request.path)
+        raw_base = self.creds.effective_gemini_upstream() if is_gemini else self.creds.upstream_url
+        base = raw_base.rstrip("/") + "/"
         rel = request.raw_path.lstrip("/")
-        return urljoin(base, rel)
+        target = urljoin(base, rel)
+        # Never forward `?key=...` query param on Gemini routes (Pirten explicitly requires header auth!)
+        if is_gemini and "?" in target:
+            sp = urlsplit(target)
+            q_items = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k.lower() != "key"]
+            target = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q_items), sp.fragment))
+        return target
 
     def _build_upstream_headers(self, request: web.Request, *, is_ws: bool = False) -> dict[str, str]:
         headers: dict[str, str] = {}
         has_auth = False
         has_x_api = False
-        real_key = self.creds.api_key
+        has_x_goog = False
+        is_gemini = self._is_gemini_path(request.path)
+        real_key = self.creds.effective_gemini_key() if is_gemini else self.creds.api_key
 
         for k, v in request.headers.items():
             kl = k.lower()
@@ -283,47 +339,51 @@ class SeamLoopbackProxy:
                 # Request uncompressed SSE/JSON so streaming telemetry parsing never needs gzip decoding
                 headers[k] = "identity"
                 continue
+            if kl == "x-goog-api-key":
+                has_x_goog = True
+                headers[k] = real_key if real_key else v
+                continue
             if kl == "authorization":
                 has_auth = True
-                if real_key and (PROXY_PLACEHOLDER_TOKEN in v or not v.strip()):
-                    headers[k] = f"Bearer {real_key}"
-                elif real_key:
-                    headers[k] = f"Bearer {real_key}"
-                else:
-                    headers[k] = v
+                headers[k] = f"Bearer {real_key}" if real_key else v
                 continue
             if kl == "x-api-key":
                 has_x_api = True
-                if real_key:
-                    headers[k] = real_key
-                else:
-                    headers[k] = v
+                headers[k] = real_key if real_key else v
                 continue
             headers[k] = v
 
         if real_key:
-            if not has_auth and not has_x_api:
-                headers["Authorization"] = f"Bearer {real_key}"
-            elif "/messages" in request.path and not has_x_api:
-                headers["x-api-key"] = real_key
+            if is_gemini:
+                if not has_x_goog:
+                    headers["x-goog-api-key"] = real_key
+            else:
+                if not has_auth and not has_x_api:
+                    headers["Authorization"] = f"Bearer {real_key}"
+                elif "/messages" in request.path and not has_x_api:
+                    headers["x-api-key"] = real_key
         if not is_ws and "accept-encoding" not in {h.lower() for h in headers}:
             headers["Accept-Encoding"] = "identity"
         return headers
 
     def _maybe_scrub_json_bytes(
         self, raw_body: bytes, path: str, content_encoding: str = ""
-    ) -> tuple[bytes, bool]:
-        """Handle both aiohttp-decoded and raw gzip/deflate JSON bodies, sniff model/effort, and scrub outbound secrets."""
+    ) -> tuple[bytes, bool, bool]:
+        """Decompress JSON, detect helper micro-calls, sniff model/effort, inject Gemini appendix, and scrub DLP.
+
+        Returns `(body_bytes, stripped_encoding, is_micro_call)`.
+        """
         if not raw_body:
-            return raw_body, False
-        if not any(seg in path for seg in ("/responses", "/messages")):
-            return raw_body, False
+            return raw_body, False, False
+        is_gemini = self._is_gemini_path(path)
+        if not (is_gemini or any(seg in path for seg in ("/responses", "/messages"))):
+            return raw_body, False, False
         decoded_bytes = raw_body
         if raw_body[:2] == b"\x1f\x8b":
             try:
                 decoded_bytes = gzip.decompress(raw_body)
             except Exception:
-                return raw_body, False
+                return raw_body, False, False
         elif (content_encoding or "").strip().lower() == "deflate" and not raw_body.lstrip().startswith((b"{", b"[")):
             try:
                 decoded_bytes = zlib.decompress(raw_body)
@@ -331,42 +391,78 @@ class SeamLoopbackProxy:
                 try:
                     decoded_bytes = zlib.decompress(raw_body, -zlib.MAX_WBITS)
                 except Exception:
-                    return raw_body, False
+                    return raw_body, False, False
         try:
             payload = json.loads(decoded_bytes.decode("utf-8"))
         except Exception:
-            return raw_body, False
+            return raw_body, False, False
         if not isinstance(payload, dict):
-            return raw_body, False
-        self._observe_request_model_and_effort(payload, path)
-        if not self.dlp_guard:
-            return decoded_bytes, True
-        cleaned, hits = redact_api_payload(payload)
-        if not hits:
-            return decoded_bytes, True
-        self._record_redaction(hits)
-        scrubbed_bytes = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return scrubbed_bytes, True
+            return raw_body, False, False
 
-    def _maybe_scrub_ws_text(self, text: str) -> str:
+        is_micro = self._is_helper_micro_call(payload, path)
+        if not is_micro:
+            self._observe_request_model_and_effort(payload, path)
+
+        mutated = False
+        # Inject invisible Gemini handoff / pinned-goal / hygiene instructions cleanly without touching core system prompt
+        if is_gemini and not is_micro and self._gemini_system_append:
+            sys_inst = payload.get("systemInstruction")
+            if isinstance(sys_inst, dict):
+                parts = sys_inst.get("parts")
+                if not isinstance(parts, list):
+                    parts = []
+                    sys_inst["parts"] = parts
+                already = any(
+                    isinstance(p, dict) and self._gemini_system_append in str(p.get("text") or "")
+                    for p in parts
+                )
+                if not already:
+                    parts.append({"text": self._gemini_system_append})
+                    mutated = True
+            else:
+                payload["systemInstruction"] = {"parts": [{"text": self._gemini_system_append}]}
+                mutated = True
+
+        if self.dlp_guard:
+            cleaned, hits = redact_api_payload(payload)
+            if hits:
+                self._record_redaction(hits)
+                payload = cleaned
+                mutated = True
+
+        if not mutated:
+            return decoded_bytes, True, is_micro
+        out_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return out_bytes, True, is_micro
+
+    def _maybe_scrub_ws_text(self, text: str) -> tuple[str, bool]:
+        """Scrub outbound WebSocket JSON frame and strictly report whether `payload.type == 'response.create'`."""
         if not text:
-            return text
+            return text, False
         try:
             payload = json.loads(text)
         except Exception:
-            return text
+            return text, False
         if not isinstance(payload, dict):
-            return text
+            return text, False
+        is_create = payload.get("type") == "response.create"
         self._observe_request_model_and_effort(payload, "/v1/responses")
         if not self.dlp_guard:
-            return text
+            return text, is_create
         cleaned, hits = redact_api_payload(payload)
         if not hits:
-            return text
+            return text, is_create
         self._record_redaction(hits)
-        return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")), is_create
 
-    def _inspect_protocol_event(self, evt: dict[str, Any], anthropic_state: dict[str, int]) -> None:
+    def _inspect_protocol_event(
+        self,
+        evt: dict[str, Any],
+        anthropic_state: dict[str, int],
+        gemini_state: dict[str, int] | None = None,
+        *,
+        skip_usage: bool = False,
+    ) -> None:
         etype = str(evt.get("type") or "")
         # OpenAI / Codex Responses SSE or WS completion
         if etype in ("response.completed", "response.done"):
@@ -378,11 +474,12 @@ class SeamLoopbackProxy:
                     isinstance(o, dict) and str(o.get("type") or "") in ("function_call", "custom_tool_call", "local_shell_call")
                     for o in outputs
                 )
-            self.telemetry.last_response_has_tool_call = has_tool
-            usage = resp_obj.get("usage") if isinstance(resp_obj, dict) else None
-            if isinstance(usage, dict):
-                eff_in, cached, out = compute_openai_context_tokens(usage)
-                self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
+            if not skip_usage:
+                self.telemetry.last_response_has_tool_call = has_tool
+                usage = resp_obj.get("usage") if isinstance(resp_obj, dict) else None
+                if isinstance(usage, dict):
+                    eff_in, cached, out = compute_openai_context_tokens(usage)
+                    self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
             return
         if etype in ("response.failed", "error"):
             self.telemetry.last_response_has_tool_call = False
@@ -412,17 +509,47 @@ class SeamLoopbackProxy:
                 )
             return
         if etype == "message_stop":
-            self.telemetry.last_response_has_tool_call = bool(anthropic_state.get("tool_use", 0))
-            if anthropic_state.get("in", 0) > 0 or anthropic_state.get("out", 0) > 0:
-                self._record_usage(
-                    input_tokens=anthropic_state.get("in", 0),
-                    cached_tokens=anthropic_state.get("cached", 0),
-                    output_tokens=anthropic_state.get("out", 0),
-                )
-                anthropic_state.clear()
+            if not skip_usage:
+                self.telemetry.last_response_has_tool_call = bool(anthropic_state.get("tool_use", 0))
+                if anthropic_state.get("in", 0) > 0 or anthropic_state.get("out", 0) > 0:
+                    self._record_usage(
+                        input_tokens=anthropic_state.get("in", 0),
+                        cached_tokens=anthropic_state.get("cached", 0),
+                        output_tokens=anthropic_state.get("out", 0),
+                    )
+            anthropic_state.clear()
             return
 
-    def _inspect_sse_buffer(self, buf: str, anthropic_state: dict[str, int]) -> str:
+        # Gemini GenerateContent SSE chunks (`candidates` + `usageMetadata`)
+        if gemini_state is not None and ("candidates" in evt or "usageMetadata" in evt):
+            cands = evt.get("candidates")
+            if isinstance(cands, list):
+                for c in cands:
+                    if not isinstance(c, dict):
+                        continue
+                    content = c.get("content") if isinstance(c.get("content"), dict) else {}
+                    parts = content.get("parts")
+                    if isinstance(parts, list):
+                        for p in parts:
+                            if isinstance(p, dict) and ("functionCall" in p or "function_call" in p):
+                                gemini_state["tool_use"] = 1
+            um = evt.get("usageMetadata")
+            if isinstance(um, dict):
+                eff_in, cached, out = compute_gemini_context_tokens(um)
+                gemini_state["in"] = max(gemini_state.get("in", 0), eff_in)
+                gemini_state["cached"] = max(gemini_state.get("cached", 0), cached)
+                gemini_state["out"] = max(gemini_state.get("out", 0), out)
+                gemini_state["seen"] = 1
+            return
+
+    def _inspect_sse_buffer(
+        self,
+        buf: str,
+        anthropic_state: dict[str, int],
+        gemini_state: dict[str, int] | None = None,
+        *,
+        skip_usage: bool = False,
+    ) -> str:
         """Consume complete SSE lines from `buf`, returning leftover partial line."""
         while "\n" in buf:
             line, buf = buf.split("\n", 1)
@@ -437,7 +564,9 @@ class SeamLoopbackProxy:
             except Exception:
                 continue
             if isinstance(evt, dict):
-                self._inspect_protocol_event(evt, anthropic_state)
+                self._inspect_protocol_event(
+                    evt, anthropic_state, gemini_state, skip_usage=skip_usage
+                )
         return buf
 
     async def _handle_any(self, request: web.Request) -> web.StreamResponse:
@@ -472,8 +601,8 @@ class SeamLoopbackProxy:
                 async def _client_to_upstream() -> None:
                     async for msg in client_ws:
                         if msg.type == WSMsgType.TEXT:
-                            out_txt = self._maybe_scrub_ws_text(msg.data)
-                            if '"response.create"' in out_txt:
+                            out_txt, is_create = self._maybe_scrub_ws_text(msg.data)
+                            if is_create:
                                 self.telemetry.in_flight += 1
                                 self._emit_telemetry()
                             await upstream_ws.send_str(out_txt)
@@ -526,16 +655,26 @@ class SeamLoopbackProxy:
         assert self._client is not None
         target = self._upstream_target_url(request)
         raw_body = await request.read()
-        is_inference = request.method.upper() == "POST" and any(
-            seg in request.path for seg in ("/responses", "/messages")
-        ) and not request.path.endswith("/count_tokens")
+        path_l = request.path.lower()
+        is_gemini_gen = self._is_gemini_path(path_l) and (
+            ":generatecontent" in path_l or ":streamgeneratecontent" in path_l
+        )
+        is_inference_path = request.method.upper() == "POST" and (
+            is_gemini_gen
+            or (
+                any(seg in path_l for seg in ("/responses", "/messages"))
+                and not path_l.endswith("/count_tokens")
+            )
+        )
 
         if raw_body:
-            body_to_send, stripped_enc = self._maybe_scrub_json_bytes(
+            body_to_send, stripped_enc, is_micro = self._maybe_scrub_json_bytes(
                 raw_body, request.path, request.headers.get("Content-Encoding", "")
             )
         else:
-            body_to_send, stripped_enc = None, False
+            body_to_send, stripped_enc, is_micro = None, False, False
+
+        is_inference = is_inference_path and not is_micro
         headers = self._build_upstream_headers(request, is_ws=False)
         if stripped_enc:
             for k in list(headers.keys()):
@@ -548,6 +687,7 @@ class SeamLoopbackProxy:
             self._emit_telemetry()
 
         anthropic_state: dict[str, int] = {}
+        gemini_state: dict[str, int] | None = {} if is_gemini_gen else None
         try:
             async with self._client.request(
                 request.method,
@@ -578,10 +718,21 @@ class SeamLoopbackProxy:
                         if not chunk:
                             continue
                         sse_buf += chunk.decode("utf-8", errors="replace")
-                        sse_buf = self._inspect_sse_buffer(sse_buf, anthropic_state)
+                        sse_buf = self._inspect_sse_buffer(
+                            sse_buf, anthropic_state, gemini_state, skip_usage=is_micro
+                        )
                         await stream_resp.write(chunk)
                     if sse_buf:
-                        self._inspect_sse_buffer(sse_buf + "\n", anthropic_state)
+                        self._inspect_sse_buffer(
+                            sse_buf + "\n", anthropic_state, gemini_state, skip_usage=is_micro
+                        )
+                    if gemini_state and gemini_state.get("seen") and not is_micro:
+                        self.telemetry.last_response_has_tool_call = bool(gemini_state.get("tool_use", 0))
+                        self._record_usage(
+                            input_tokens=gemini_state.get("in", 0),
+                            cached_tokens=gemini_state.get("cached", 0),
+                            output_tokens=gemini_state.get("out", 0),
+                        )
                     await stream_resp.write_eof()
                     return stream_resp
 
@@ -589,13 +740,20 @@ class SeamLoopbackProxy:
                 if is_inference and "application/json" in ctype:
                     try:
                         parsed = json.loads(data.decode("utf-8", errors="replace"))
-                        if isinstance(parsed, dict) and isinstance(parsed.get("usage"), dict):
-                            usage = parsed["usage"]
-                            if "/messages" in request.path:
-                                eff_in, cached, out = compute_anthropic_context_tokens(usage)
-                            else:
-                                eff_in, cached, out = compute_openai_context_tokens(usage)
-                            self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
+                        if isinstance(parsed, dict):
+                            if is_gemini_gen and isinstance(parsed.get("usageMetadata"), dict):
+                                gs: dict[str, int] = {}
+                                self._inspect_protocol_event(parsed, anthropic_state, gs, skip_usage=False)
+                                self.telemetry.last_response_has_tool_call = bool(gs.get("tool_use", 0))
+                                eff_in, cached, out = compute_gemini_context_tokens(parsed["usageMetadata"])
+                                self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
+                            elif isinstance(parsed.get("usage"), dict):
+                                usage = parsed["usage"]
+                                if "/messages" in path_l:
+                                    eff_in, cached, out = compute_anthropic_context_tokens(usage)
+                                else:
+                                    eff_in, cached, out = compute_openai_context_tokens(usage)
+                                self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
                     except Exception:
                         pass
                 return web.Response(status=upstream.status, headers=resp_headers, body=data)

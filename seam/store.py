@@ -22,7 +22,7 @@ def _utc_now() -> str:
 
 
 def _new_session_id(engine: EngineName) -> str:
-    prefix = "cx" if engine == "codex" else "cc"
+    prefix = {"codex": "cx", "claude": "cc", "gemini": "gm"}.get(engine, "cx")
     stamp = datetime.now().strftime("%m%d_%H%M")
     return f"{prefix}_{stamp}_{secrets.token_hex(2)}"
 
@@ -544,6 +544,13 @@ class SessionStore:
         self._ensure_materialized()
         p = self.root / "transcripts" / f"part-{part_index:03d}.md"
         _atomic_write_text(p, markdown_text)
+        return p
+
+    def write_system_prompt_file(self, part_index: int, content: str) -> Path:
+        """Write invisible system/rollover instructions to disk so CLI argv limits & escaping quirks are avoided."""
+        self._ensure_materialized()
+        p = self.root / "handoffs" / f"part-{part_index:03d}-sys.txt"
+        _atomic_write_text(p, content)
         return p
 
     def get_lineage(self) -> dict[str, Any]:

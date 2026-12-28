@@ -1,4 +1,4 @@
-"""CLI entrypoint for `seam` — Dual-engine (Codex + Claude Code) split-pane terminal & MCP/ACP subagent host."""
+"""CLI entrypoint for `seam` — Tri-engine (Codex + Claude Code + Gemini CLI) split-pane terminal & MCP/ACP subagent host."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from .config import (
     HandoffThresholds,
     discover_claude_binary,
     discover_codex_binary,
+    discover_gemini_binary,
     discover_seam_host_command,
 )
 from .isolation import (
@@ -37,7 +38,7 @@ from .workspace_host import WorkspaceSupervisor
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="seam",
-        description="seam — Dual-engine (Codex + Claude Code) isolated native TUI + vertical HUD + MCP/ACP subagent",
+        description="seam — Tri-engine (Codex + Claude Code + Gemini CLI) isolated native TUI + vertical HUD + MCP/ACP subagent",
     )
     p.add_argument("--version", action="version", version=f"seam {__version__}")
     p.add_argument("--cwd", type=Path, default=Path.cwd(), help="Working directory (default: current dir)")
@@ -48,8 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-auto-rollovers", type=int, default=None, help="Max consecutive automatic rollovers (default: saved pref or 5)")
     p.add_argument("--soft-calls", type=int, default=None, help="Soft rollover call threshold (default: saved pref or 85)")
     p.add_argument("--soft-tokens", type=int, default=None, help="Soft rollover input token threshold (default: 215000)")
-    p.add_argument("command", nargs="?", default=None, help="Subcommand: codex | claude | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
-    p.add_argument("args", nargs="*", help="Subcommand arguments")
+    p.add_argument("command", nargs="?", default=None, help="Subcommand: codex | claude | gemini | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
+    p.add_argument("args", nargs=argparse.REMAINDER, help="Subcommand arguments")
     return p
 
 
@@ -57,6 +58,7 @@ def _cmd_check(seam_home: Path) -> int:
     creds = load_credentials(seam_home)
     codex = discover_codex_binary()
     claude = discover_claude_binary()
+    gemini = discover_gemini_binary(seam_home)
     host_cmd = discover_seam_host_command()
     iso = verify_global_configs_untouched(seam_home)
     out = {
@@ -65,6 +67,12 @@ def _cmd_check(seam_home: Path) -> int:
         "credentials": creds.masked_summary(),
         "codex": {"executable": codex.executable, "version": codex.version, "source": codex.source},
         "claude": {"executable": claude.executable, "version": claude.version, "source": claude.source},
+        "gemini": {
+            "executable": gemini.executable,
+            "args_prefix": gemini.args_prefix,
+            "version": gemini.version,
+            "source": gemini.source,
+        },
         "split_pane_host": host_cmd,
         "sessions_count": len(list_all_sessions(seam_home, include_legacy=False)),
     }
@@ -89,6 +97,12 @@ def _cmd_config(seam_home: Path, args: list[str]) -> int:
             creds.claude_model = next(it).strip()
         elif tok == "--codex-effort":
             creds.codex_effort = next(it).strip()
+        elif tok == "--gemini-upstream":
+            creds.gemini_upstream_url = next(it).rstrip("/")
+        elif tok == "--gemini-api-key":
+            creds.gemini_api_key = next(it).strip()
+        elif tok == "--gemini-model":
+            creds.gemini_model = next(it).strip()
     saved = save_credentials(creds, seam_home)
     print(f"Saved isolated credentials to {saved}: {json.dumps(creds.masked_summary(), ensure_ascii=False)}")
     return 0
@@ -100,6 +114,8 @@ def _cmd_sessions(seam_home: Path, args: list[str]) -> int:
         eng = "codex"
     elif "--claude" in args:
         eng = "claude"
+    elif "--gemini" in args:
+        eng = "gemini"
     include_legacy = "--legacy" in args
     items = list_all_sessions(seam_home, engine=eng, include_legacy=include_legacy)
     if "--json" in args:
@@ -109,7 +125,7 @@ def _cmd_sessions(seam_home: Path, args: list[str]) -> int:
         print("(暂无 seam 独立会话记录)")
         return 0
     for idx, s in enumerate(items, 1):
-        tag = "CLAUDE" if s["engine"] == "claude" else "CODEX "
+        tag = {"claude": "CLAUDE", "gemini": "GEMINI"}.get(s["engine"], "CODEX ")
         print(
             f"{idx:>2}. [{tag}] {s['session_id']}  {s['parts_count']}段/{s['total_calls']}轮  "
             f"{s['title']}  ({s['cwd']})"
@@ -163,13 +179,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd in ("mcp-server", "mcp"):
         return run_mcp_server_cli(seam_home=seam_home)
     if cmd == "acp":
-        eng: EngineName = "claude" if "--claude" in sub_args else "codex"
+        eng: EngineName = "gemini" if "--gemini" in sub_args else ("claude" if "--claude" in sub_args else "codex")
         return run_acp_server_cli(seam_home=seam_home, default_engine=eng)
 
     initial_engine: EngineName | None = None
     resume_query: str | None = None
 
-    if cmd in ("codex", "claude"):
+    if cmd in ("codex", "claude", "gemini"):
         initial_engine = cmd  # type: ignore[assignment]
     elif cmd in ("continue", "c") or ns.continue_latest:
         items = list_all_sessions(seam_home, include_legacy=False)

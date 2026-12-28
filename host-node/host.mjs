@@ -1,18 +1,14 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.3) — Master-Grade Dual-Native Split Host & 4-Layer Progressive Vertical Dock.
+ * seam-host-node (v0.1.4) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
+ * & 4-Layer Progressive Vertical Dock.
  *
  * Craft highlights:
- * - Zero-flash double-buffered rollover (`seamless_swap`): keeps old Part visible while staging
- *   Part N+1 in the background, snapshots colored ANSI scrollback + crisp 1-line divider, and swaps
- *   atomically in a single 60 FPS frame. Scrolling up smoothly traverses Part N+1 -> Part N -> Part N-1
- *   (and persists across terminal restarts via `scrollback.ansi`).
- * - 4-layer progressive-disclosure right sidebar:
- *     1) Vitals (status, cache%, calls & context bars)
- *     2) Dynamic "接续实况" card (anytime [🎯Goal] ⇄ [🌊自由] pill, live continuation phrase,
- *        full handoff inspector modal, DLP badge, context-highlighted [↻ 立即换段])
- *     3) Collapsible `⚙ 调节` drawer (1-line summary by default; click to unfold tuners & model/effort)
- *     4) Inline scrollable Past Sessions with 0ms optimistic delete + 8s [↩ 撤销] bar!
+ * - Zero-flash double-buffered rollover (`seamless_swap`) + width-safe ANSI scrollback clipping
+ *   + guaranteed TCP IPC flush on exit so final scrollback is never dropped.
+ * - Live Tri-Native Split Launcher: Codex [1] | Claude Code [2] | Gemini CLI [3] side-by-side.
+ * - Optional 1-click/F10 mouse-capture pause (`[复制]`) so users can select/copy native left-pane
+ *   text cleanly without holding Shift.
  */
 
 import net from "node:net";
@@ -26,6 +22,7 @@ const RST = "\x1b[0m";
 const BOLD = "\x1b[1m";
 const FG_CYAN = "\x1b[38;2;92;225;230m";
 const FG_CLAUDE = "\x1b[38;2;245;169;127m";
+const FG_GEMINI = "\x1b[38;2;130;170;255m";
 const FG_GREEN = "\x1b[38;2;126;231;135m";
 const FG_YELLOW = "\x1b[38;2;242;204;96m";
 const FG_RED = "\x1b[38;2;255;123;114m";
@@ -41,6 +38,7 @@ const BG_BTN_GOAL = "\x1b[48;2;64;46;104m";
 const BG_UNDO = "\x1b[48;2;58;46;24m";
 const BG_SEL_CODEX = "\x1b[48;2;30;88;104m\x1b[38;2;245;252;255m";
 const BG_SEL_CLAUDE = "\x1b[48;2;116;68;44m\x1b[38;2;255;248;242m";
+const BG_SEL_GEMINI = "\x1b[48;2;42;68;126m\x1b[38;2;242;248;255m";
 const BG_MODAL = "\x1b[48;2;18;22;30m";
 const BG_TOP_BAR = "\x1b[48;2;22;26;36m";
 
@@ -103,7 +101,50 @@ function shortModel(m) {
   const s = String(m || "");
   if (s.includes("astra")) return "astra";
   if (s.includes("sol")) return "sol";
+  if (s.includes("neon")) return "neon";
+  if (s.includes("carbon")) return "carbon";
+  if (s.includes("3.1-pro")) return "3.1pro";
+  if (s.includes("2.5-pro")) return "2.5pro";
   return truncWidth(s || "model", 8);
+}
+
+const ANSI_ESC_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+/** Clip a colored ANSI string safely to `maxW` visible terminal columns without breaking escape sequences. */
+function clipAnsiToWidth(ansiStr, maxW) {
+  if (maxW <= 0) return RST;
+  const src = String(ansiStr || "");
+  let out = "";
+  let visW = 0;
+  let lastIdx = 0;
+  ANSI_ESC_RE.lastIndex = 0;
+
+  const appendText = (chunk) => {
+    for (const ch of chunk) {
+      const cw = charWidth(ch.codePointAt(0));
+      if (visW + cw > maxW) return false;
+      out += ch;
+      visW += cw;
+    }
+    return true;
+  };
+
+  let m;
+  let full = false;
+  while ((m = ANSI_ESC_RE.exec(src)) !== null) {
+    if (m.index > lastIdx) {
+      if (!appendText(src.slice(lastIdx, m.index))) {
+        full = true;
+        break;
+      }
+    }
+    out += m[0];
+    lastIdx = ANSI_ESC_RE.lastIndex;
+  }
+  if (!full && lastIdx < src.length) {
+    appendText(src.slice(lastIdx));
+  }
+  return out + RST + (visW < maxW ? " ".repeat(maxW - visW) : "");
 }
 
 function renderBar(pct, width) {
@@ -199,8 +240,12 @@ const state = {
 
   dualCodex: null,
   dualClaude: null,
+  dualGemini: null,
   dualCodexSpec: null,
   dualClaudeSpec: null,
+  dualGeminiSpec: null,
+  launcherEngines: ["codex", "claude"],
+  mouseCapture: true,
 
   activePty: null,
   stagingPty: null,
@@ -280,9 +325,28 @@ function getLayout() {
   const cols = Math.max(44, process.stdout.columns || 120);
   const rows = Math.max(16, process.stdout.rows || 34);
   if (state.mode === "launcher") {
-    const halfL = Math.floor((cols - 1) / 2);
-    const halfR = cols - 1 - halfL;
-    return { cols, rows, halfL, halfR, bodyRows: Math.max(8, rows - 2), leftW: cols, sideW: 0 };
+    const engines = state.launcherEngines.length ? state.launcherEngines : ["codex", "claude"];
+    const n = engines.length;
+    const seps = Math.max(0, n - 1);
+    const baseW = Math.floor((cols - seps) / n);
+    const widths = [];
+    let rem = cols - seps;
+    for (let i = 0; i < n; i++) {
+      const w = i === n - 1 ? rem : baseW;
+      widths.push(Math.max(16, w));
+      rem -= w;
+    }
+    return {
+      cols,
+      rows,
+      engines,
+      widths,
+      halfL: widths[0] || cols,
+      halfR: widths[1] || 0,
+      bodyRows: Math.max(8, rows - 2),
+      leftW: cols,
+      sideW: 0,
+    };
   }
   if (!state.showSidebar || cols < 76) {
     return { cols, rows, leftW: Math.max(30, cols - 3), sideW: 3, collapsed: true };
@@ -304,11 +368,23 @@ function killAllPtys() {
   clearStaging();
   disposePtyInstance(state.dualCodex);
   disposePtyInstance(state.dualClaude);
+  disposePtyInstance(state.dualGemini);
   disposePtyInstance(state.activePty);
   state.dualCodex = null;
   state.dualClaude = null;
+  state.dualGemini = null;
   state.activePty = null;
   state.scrollOffset = 0;
+}
+
+function setMouseCapture(enabled) {
+  state.mouseCapture = Boolean(enabled);
+  process.stdout.write(state.mouseCapture ? "\x1b[?1000h\x1b[?1006h" : "\x1b[?1006l\x1b[?1000l");
+  setToast(
+    state.mouseCapture ? "鼠标交互已开启（左屏按住 Shift+拖拽 可复制）" : "纯复制模式已开启（直接拖拽复制 · 按 F10 恢复鼠标点击）",
+    4
+  );
+  state.dirty = true;
 }
 
 // --- Snapshot Colored ANSI Lines from an Active xterm for Cross-Part Scrollback Continuity ---
@@ -350,6 +426,18 @@ function archiveActiveScreen(dividerLabel) {
   sendEvent({ type: "save_scrollback", lines: snapped });
 }
 
+function getLauncherPty(engine) {
+  if (engine === "claude") return state.dualClaude;
+  if (engine === "gemini") return state.dualGemini;
+  return state.dualCodex;
+}
+
+function setLauncherPty(engine, inst) {
+  if (engine === "claude") state.dualClaude = inst;
+  else if (engine === "gemini") state.dualGemini = inst;
+  else state.dualCodex = inst;
+}
+
 function startDualNativeLauncher(cmd) {
   if (state.activePty) archiveActiveScreen("");
   killAllPtys();
@@ -358,46 +446,53 @@ function startDualNativeLauncher(cmd) {
   state.cwd = cmd.cwd || process.cwd();
   state.dualCodexSpec = cmd.codex || null;
   state.dualClaudeSpec = cmd.claude || null;
+  state.dualGeminiSpec = cmd.gemini || null;
+  const engines = [];
+  if (state.dualCodexSpec) engines.push("codex");
+  if (state.dualClaudeSpec) engines.push("claude");
+  if (state.dualGeminiSpec) engines.push("gemini");
+  state.launcherEngines = engines.length ? engines : ["codex", "claude"];
+  state.selectedSide = Math.min(state.selectedSide, state.launcherEngines.length - 1);
   state.allSessions = cmd.recent_sessions || [];
   state.modal = "none";
   state.cmdBarActive = false;
 
-  const { halfL, halfR, bodyRows } = getLayout();
-  if (state.dualCodexSpec) {
+  const lay = getLayout();
+  const specs = {
+    codex: state.dualCodexSpec,
+    claude: state.dualClaudeSpec,
+    gemini: state.dualGeminiSpec,
+  };
+  lay.engines.forEach((eng, idx) => {
+    const sp = specs[eng];
+    if (!sp) return;
     try {
-      state.dualCodex = createPtyInstance(
-        state.dualCodexSpec,
-        halfL,
-        bodyRows,
+      const inst = createPtyInstance(
+        sp,
+        lay.widths[idx],
+        lay.bodyRows,
         () => { state.dirty = true; },
         null
       );
+      setLauncherPty(eng, inst);
     } catch (e) {
-      setToast(`启动 Codex 失败: ${e?.message || e}`, 5);
+      setToast(`启动 ${eng.toUpperCase()} 失败: ${e?.message || e}`, 5);
     }
-  }
-  if (state.dualClaudeSpec) {
-    try {
-      state.dualClaude = createPtyInstance(
-        state.dualClaudeSpec,
-        halfR,
-        bodyRows,
-        () => { state.dirty = true; },
-        null
-      );
-    } catch (e) {
-      setToast(`启动 Claude 失败: ${e?.message || e}`, 5);
-    }
-  }
+  });
   state.dirty = true;
 }
 
 function adoptDualEngine(engine) {
-  const chosen = engine === "claude" ? state.dualClaude : state.dualCodex;
-  const other = engine === "claude" ? state.dualCodex : state.dualClaude;
-  disposePtyInstance(other);
+  const chosen = getLauncherPty(engine);
+  for (const eng of ["codex", "claude", "gemini"]) {
+    if (eng !== engine) {
+      disposePtyInstance(getLauncherPty(eng));
+      setLauncherPty(eng, null);
+    }
+  }
   state.dualCodex = null;
   state.dualClaude = null;
+  state.dualGemini = null;
 
   if (!chosen || !chosen.alive) {
     sendEvent({ type: "select_engine", engine, resume_session_id: null });
@@ -411,13 +506,7 @@ function adoptDualEngine(engine) {
   state.cmdBarActive = false;
   state.scrollOffset = 0;
 
-  chosen.proc.onExit(({ exitCode }) => {
-    if (state.activePty === chosen) {
-      archiveActiveScreen("");
-      state.activePty = null;
-      sendEvent({ type: "pty_exited", exit_code: exitCode ?? 0 });
-    }
-  });
+  wireWorkspaceExit(chosen);
 
   const { rows, leftW } = getLayout();
   resizePtyInstance(chosen, leftW, rows);
@@ -486,7 +575,15 @@ function spawnWorkspacePty(cmd) {
           const t = (b.getLine(b.viewportY + y)?.translateToString(true) || "").trim();
           if (t) {
             nonEmpty += 1;
-            if (t.includes("›") || t.includes("❯") || t.includes("OpenAI Codex") || t.includes("Claude Code")) {
+            if (
+              t.includes("›") ||
+              t.includes("❯") ||
+              t.includes("OpenAI Codex") ||
+              t.includes("Claude Code") ||
+              t.includes("Gemini CLI") ||
+              t.includes("Type your message") ||
+              t.includes("YOLO")
+            ) {
               hasPrompt = true;
             }
           }
@@ -535,8 +632,9 @@ function spawnWorkspacePty(cmd) {
 function handleResize() {
   const lay = getLayout();
   if (state.mode === "launcher") {
-    resizePtyInstance(state.dualCodex, lay.halfL, lay.bodyRows);
-    resizePtyInstance(state.dualClaude, lay.halfR, lay.bodyRows);
+    lay.engines.forEach((eng, idx) => {
+      resizePtyInstance(getLauncherPty(eng), lay.widths[idx], lay.bodyRows);
+    });
   } else {
     resizePtyInstance(state.activePty, lay.leftW, lay.rows);
     resizePtyInstance(state.stagingPty, lay.leftW, lay.rows);
@@ -660,45 +758,58 @@ function renderXtermRow(buf, y, width, reusableCell) {
   return out + RST;
 }
 
-// --- Screen 1: LIVE Dual-Native Split Screen ---
+// --- Screen 1: LIVE Tri-Native Split Screen (Codex | Claude Code | Gemini CLI) ---
 function renderDualNativeLauncher(lay) {
-  const { cols, rows, halfL, halfR, bodyRows } = lay;
+  const { cols, rows, engines, widths, bodyRows } = lay;
   const out = [];
+  const metaMap = {
+    codex: { label: "CODEX", key: "1", selBg: BG_SEL_CODEX },
+    claude: { label: "CLAUDE CODE", key: "2", selBg: BG_SEL_CLAUDE },
+    gemini: { label: "GEMINI CLI", key: "3", selBg: BG_SEL_GEMINI },
+  };
 
-  const codexFocus = state.selectedSide === 0;
-  const claudeFocus = state.selectedSide === 1;
-  const leftHdr = codexFocus
-    ? BOLD + BG_SEL_CODEX + padWidth(" ▸ CODEX（点左屏或按 1/Enter 进入）", halfL) + RST
-    : BG_TOP_BAR + FG_GRAY + padWidth("   CODEX  [点左屏或按 1]", halfL) + RST;
-  const rightHdr = claudeFocus
-    ? BOLD + BG_SEL_CLAUDE + padWidth(" ▸ CLAUDE CODE（点右屏或按 2/Enter 进入）", halfR) + RST
-    : BG_TOP_BAR + FG_GRAY + padWidth("   CLAUDE CODE  [点右屏或按 2]", halfR) + RST;
-  out.push(`\x1b[1;1H` + leftHdr + FG_BORDER + "│" + RST + rightHdr);
-
-  const cBuf = state.dualCodex ? state.dualCodex.xterm.buffer.active : null;
-  const ccBuf = state.dualClaude ? state.dualClaude.xterm.buffer.active : null;
-  const cCell = cBuf ? cBuf.getNullCell() : null;
-  const ccCell = ccBuf ? ccBuf.getNullCell() : null;
-  const cBase = cBuf ? cBuf.viewportY : 0;
-  const ccBase = ccBuf ? ccBuf.viewportY : 0;
+  let hdrLine = "";
+  const bufs = [];
+  const cells = [];
+  const bases = [];
+  engines.forEach((eng, i) => {
+    const w = widths[i];
+    const m = metaMap[eng] || { label: eng.toUpperCase(), key: String(i + 1), selBg: BG_SEL_CODEX };
+    const focus = state.selectedSide === i;
+    const hdr = focus
+      ? BOLD + m.selBg + padWidth(` ▸ ${m.label}（点击或按 ${m.key}/Enter）`, w) + RST
+      : BG_TOP_BAR + FG_GRAY + padWidth(`   ${m.label}  [按 ${m.key}]`, w) + RST;
+    if (i > 0) hdrLine += FG_BORDER + "│" + RST;
+    hdrLine += hdr;
+    const inst = getLauncherPty(eng);
+    const b = inst ? inst.xterm.buffer.active : null;
+    bufs.push(b);
+    cells.push(b ? b.getNullCell() : null);
+    bases.push(b ? b.viewportY : 0);
+  });
+  out.push(`\x1b[1;1H` + hdrLine);
 
   for (let r = 0; r < bodyRows; r++) {
-    const leftRow = cBuf
-      ? renderXtermRow(cBuf, cBase + r, halfL, cCell)
-      : FG_DARK + padWidth(r === 2 ? "  正在启动原生 Codex…" : "", halfL) + RST;
-    const rightRow = ccBuf
-      ? renderXtermRow(ccBuf, ccBase + r, halfR, ccCell)
-      : FG_DARK + padWidth(r === 2 ? "  正在启动原生 Claude Code…" : "", halfR) + RST;
-    out.push(`\x1b[${r + 2};1H` + leftRow + FG_BORDER + "│" + RST + rightRow);
+    let rowStr = "";
+    engines.forEach((eng, i) => {
+      if (i > 0) rowStr += FG_BORDER + "│" + RST;
+      const b = bufs[i];
+      const w = widths[i];
+      rowStr += b
+        ? renderXtermRow(b, bases[i] + r, w, cells[i])
+        : FG_DARK + padWidth(r === 2 ? `  正在启动原生 ${eng.toUpperCase()}…` : "", w) + RST;
+    });
+    out.push(`\x1b[${r + 2};1H` + rowStr);
   }
 
   const histCount = state.allSessions.length;
+  const keyHint = engines.length >= 3 ? "1/2/3" : "1/2";
   const footerTxt = state.toast
     ? FG_YELLOW + padWidth(" " + state.toast, cols) + RST
     : BG_TOP_BAR +
       FG_DARK +
       padWidth(
-        ` ✦ SEAM 100% 独立隔离 · 直接点击左/右原生界面进入 · ←/→ 切选 · 1/2 速启 · F3 追溯过往会话(${histCount}) · Esc 退出`,
+        ` ✦ SEAM 100% 独立隔离 · 点击任一原生界面进入 · ←/→ 切选 · ${keyHint} 速启 · F3 追溯过往会话(${histCount}) · Esc 退出`,
         cols
       ) +
       RST;
@@ -734,8 +845,8 @@ function buildClickableSidebar(rows, sideW, leftW) {
 
   const innerW = sideW - 1;
   const hud = state.hud;
-  const accent = hud.engine === "claude" ? FG_CLAUDE : FG_CYAN;
-  const engBadge = hud.engine === "claude" ? "CLAUDE" : "CODEX";
+  const accent = hud.engine === "claude" ? FG_CLAUDE : hud.engine === "gemini" ? FG_GEMINI : FG_CYAN;
+  const engBadge = hud.engine === "claude" ? "CLAUDE" : hud.engine === "gemini" ? "GEMINI" : "CODEX";
   const barW = Math.max(8, Math.min(18, innerW - 12));
   const callsPct = hud.soft_calls > 0 ? Math.min(100, Math.round((hud.api_calls * 100) / hud.soft_calls)) : 0;
   const tokPct = hud.soft_tokens > 0 ? Math.min(100, Math.round((hud.input_tokens * 100) / hud.soft_tokens)) : 0;
@@ -1116,8 +1227,8 @@ function buildClickableSidebar(rows, sideW, leftW) {
     );
     const slice = otherSessions.slice(state.sidebarSessionsScroll, state.sidebarSessionsScroll + listSlots);
     for (const s of slice) {
-      const badge = s.engine === "claude" ? "CC" : "CX";
-      const bColor = s.engine === "claude" ? FG_CLAUDE : FG_CYAN;
+      const badge = s.engine === "claude" ? "CC" : s.engine === "gemini" ? "GM" : "CX";
+      const bColor = s.engine === "claude" ? FG_CLAUDE : s.engine === "gemini" ? FG_GEMINI : FG_CYAN;
       const titleBudget = Math.max(6, innerW - 10);
       const tStr = padWidth(s.title || shortId(s.session_id), titleBudget);
       pushRow([
@@ -1155,18 +1266,27 @@ function buildClickableSidebar(rows, sideW, leftW) {
     pushRow([{ text: " " + msg, style: FG_YELLOW }]);
   } else {
     const chainStr = (hud.parts_chain || [])
-      .slice(-4)
+      .slice(-3)
       .map((p) => `${p.status === "active" ? "●" : "✓"}P${p.part_index}`)
       .join(" ");
+    const cLeft = ` 链路 ${chainStr || `●P${hud.part_index}`} `;
+    const copyTag = state.mouseCapture ? "[复制]" : "[🖱开]";
+    const cGap = Math.max(1, innerW - strWidth(cLeft) - strWidth(copyTag));
     pushRow([
       {
-        text: " 链路 " + (chainStr || `●P${hud.part_index}`) + " · 独立隔离",
+        text: cLeft,
         style: FG_DARK,
         onClick: () => {
           state.modal = "parts";
           state.modalCursor = 0;
           sendEvent({ type: "action", name: "open_parts", arg: null });
         },
+      },
+      { text: " ".repeat(cGap) },
+      {
+        text: copyTag,
+        style: state.mouseCapture ? FG_DARK : BOLD + BG_BTN_ON + FG_GREEN,
+        onClick: () => setMouseCapture(!state.mouseCapture),
       },
     ]);
   }
@@ -1275,7 +1395,7 @@ function renderModalOverlay(cols, rows) {
       for (let i = start; i < Math.min(list.length, start + visible); i++) {
         const s = list[i];
         const sel = i === state.modalCursor;
-        const eng = s.engine === "claude" ? "CC" : "CX";
+        const eng = s.engine === "claude" ? "CC" : s.engine === "gemini" ? "GM" : "CX";
         const meta = ` · ${s.parts_count}段/${s.total_calls}轮 (${shortId(s.session_id)})`;
         const tMax = Math.max(6, iw - strWidth(meta) - 8);
         const line = ` ${sel ? "▸" : " "} [${eng}] ${truncWidth(s.title, tMax)}${meta}`;
@@ -1336,8 +1456,8 @@ function renderFrame() {
         const v = topV + r;
         let leftStr;
         if (v < archLen) {
-          // Archived colored ANSI line from prior Part! Clear trailing cells cleanly
-          leftStr = (state.archivedScrollback[v] || "") + RST;
+          // Archived colored ANSI line from prior Part, safely clipped to current leftW!
+          leftStr = clipAnsiToWidth(state.archivedScrollback[v] || "", leftW);
         } else {
           leftStr = renderXtermRow(buf, v - archLen, leftW, cell);
         }
@@ -1410,9 +1530,17 @@ function handleMouse(btn, x, y, kind) {
 
   if (state.mode === "launcher") {
     if (kind === "M" && btn === 0) {
-      const engine = x <= lay.halfL ? "codex" : "claude";
-      state.selectedSide = engine === "codex" ? 0 : 1;
-      adoptDualEngine(engine);
+      let acc = 0;
+      let pickedIdx = lay.engines.length - 1;
+      for (let i = 0; i < lay.engines.length; i++) {
+        acc += lay.widths[i] + (i > 0 ? 1 : 0);
+        if (x <= acc) {
+          pickedIdx = i;
+          break;
+        }
+      }
+      state.selectedSide = pickedIdx;
+      adoptDualEngine(lay.engines[pickedIdx]);
     }
     return;
   }
@@ -1463,7 +1591,7 @@ function handleRawInput(chunkBuf) {
       continue;
     }
 
-    const fkeyMatch = /^(?:\x1bO([RS])|\x1b\[(13|14|15|17|19|20)~)/.exec(s);
+    const fkeyMatch = /^(?:\x1bO([RS])|\x1b\[(13|14|15|17|19|20|21)~)/.exec(s);
     if (fkeyMatch) {
       const code = fkeyMatch[1] || fkeyMatch[2];
       s = s.slice(fkeyMatch[0].length);
@@ -1488,6 +1616,8 @@ function handleRawInput(chunkBuf) {
         } else if (code === "20") {
           state.showSidebar = !state.showSidebar;
           handleResize();
+        } else if (code === "21") {
+          setMouseCapture(!state.mouseCapture);
         }
       }
       state.dirty = true;
@@ -1537,21 +1667,24 @@ function handleRawInput(chunkBuf) {
     }
 
     if (state.mode === "launcher") {
+      const engs = state.launcherEngines.length ? state.launcherEngines : ["codex", "claude"];
       if (s === "\x1b" || s === "q" || s === "\x03") {
         cleanupAndExit(0);
         return;
       } else if (s.startsWith("\x1b[D") || s === "h") {
-        state.selectedSide = 0;
+        state.selectedSide = (state.selectedSide - 1 + engs.length) % engs.length;
       } else if (s.startsWith("\x1b[C") || s === "l") {
-        state.selectedSide = 1;
+        state.selectedSide = (state.selectedSide + 1) % engs.length;
       } else if (s === "\t") {
-        state.selectedSide = 1 - state.selectedSide;
-      } else if (s === "1") {
+        state.selectedSide = (state.selectedSide + 1) % engs.length;
+      } else if (s === "1" && engs.includes("codex")) {
         adoptDualEngine("codex");
-      } else if (s === "2") {
+      } else if (s === "2" && engs.includes("claude")) {
         adoptDualEngine("claude");
+      } else if (s === "3" && engs.includes("gemini")) {
+        adoptDualEngine("gemini");
       } else if (s === "\r" || s === "\n") {
-        adoptDualEngine(state.selectedSide === 0 ? "codex" : "claude");
+        adoptDualEngine(engs[state.selectedSide] || engs[0]);
       }
       state.dirty = true;
       return;
@@ -1608,7 +1741,20 @@ function cleanupAndExit(code = 0) {
     // ignore
   }
   process.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
-  if (ipcSocket) ipcSocket.end();
+  if (ipcSocket && !ipcSocket.destroyed) {
+    // Wait briefly for TCP write buffer (save_scrollback + exit) to flush before terminating!
+    const fallback = setTimeout(() => process.exit(code), 350);
+    fallback.unref();
+    try {
+      ipcSocket.end(() => {
+        clearTimeout(fallback);
+        process.exit(code);
+      });
+      return;
+    } catch {
+      clearTimeout(fallback);
+    }
+  }
   process.exit(code);
 }
 

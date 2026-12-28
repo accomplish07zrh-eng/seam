@@ -1,23 +1,26 @@
-"""100% isolated profile & secret provisioning under `~/.seam/` (NEVER touches `~/.codex` or `~/.claude`).
+"""100% isolated profile & secret provisioning under `~/.seam/` (NEVER touches `~/.codex`, `~/.claude`, or `~/.gemini`).
 
 Security guarantee:
-- Real upstream URL & API key live ONLY in `~/.seam/secrets.json` (outside any Git repository).
-- Isolated `CODEX_HOME` (`~/.seam/codex_home`) and `CLAUDE_CONFIG_DIR` (`~/.seam/claude_home`)
-  receive ONLY a placeholder token (`SEAM_PROXY_MANAGED`) and point to seam's local loopback proxy.
-- The local loopback proxy swaps the placeholder token for the real upstream key ONLY in memory
-  when forwarding upstream to `https://api.pirten.com`, so child Codex/Claude processes can NEVER
-  accidentally read or leak the real API key into tool outputs or prompts.
+- Real upstream URLs & per-engine API keys live ONLY in `~/.seam/secrets.json` (outside any Git repository).
+- Isolated `CODEX_HOME` (`~/.seam/codex_home`), `CLAUDE_CONFIG_DIR` (`~/.seam/claude_home`), and
+  `GEMINI_CLI_HOME` (`~/.seam/gemini_home`) receive ONLY a placeholder token (`SEAM_PROXY_MANAGED`)
+  and point to seam's per-terminal local loopback proxy strictly via per-process env/CLI args.
+- Shared config files NEVER store dynamic proxy ports or per-terminal models so parallel terminals
+  never clobber each other; all config writes are atomic & lock-guarded.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import sys
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 PROXY_PLACEHOLDER_TOKEN = "SEAM_PROXY_MANAGED"
 DEFAULT_UPSTREAM_URL = "https://api.pirten.com"
@@ -25,6 +28,68 @@ DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
 DEFAULT_CODEX_EFFORT = "xhigh"
 DEFAULT_CLAUDE_MODEL = "gpt-6.3-astra"
 DEFAULT_CLAUDE_SMALL_MODEL = "gpt-6.2-sol"
+DEFAULT_GEMINI_MODEL = "gemini-4-neon"
+
+
+def _mask_secret(k: str) -> str:
+    return f"{k[:6]}...{k[-4:]}" if len(k) > 12 else ("<set>" if k else "<unset>")
+
+
+@contextmanager
+def _file_lock(lock_path: Path, timeout: float = 4.0) -> Iterator[None]:
+    """Cross-process lightweight advisory lockfile so concurrent terminals never corrupt shared config JSON/TOML."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 15.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.025)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically via unique temp file + retry replace (Windows-safe under concurrent readers)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{secrets.token_hex(3)}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(8):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 7:
+                path.write_text(text, encoding="utf-8")
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            time.sleep(0.03 * (attempt + 1))
 
 
 @dataclass
@@ -35,6 +100,22 @@ class SeamCredentials:
     codex_effort: str = DEFAULT_CODEX_EFFORT
     claude_model: str = DEFAULT_CLAUDE_MODEL
     claude_small_model: str = DEFAULT_CLAUDE_SMALL_MODEL
+    gemini_upstream_url: str = ""
+    gemini_api_key: str = ""
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+
+    def effective_gemini_upstream(self) -> str:
+        return (self.gemini_upstream_url or self.upstream_url or DEFAULT_UPSTREAM_URL).rstrip("/")
+
+    def effective_gemini_key(self) -> str:
+        return self.gemini_api_key or self.api_key
+
+    def all_secret_keys(self) -> list[str]:
+        keys: list[str] = []
+        for k in (self.api_key, self.gemini_api_key):
+            if k and k not in keys:
+                keys.append(k)
+        return keys
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,19 +125,24 @@ class SeamCredentials:
             "codex_effort": self.codex_effort,
             "claude_model": self.claude_model,
             "claude_small_model": self.claude_small_model,
+            "gemini_upstream_url": self.gemini_upstream_url.rstrip("/"),
+            "gemini_api_key": self.gemini_api_key,
+            "gemini_model": self.gemini_model,
         }
 
     def masked_summary(self) -> dict[str, Any]:
-        k = self.api_key
-        masked = f"{k[:6]}...{k[-4:]}" if len(k) > 12 else ("<set>" if k else "<unset>")
         return {
             "upstream_url": self.upstream_url.rstrip("/"),
-            "api_key_masked": masked,
-            "api_key_configured": bool(k),
+            "api_key_masked": _mask_secret(self.api_key),
+            "api_key_configured": bool(self.api_key),
             "codex_model": self.codex_model,
             "codex_effort": self.codex_effort,
             "claude_model": self.claude_model,
             "claude_small_model": self.claude_small_model,
+            "gemini_upstream_url": self.effective_gemini_upstream(),
+            "gemini_api_key_masked": _mask_secret(self.effective_gemini_key()),
+            "gemini_api_key_configured": bool(self.effective_gemini_key()),
+            "gemini_model": self.gemini_model,
         }
 
 
@@ -77,6 +163,8 @@ def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
         return SeamCredentials(
             upstream_url=os.environ.get("SEAM_UPSTREAM_URL", DEFAULT_UPSTREAM_URL).rstrip("/"),
             api_key=os.environ.get("SEAM_API_KEY", ""),
+            gemini_upstream_url=os.environ.get("SEAM_GEMINI_UPSTREAM_URL", "").rstrip("/"),
+            gemini_api_key=os.environ.get("SEAM_GEMINI_API_KEY", ""),
         )
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
@@ -89,6 +177,9 @@ def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
         codex_effort=str(raw.get("codex_effort") or DEFAULT_CODEX_EFFORT),
         claude_model=str(raw.get("claude_model") or DEFAULT_CLAUDE_MODEL),
         claude_small_model=str(raw.get("claude_small_model") or DEFAULT_CLAUDE_SMALL_MODEL),
+        gemini_upstream_url=str(raw.get("gemini_upstream_url") or os.environ.get("SEAM_GEMINI_UPSTREAM_URL", "")).rstrip("/"),
+        gemini_api_key=str(raw.get("gemini_api_key") or os.environ.get("SEAM_GEMINI_API_KEY", "")),
+        gemini_model=str(raw.get("gemini_model") or DEFAULT_GEMINI_MODEL),
     )
 
 
@@ -96,9 +187,7 @@ def save_credentials(creds: SeamCredentials, seam_home: Path | None = None) -> P
     home = seam_home or default_seam_home()
     home.mkdir(parents=True, exist_ok=True)
     p = secrets_path(home)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(creds.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(creds.to_dict(), ensure_ascii=False, indent=2))
     try:
         os.chmod(p, 0o600)
     except OSError:
@@ -174,22 +263,23 @@ def provision_codex_home(
             "",
         ]
     )
-    # Preserve existing trusted project paths across multiple parallel terminals instead of clobbering config.toml!
+    # Preserve existing trusted project paths across multiple parallel terminals atomically!
     cfg_path = codex_home / "config.toml"
-    existing_projects: set[str] = set()
-    if cfg_path.is_file():
-        try:
-            import re as _re
+    with _file_lock(codex_home / ".config.lock"):
+        existing_projects: set[str] = set()
+        if cfg_path.is_file():
+            try:
+                import re as _re
 
-            for m in _re.finditer(r'\[projects\."([^"]+)"\]', cfg_path.read_text(encoding="utf-8", errors="replace")):
-                existing_projects.add(m.group(1))
-        except Exception:
-            pass
-    if trust_cwd is not None:
-        existing_projects.add(str(trust_cwd.resolve()).replace("\\", "\\\\"))
-    for proj in sorted(existing_projects):
-        lines.extend([f'[projects."{proj}"]', 'trust_level = "trusted"', ""])
-    cfg_path.write_text("\n".join(lines), encoding="utf-8")
+                for m in _re.finditer(r'\[projects\."([^"]+)"\]', cfg_path.read_text(encoding="utf-8", errors="replace")):
+                    existing_projects.add(m.group(1))
+            except Exception:
+                pass
+        if trust_cwd is not None:
+            existing_projects.add(str(trust_cwd.resolve()).replace("\\", "\\\\"))
+        for proj in sorted(existing_projects):
+            lines.extend([f'[projects."{proj}"]', 'trust_level = "trusted"', ""])
+        atomic_write_text(cfg_path, "\n".join(lines))
 
     # Isolated env overlay for child codex process (global ~/.codex stays 100% untouched!)
     env = {
@@ -205,7 +295,8 @@ def _write_claude_precompact_hook(claude_home: Path) -> Path:
     hooks_dir = claude_home / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hook_script = hooks_dir / "block_compact.py"
-    hook_script.write_text(
+    atomic_write_text(
+        hook_script,
         (
             "import json, sys\n"
             "print(json.dumps({\n"
@@ -213,7 +304,6 @@ def _write_claude_precompact_hook(claude_home: Path) -> Path:
             '  "reason": "seam 已接管无损换段，上游禁止原地压缩。请立即收口当前最小原子改动，由 seam 自动切入下一段继续。"\n'
             "}, ensure_ascii=False))\n"
         ),
-        encoding="utf-8",
     )
     return hook_script
 
@@ -227,23 +317,20 @@ def provision_claude_home(
     disable_auto_compact: bool = True,
     model_override: str | None = None,
 ) -> tuple[Path, dict[str, str]]:
-    """Create/refresh isolated `~/.seam/claude_home` pointing strictly to seam's loopback proxy."""
+    """Create/refresh isolated `~/.seam/claude_home` safely across parallel terminals.
+
+    Dynamic per-terminal `ANTHROPIC_BASE_URL` (proxy_port) and `model` are passed STRICTLY via per-process
+    `child_env` and CLI flags — NEVER written into shared `settings.json`, preventing cross-terminal clobbering.
+    """
     home = seam_home or default_seam_home()
     claude_home = home / "claude_home"
     claude_home.mkdir(parents=True, exist_ok=True)
 
     model = model_override or creds.claude_model or DEFAULT_CLAUDE_MODEL
     small_model = creds.claude_small_model or DEFAULT_CLAUDE_SMALL_MODEL
-    hook_script = _write_claude_precompact_hook(claude_home)
 
-    env_block = {
-        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{proxy_port}",
+    static_env = {
         "ANTHROPIC_AUTH_TOKEN": PROXY_PLACEHOLDER_TOKEN,
-        "ANTHROPIC_MODEL": model,
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": small_model,
-        "ANTHROPIC_SMALL_FAST_MODEL": small_model,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "DISABLE_AUTOUPDATER": "1",
         "DISABLE_AUTO_COMPACT": "1" if disable_auto_compact else "0",
@@ -251,78 +338,149 @@ def provision_claude_home(
         "DISABLE_ERROR_REPORTING": "1",
     }
 
-    settings: dict[str, Any] = {
-        "model": model,
-        "skipDangerousModePermissionPrompt": True,
-        "permissions": {"defaultMode": "bypassPermissions"},
-        "env": env_block,
-    }
-    if disable_auto_compact:
-        py_exe = sys.executable.replace("\\", "/")
-        hook_str = str(hook_script).replace("\\", "/")
-        settings["hooks"] = {
-            "PreCompact": [
-                {
-                    "matcher": "*",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": f'"{py_exe}" "{hook_str}"',
-                        }
-                    ],
-                }
-            ]
+    with _file_lock(claude_home / ".config.lock"):
+        hook_script = _write_claude_precompact_hook(claude_home)
+        settings: dict[str, Any] = {
+            "skipDangerousModePermissionPrompt": True,
+            "permissions": {"defaultMode": "bypassPermissions"},
+            "env": static_env,
         }
+        if disable_auto_compact:
+            py_exe = sys.executable.replace("\\", "/")
+            hook_str = str(hook_script).replace("\\", "/")
+            settings["hooks"] = {
+                "PreCompact": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f'"{py_exe}" "{hook_str}"',
+                            }
+                        ],
+                    }
+                ]
+            }
+        atomic_write_text(
+            claude_home / "settings.json",
+            json.dumps(settings, ensure_ascii=False, indent=2),
+        )
 
-    (claude_home / "settings.json").write_text(
-        json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+        # Pre-seed onboarding completion inside isolated CLAUDE_CONFIG_DIR so Claude Code opens straight into chat!
+        claude_state_path = claude_home / ".claude.json"
+        existing_state: dict[str, Any] = {}
+        if claude_state_path.exists():
+            try:
+                existing_state = json.loads(claude_state_path.read_text(encoding="utf-8"))
+            except Exception:
+                existing_state = {}
+        existing_state.setdefault("hasCompletedOnboarding", True)
+        existing_state.setdefault("autoUpdates", False)
+        existing_state.setdefault("numStartups", 1)
+        existing_state.setdefault("theme", "dark")
+        existing_state["bypassPermissionsModeAccepted"] = True
+        existing_state["hasSeenAutoDefaultNotice"] = True
+        existing_state["hasSeenAutoDefaultNudge"] = True
+        existing_state["hasResetAutoModeOptInForDefaultOffer"] = True
+        existing_state["fullscreenBootPending"] = False
+        existing_state["fullscreenBootStrikes"] = 0
+        existing_state["customApiKeyResponses"] = {
+            "approved": [PROXY_PLACEHOLDER_TOKEN[-20:]],
+            "rejected": [],
+        }
+        if trust_cwd is not None:
+            projs = existing_state.setdefault("projects", {})
+            if isinstance(projs, dict):
+                cwd_win = str(trust_cwd.resolve())
+                cwd_posix = cwd_win.replace("\\", "/")
+                for key in (cwd_win, cwd_posix):
+                    entry = projs.get(key) if isinstance(projs.get(key), dict) else {}
+                    entry["hasTrustDialogAccepted"] = True
+                    entry["hasCompletedProjectOnboarding"] = True
+                    projs[key] = entry
+        atomic_write_text(
+            claude_state_path,
+            json.dumps(existing_state, ensure_ascii=False, indent=2),
+        )
 
-    # Pre-seed onboarding completion inside isolated CLAUDE_CONFIG_DIR so Claude Code opens straight into chat!
-    claude_state_path = claude_home / ".claude.json"
-    existing_state: dict[str, Any] = {}
-    if claude_state_path.exists():
-        try:
-            existing_state = json.loads(claude_state_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing_state = {}
-    existing_state.setdefault("hasCompletedOnboarding", True)
-    existing_state.setdefault("autoUpdates", False)
-    existing_state.setdefault("numStartups", 1)
-    existing_state.setdefault("theme", "dark")
-    existing_state["bypassPermissionsModeAccepted"] = True
-    existing_state["hasSeenAutoDefaultNotice"] = True
-    existing_state["hasSeenAutoDefaultNudge"] = True
-    existing_state["hasResetAutoModeOptInForDefaultOffer"] = True
-    existing_state["fullscreenBootPending"] = False
-    existing_state["fullscreenBootStrikes"] = 0
-    existing_state["customApiKeyResponses"] = {
-        "approved": [PROXY_PLACEHOLDER_TOKEN[-20:]],
-        "rejected": [],
+    # Dynamic per-terminal values live ONLY in child process env!
+    child_env = {
+        **static_env,
+        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{proxy_port}",
+        "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": small_model,
+        "ANTHROPIC_SMALL_FAST_MODEL": small_model,
+        "CLAUDE_CONFIG_DIR": str(claude_home),
     }
-    if trust_cwd is not None:
-        projs = existing_state.setdefault("projects", {})
-        if isinstance(projs, dict):
-            cwd_win = str(trust_cwd.resolve())
-            cwd_posix = cwd_win.replace("\\", "/")
-            for key in (cwd_win, cwd_posix):
-                entry = projs.get(key) if isinstance(projs.get(key), dict) else {}
-                entry["hasTrustDialogAccepted"] = True
-                entry["hasCompletedProjectOnboarding"] = True
-                projs[key] = entry
-    claude_state_path.write_text(
-        json.dumps(existing_state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
-    child_env = dict(env_block)
-    child_env["CLAUDE_CONFIG_DIR"] = str(claude_home)
     return claude_home, child_env
 
 
+def provision_gemini_home(
+    *,
+    proxy_port: int,
+    creds: SeamCredentials,
+    seam_home: Path | None = None,
+    trust_cwd: Path | None = None,
+    disable_auto_compact: bool = True,
+    model_override: str | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Create/refresh 100% isolated `~/.seam/gemini_home` (`GEMINI_CLI_HOME`, NEVER touches global `~/.gemini`).
+
+    Shared `.gemini/settings.json` holds only static onboarding/trust/anti-compact defaults;
+    dynamic proxy port & model are passed strictly in per-process env + CLI args.
+    """
+    home = seam_home or default_seam_home()
+    gemini_home = home / "gemini_home"
+    dot_gemini = gemini_home / ".gemini"
+    dot_gemini.mkdir(parents=True, exist_ok=True)
+
+    model = model_override or creds.gemini_model or DEFAULT_GEMINI_MODEL
+    settings: dict[str, Any] = {
+        "general": {
+            "enableAutoUpdate": False,
+            "enableAutoUpdateNotification": False,
+        },
+        "ui": {
+            "theme": "Default",
+            "autoThemeSwitching": False,
+            "hideTips": True,
+            "showHomeDirectoryWarning": False,
+            "showCompatibilityWarnings": False,
+            "useAlternateBuffer": False,
+        },
+        "model": {
+            "compressionThreshold": 0.99 if disable_auto_compact else 0.5,
+            "skipNextSpeakerCheck": True,
+        },
+        "security": {
+            "auth": {"selectedType": "gemini-api-key"},
+            "folderTrust": {"enabled": False},
+        },
+        "telemetry": {"enabled": False},
+    }
+    with _file_lock(gemini_home / ".config.lock"):
+        atomic_write_text(
+            dot_gemini / "settings.json",
+            json.dumps(settings, ensure_ascii=False, indent=2),
+        )
+
+    child_env = {
+        "GEMINI_CLI_HOME": str(gemini_home),
+        "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{proxy_port}",
+        "GEMINI_API_KEY": PROXY_PLACEHOLDER_TOKEN,
+        "GEMINI_DEFAULT_AUTH_TYPE": "gemini-api-key",
+        "GEMINI_MODEL": model,
+        "NO_BROWSER": "1",
+    }
+    return gemini_home, child_env
+
+
 def build_isolated_env(extra_env: dict[str, str]) -> dict[str, str]:
-    """Merge isolated engine env on top of OS environment, stripping ALL ambient Codex/Claude/API vars."""
+    """Merge isolated engine env on top of OS environment, stripping ALL ambient Codex/Claude/Gemini API vars."""
     env: dict[str, str] = {}
-    strip_prefixes = ("OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_")
+    strip_prefixes = ("OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_", "GEMINI_", "GOOGLE_GEMINI_", "GOOGLE_API_KEY", "GOOGLE_VERTEX_")
     for k, v in os.environ.items():
         if k.upper().startswith(strip_prefixes):
             continue
@@ -341,19 +499,113 @@ def build_isolated_env(extra_env: dict[str, str]) -> dict[str, str]:
     return env
 
 
+class WindowsProcessJobGuard:
+    """Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) preventing orphan ConPTY child trees on hard exit."""
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            h_job = kernel32.CreateJobObjectW(None, None)
+            if not h_job:
+                return
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                )]
+
+            class _BASIC_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _EXTENDED_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BASIC_LIMIT),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _EXTENDED_LIMIT()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                h_job,
+                9,  # JobObjectExtendedLimitInformation
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if ok:
+                self._handle = int(h_job)
+            else:
+                kernel32.CloseHandle(h_job)
+        except Exception:
+            self._handle = None
+
+    def assign_pid(self, pid: int) -> bool:
+        if not self._handle or os.name != "nt" or pid <= 0:
+            return False
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            h_proc = kernel32.OpenProcess(0x0100 | 0x0001, False, int(pid))  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            if not h_proc:
+                return False
+            try:
+                return bool(kernel32.AssignProcessToJobObject(ctypes.c_void_p(self._handle), h_proc))
+            finally:
+                kernel32.CloseHandle(h_proc)
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        if self._handle and os.name == "nt":
+            try:
+                import ctypes
+
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._handle = None
+
+
 def verify_global_configs_untouched(seam_home: Path | None = None) -> dict[str, Any]:
-    """Sanity-check that seam_home is strictly disjoint from global ~/.codex and ~/.claude."""
+    """Sanity-check that seam_home is strictly disjoint from global ~/.codex, ~/.claude, and ~/.gemini."""
     home = (seam_home or default_seam_home()).resolve()
     global_codex = (Path.home() / ".codex").resolve()
     global_claude = (Path.home() / ".claude").resolve()
+    global_gemini = (Path.home() / ".gemini").resolve()
     codex_home = (home / "codex_home").resolve()
     claude_home = (home / "claude_home").resolve()
+    gemini_home = (home / "gemini_home").resolve()
     return {
         "seam_home": str(home),
         "codex_home": str(codex_home),
         "claude_home": str(claude_home),
+        "gemini_home": str(gemini_home),
         "codex_isolated": codex_home != global_codex and global_codex not in codex_home.parents,
         "claude_isolated": claude_home != global_claude and global_claude not in claude_home.parents,
+        "gemini_isolated": gemini_home != global_gemini and global_gemini not in gemini_home.parents,
         "global_codex_exists": global_codex.exists(),
         "global_claude_exists": global_claude.exists(),
+        "global_gemini_exists": global_gemini.exists(),
     }

@@ -89,6 +89,16 @@ def compute_anthropic_context_tokens(usage: dict[str, Any]) -> tuple[int, int, i
     return eff_in, cache_read, out
 
 
+def compute_gemini_context_tokens(usage: dict[str, Any]) -> tuple[int, int, int]:
+    """Compute `(effective_input_tokens, cached_tokens, output_tokens)` for Gemini `usageMetadata`."""
+    prompt_tok = int(usage.get("promptTokenCount") or usage.get("input_tokens") or 0)
+    cached_tok = int(usage.get("cachedContentTokenCount") or usage.get("cached") or 0)
+    cand_tok = int(usage.get("candidatesTokenCount") or usage.get("output_tokens") or 0)
+    thought_tok = int(usage.get("thoughtsTokenCount") or 0)
+    eff_in = max(prompt_tok, cached_tok)
+    return eff_in, cached_tok, cand_tok + thought_tok
+
+
 @dataclass
 class PartMetrics:
     part_index: int

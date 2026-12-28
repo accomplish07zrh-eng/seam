@@ -166,7 +166,7 @@ _HIGH_ENTROPY_VAL_RE = re.compile(
     r"""(?P<prefix>[:=]\s*['"`])(?P<val>[A-Fa-f0-9]{32,}|(?=[A-Za-z0-9+/=_-]{32,})(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9+/=_-]{32,})(?P<suffix>['"`])"""
 )
 
-# API protocol metadata keys that MUST NEVER be touched when scrubbing live OpenAI/Anthropic request JSON!
+# API protocol metadata keys that MUST NEVER be touched when scrubbing live OpenAI/Anthropic/Gemini request JSON!
 _PROTOCOL_UNTOUCHED_KEYS = {
     "id",
     "call_id",
@@ -181,13 +181,19 @@ _PROTOCOL_UNTOUCHED_KEYS = {
     "encrypted_content",
     "signature",
     "thinking_signature",
+    "thoughtSignature",
+    "thought_signature",
     "media_type",
+    "mimeType",
+    "inlineData",
+    "fileData",
     "data",
     "cache_control",
     "tools",
     "tool_choice",
     "instructions",
     "system",
+    "systemInstruction",
     "reasoning",
     "metadata",
 }
@@ -358,16 +364,17 @@ def _scrub_json_node(node: Any, hits: list[str], *, parent_key: str = "") -> Any
 
 
 def redact_api_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """Safely scrub outbound OpenAI Responses (`input`) or Anthropic Messages (`messages`) JSON bodies.
+    """Safely scrub outbound OpenAI Responses (`input`), Anthropic Messages (`messages`), or Gemini (`contents`) bodies.
 
-    Preserves `system`, `instructions`, `tools`, `encrypted_content`, `signature`, and all IDs verbatim
-    so prompt cache hit rates remain untouched unless a real secret/auth-header literal appears in content.
+    Preserves `system`, `systemInstruction`, `instructions`, `tools`, `encrypted_content`, `signature`,
+    `thoughtSignature`, and all IDs verbatim so prompt cache hit rates remain untouched unless a real
+    secret/auth-header literal appears in content.
     """
     hits: list[str] = []
     if not isinstance(payload, dict):
         return payload, hits
     out = dict(payload)
-    for field in ("input", "messages"):
+    for field in ("input", "messages", "contents"):
         if field in out and out[field] is not None:
             out[field] = _scrub_json_node(out[field], hits, parent_key=field)
     return out, hits

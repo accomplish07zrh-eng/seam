@@ -413,6 +413,9 @@ def list_native_jsonls(engine: str, engine_home: Path) -> list[Path]:
     if engine == "claude":
         proj_root = engine_home / "projects"
         return list(proj_root.rglob("*.jsonl")) if proj_root.is_dir() else []
+    if engine == "gemini":
+        tmp_root = engine_home / ".gemini" / "tmp"
+        return list(tmp_root.rglob("session-*.jsonl")) if tmp_root.is_dir() else []
     return []
 
 
@@ -424,16 +427,26 @@ def find_latest_native_jsonl(
     expected_session_id: str | None = None,
     expected_cwd: Path | None = None,
 ) -> Path | None:
-    """Locate THIS Part's exact native Codex rollout or Claude Code JSONL (safe across parallel terminals!)."""
+    """Locate THIS Part's exact native Codex, Claude Code, or Gemini CLI JSONL (safe across parallel terminals!)."""
     candidates = list_native_jsonls(engine, engine_home)
     if not candidates:
         return None
-    # 1. Deterministic exact session UUID match (Claude Code `--session-id <uuid>` or resumed thread_id!)
+    # 1. Deterministic exact session UUID match (Claude `--session-id`, Gemini `session-...-<id8>.jsonl`, or resumed thread_id!)
     if expected_session_id:
         eid = expected_session_id.lower()
+        eid_short = eid[:8]
         for p in candidates:
             if p.stem.lower() == eid or eid in p.name.lower():
                 return p
+        if engine == "gemini" and len(eid_short) >= 8:
+            for p in candidates:
+                if eid_short in p.name.lower():
+                    try:
+                        first_line = p.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+                        if str(json.loads(first_line).get("sessionId") or "").lower() == eid:
+                            return p
+                    except Exception:
+                        return p
     # 2. Prefer strictly newly-created JSONL files (not present before this Part spawned)
     if exclude_paths:
         fresh = [p for p in candidates if str(p.resolve()).lower() not in exclude_paths]
@@ -479,7 +492,37 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
         if not isinstance(obj, dict):
             continue
 
-        if engine == "claude":
+        if engine == "gemini":
+            if not session_id and obj.get("sessionId"):
+                session_id = str(obj["sessionId"])
+                continue
+            otype = str(obj.get("type") or "")
+            content = obj.get("content")
+            text_parts: list[str] = []
+            if isinstance(content, str):
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("text"):
+                        text_parts.append(str(block["text"]))
+                    elif isinstance(block, str):
+                        text_parts.append(block)
+            joined = "\n".join(t.strip() for t in text_parts if t.strip()).strip()
+            if otype == "user":
+                # Skip Gemini CLI's auto-injected `<session_context>` preamble so user_turns & title stay accurate!
+                if joined and not joined.lstrip().startswith("<session_context>"):
+                    entries.append({"role": "user", "text": joined})
+            elif otype in ("gemini", "assistant", "model"):
+                tcalls = obj.get("toolCalls")
+                if isinstance(tcalls, list):
+                    for tc in tcalls:
+                        if isinstance(tc, dict):
+                            entries.append(
+                                {"role": "tool", "text": f"{tc.get('name')}({str(tc.get('args'))[:180]})"}
+                            )
+                if joined:
+                    entries.append({"role": "assistant", "text": joined})
+        elif engine == "claude":
             if not session_id and obj.get("sessionId"):
                 session_id = str(obj["sessionId"])
             otype = str(obj.get("type") or "")
