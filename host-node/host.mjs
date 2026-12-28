@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.4) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
+ * seam-host-node (v0.1.6) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
  * & 4-Layer Progressive Vertical Dock.
  *
  * Craft highlights:
@@ -663,10 +663,11 @@ function handleHostCommand(cmd) {
     case "submit_pty_prompt":
       if (state.activePty && state.activePty.alive && cmd.text) {
         const inst = state.activePty;
-        inst.proc.write("\x1b[200~" + String(cmd.text) + "\x1b[201~");
+        const singleLine = String(cmd.text).replace(/\r?\n+/g, " ").trim();
+        inst.proc.write("\x1b[200~" + singleLine + "\x1b[201~");
         setTimeout(() => {
           if (state.activePty === inst && inst.alive) inst.proc.write("\r");
-        }, 220);
+        }, 350);
       }
       break;
     case "hud_update":
@@ -921,10 +922,18 @@ function buildClickableSidebar(rows, sideW, leftW) {
       : hud.stage === "rolling"
       ? "预热新段…"
       : "就绪 · 原生";
-  const cacheStr = hud.cache_pct != null ? `缓存 ${hud.cache_pct}%` : `${shortModel(hud.model)}`;
+  const uTurns = Number(hud.part_user_turns || 0);
+  const needSecondTurn = hud.api_calls > 0 && uTurns < 2;
+  const turnBadge = needSecondTurn
+    ? `⚠ 提问${uTurns}/2`
+    : uTurns >= 2
+    ? `提问${uTurns}轮`
+    : "";
+  const cacheStr = hud.cache_pct != null ? `缓存${hud.cache_pct}%` : `${shortModel(hud.model)}`;
   pushRow([
-    { text: ` ${stDot} ${stText}  `, style: stColor },
-    { text: cacheStr, style: hud.cache_pct != null ? FG_GREEN : FG_DARK },
+    { text: ` ${stDot} ${stText} `, style: stColor },
+    { text: cacheStr + (turnBadge ? " · " : ""), style: hud.cache_pct != null ? FG_GREEN : FG_DARK },
+    ...(turnBadge ? [{ text: turnBadge, style: needSecondTurn ? BOLD + FG_YELLOW : FG_GREEN }] : []),
   ]);
 
   pushRow([
@@ -997,11 +1006,13 @@ function buildClickableSidebar(rows, sideW, leftW) {
   // Dynamic last rollover / continuation phrase feed
   const rs = hud.last_rollover_summary;
   if (rs && (rs.visible_phrase || rs.reason)) {
-    const tag = rs.from_part === rs.to_part ? `P${rs.from_part} 保底` : `P${rs.from_part}→P${rs.to_part}`;
+    const tag = rs.from_part === rs.to_part ? `P${rs.from_part} 收口` : `P${rs.from_part}→P${rs.to_part}`;
+    const srcTag = rs.from_part === rs.to_part ? "" : (rs.synthesized ? " [兜底]" : " [AI亲写]");
     pushRow([
-      { text: ` ${tag} `, style: FG_CYAN },
+      { text: ` ${tag}`, style: FG_CYAN },
+      ...(srcTag ? [{ text: srcTag, style: rs.synthesized ? FG_YELLOW : FG_GREEN }] : []),
       {
-        text: truncWidth(rs.reason || "", Math.max(6, innerW - strWidth(tag) - 2)),
+        text: " " + truncWidth(rs.reason || "", Math.max(4, innerW - strWidth(tag + srcTag) - 2)),
         style: FG_DARK,
         onClick: () => { state.modal = "handoff"; state.dirty = true; },
       },
@@ -1366,9 +1377,10 @@ function renderModalOverlay(cols, rows) {
     contentRows.push(BG_MODAL + FG_CLAUDE + padWidth(" " + gMode, iw) + RST);
     contentRows.push(BG_MODAL + FG_BORDER + "─".repeat(iw) + RST);
     if (!rs) {
-      contentRows.push(BG_MODAL + FG_DARK + padWidth("  (本会话尚未发生换段；换段后这里将显示发出的衔接语与完整交接卡)", iw) + RST);
+      contentRows.push(BG_MODAL + FG_DARK + padWidth("  (本会话尚未发生换段；换段后这里将显示本段 AI 亲写的衔接语与完整交接卡)", iw) + RST);
     } else {
-      contentRows.push(BG_MODAL + FG_CYAN + padWidth(` 切换: Part ${rs.from_part} → Part ${rs.to_part}  (${rs.reason || ""})`, iw) + RST);
+      const srcLabel = rs.from_part === rs.to_part ? "等待本段 AI 亲写" : (rs.synthesized ? "应急兜底提取" : "本段 AI 亲写");
+      contentRows.push(BG_MODAL + FG_CYAN + padWidth(` 切换: Part ${rs.from_part} → Part ${rs.to_part}  (${rs.reason || ""}) · 来源: ${srcLabel}`, iw) + RST);
       contentRows.push(BG_MODAL + FG_WHITE + padWidth(` 左屏衔接语: ${rs.visible_phrase || ""}`, iw) + RST);
       if (rs.redacted_rules && rs.redacted_rules.length) {
         contentRows.push(BG_MODAL + FG_GREEN + padWidth(` 已脱敏规则: ${rs.redacted_rules.join(", ")}`, iw) + RST);

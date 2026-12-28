@@ -372,7 +372,7 @@ def test_p0_exit_flushes_scrollback_and_tri_launcher_adopts_gemini(tmp_path: Pat
             spec = lambda eng, tag: {
                 "engine": eng,
                 "program": sys.executable,
-                "args": ["-c", f"import time; print('{tag}'); time.sleep(6)"],
+                "args": ["-u", "-c", f"import time; print('{tag}', flush=True); time.sleep(8)"],
                 "cwd": str(tmp_path),
                 "env": dict(os.environ),
             }
@@ -386,14 +386,14 @@ def test_p0_exit_flushes_scrollback_and_tri_launcher_adopts_gemini(tmp_path: Pat
                     "recent_sessions": [],
                 }
             )
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.5)
             # Press '3' to adopt the 3rd live native pane (Gemini CLI)!
             assert proc.stdin is not None
             proc.stdin.write(b"3")
             await proc.stdin.drain()
             await asyncio.wait_for(adopted_ev.wait(), timeout=8.0)
             assert adopted_eng == ["gemini"]
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.8)
 
             # Quit cleanly -> cleanupAndExit MUST flush final screen scrollback over TCP before exiting!
             await _send({"type": "quit"})

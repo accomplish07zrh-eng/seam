@@ -21,6 +21,7 @@ import gzip
 import json
 import re
 import time
+import uuid
 import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -155,6 +156,7 @@ class SeamLoopbackProxy:
         self.port: int = 0
         self._gemini_system_append: str = ""
         self._use_responses_bridge: bool = False
+        self._bridge_session_id: str = str(uuid.uuid4())
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -211,6 +213,7 @@ class SeamLoopbackProxy:
         ws = self.telemetry.ws_connected
         am = self.telemetry.active_model
         ae = self.telemetry.active_effort
+        self._bridge_session_id = str(uuid.uuid4())
         self.telemetry = ProxyTelemetrySnapshot(
             ws_connected=ws,
             active_model=am,
@@ -731,10 +734,12 @@ class SeamLoopbackProxy:
             req_model = self.creds.claude_model or "gpt-6.3-astra"
             anth_payload = {**anth_payload, "model": req_model}
 
+        bridge_session_key = f"seam_cc_{self._bridge_session_id}"
         resp_payload = anthropic_to_responses_request(
             anth_payload,
             default_model=self.creds.claude_model or "gpt-6.3-astra",
             default_effort=self.creds.claude_effort or "max",
+            session_key=bridge_session_key,
         )
         if self.dlp_guard:
             scrubbed, hits = redact_api_payload(resp_payload)
@@ -748,6 +753,7 @@ class SeamLoopbackProxy:
             "Content-Type": "application/json",
             "Accept-Encoding": "identity",
             "Accept": "text/event-stream" if resp_payload.get("stream") else "application/json",
+            "session_id": bridge_session_key,
         }
         if self.creds.api_key:
             headers["Authorization"] = f"Bearer {self.creds.api_key}"

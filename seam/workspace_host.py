@@ -30,14 +30,15 @@ from .config import (
 )
 from .handoff import (
     HandoffPacket,
+    NativeJsonlSummary,
+    build_closing_handoff_prompt,
     build_invisible_rollover_instructions,
-    build_second_turn_closing_prompt,
     build_visible_continuation_phrase,
     extract_or_synthesize_handoff,
     find_latest_native_jsonl,
     is_synthetic_user_preamble,
     list_native_jsonls,
-    parse_native_jsonl_entries,
+    parse_native_jsonl_summary,
     render_sanitized_transcript,
 )
 from .isolation import (
@@ -74,7 +75,7 @@ _CODEX_EFFORTS = ("medium", "high", "xhigh")
 _CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _GEMINI_EFFORTS = ("low", "medium", "high", "xhigh")
 _IDLE_SETTLE_SECS = 3.5
-_SECOND_TURN_WAIT_TIMEOUT = 45.0
+_CLOSING_HANDOFF_WAIT_TIMEOUT = 75.0
 _SESSIONS_CACHE_TTL = 10.0
 _MAX_CLI_PROMPT_CHARS = 1800
 
@@ -150,12 +151,17 @@ class WorkspaceSupervisor:
         self._last_jsonl_sync: float = 0.0
         self._consecutive_error_recoveries: int = 0
         self._hard_stop_triggered: bool = False
-        self._second_turn_sent: bool = False
+        self._second_turn_sent: bool = False  # True once closing AI <handoff_packet> turn has been dispatched
         self._second_turn_baseline_calls: int | None = None
         self._second_turn_sent_at: float = 0.0
         self._second_turn_saw_busy: bool = False
+        self._closing_handoff_reason: str = ""
+        self._closing_handoff_is_auto: bool = True
+        self._closing_interrupt_in_progress: bool = False
         self._rolling_lock = asyncio.Lock()
         self._last_handoff: HandoffPacket | None = None
+        self._last_jsonl_summary: NativeJsonlSummary | None = None
+        self._jsonl_cache_key: tuple[str, int, int] | None = None
         self._engine_home: Path | None = None
         self._bound_jsonl_path: Path | None = None
         self._pre_spawn_jsonls: set[str] = set()
@@ -387,6 +393,84 @@ class WorkspaceSupervisor:
             self.notice = f"上游 HTTP {status_code}"
             self._schedule_hud_push()
 
+    async def _dispatch_closing_handoff_turn(
+        self,
+        reason: str,
+        *,
+        is_auto: bool,
+        send_esc_first: bool = False,
+    ) -> None:
+        """Ask the closing Part AI to write a genuine `<handoff_packet>` + `<opening_line>` BEFORE rolling over.
+
+        Double benefit:
+        1. Next Part opens with the closing AI's own real engineering handoff (NEVER generic boilerplate).
+        2. If this Part previously had only 1 user turn, this closing turn naturally brings it to 2 turns!
+        """
+        if self.proxy is None or self.store is None:
+            return
+        t = self.proxy.telemetry
+        self._closing_interrupt_in_progress = True
+        try:
+            if send_esc_first:
+                self.notice = f"到达高水位({reason})，暂停工具并请本段 AI 写交接卡…"
+                await self._push_hud_state()
+                await self._send_cmd({"type": "send_pty_input", "text": "\x1b"})
+                # Wait cleanly until the in-flight call settles (up to 6s, min 1.8s)
+                start_w = time.monotonic()
+                await asyncio.sleep(1.8)
+                while (time.monotonic() - start_w) < 6.0 and t.in_flight > 0:
+                    await asyncio.sleep(0.3)
+                # If calls hit emergency ceiling while settling, skip extra turn and roll immediately
+                if (
+                    t.api_calls >= self.thresholds.no_extra_call_calls
+                    or t.last_input_tokens >= self.thresholds.no_extra_call_tokens
+                ):
+                    self._hard_stop_triggered = True
+                    self.stage = "rolling"
+                    await self._rollover_native_part(reason=reason, is_auto=is_auto, settle_delay=0.5)
+                    return
+
+            now = time.time()
+            self._second_turn_sent = True
+            self._second_turn_baseline_calls = t.api_calls
+            self._second_turn_sent_at = now
+            self._second_turn_saw_busy = False
+            self._closing_handoff_reason = reason
+            self._closing_handoff_is_auto = is_auto
+            self._part_auto_user_turns += 1
+            # Advance activity timestamp so the next 0.5s tick cannot mistake PTY as already settled
+            t.last_activity_ts = now
+
+            nudge = build_closing_handoff_prompt(reason, pinned_goal=self._active_pinned_goal())
+            is_two_turn_save = self.guard_two_turns and self.part_user_turns < 2
+            self.last_rollover_summary = {
+                "from_part": self.part_index,
+                "to_part": self.part_index,
+                "reason": (
+                    f"AI交接+2轮保底 ({reason})" if is_two_turn_save else f"请AI写交接卡 ({reason})"
+                ),
+                "visible_phrase": "正在等待本段 AI 从内存中亲写交接卡与下一段开场白…",
+                "goal": self._active_pinned_goal() or self.session_title,
+                "next_actions": "等待本段 AI 输出 <handoff_packet> 后自动无感切入下一段",
+                "raw_xml": "",
+                "redacted_rules": [],
+                "synthesized": False,
+            }
+            self.notice = (
+                "已请本段 AI 写交接卡（兼保底第2轮），写完即切段…"
+                if is_two_turn_save
+                else (
+                    "已请本段 AI 写交接卡（再点[立即换段]可跳过直切）…"
+                    if not is_auto
+                    else "已请本段 AI 写交接卡，写完即无感切段…"
+                )
+            )
+            self._persist_session_settings()
+            await self._send_cmd({"type": "submit_pty_prompt", "text": nudge})
+            await self._push_hud_state()
+        finally:
+            self._closing_interrupt_in_progress = False
+
     async def _hud_ticker(self) -> None:
         try:
             while True:
@@ -400,7 +484,7 @@ class WorkspaceSupervisor:
                 if self._last_deleted and now >= float(self._last_deleted.get("until") or 0):
                     self._last_deleted = None
 
-                # Live JSONL sync every 2s -> persists title, thread_id, and real user_turns!
+                # Live JSONL sync every 2s -> persists title, thread_id, and exact full-file user_turns!
                 if now - self._last_jsonl_sync >= 2.0:
                     self._last_jsonl_sync = now
                     self._sync_native_jsonl_metadata()
@@ -419,107 +503,125 @@ class WorkspaceSupervisor:
                     self._sync_native_jsonl_metadata()
                     self._persist_active_part(status="active")
 
-                if self.stage != "rolling" and self.auto_enabled and not self._rolling_lock.locked():
-                    # 1. Hard safety ceiling (93 calls / 235K): interrupt runaway loop safely via Esc then rollover!
-                    hit_hard = (
-                        t.api_calls >= self.thresholds.hard_calls
-                        or t.last_input_tokens >= self.thresholds.hard_tokens
-                    )
-                    if hit_hard and not self._hard_stop_triggered:
-                        self._hard_stop_triggered = True
-                        reason = (
-                            f"hard_calls={t.api_calls}/{self.thresholds.hard_calls}"
-                            if t.api_calls >= self.thresholds.hard_calls
-                            else f"hard_ctx={t.last_input_tokens // 1000}K/{self.thresholds.hard_tokens // 1000}K"
-                        )
-                        if self.auto_used < self.max_auto_rollovers:
-                            self.stage = "rolling"
-                            self.notice = f"达硬水位({reason})，安全收口并预热新段…"
-                            asyncio.create_task(
-                                self._rollover_native_part(
-                                    reason=reason,
-                                    is_auto=True,
-                                    send_esc_first=True,
-                                    settle_delay=2.0,
-                                )
-                            )
-                        else:
-                            self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
-
-                    # Track 2nd-turn closing guard progress so we NEVER kill the PTY 0.5s after sending it!
-                    if self._second_turn_sent:
-                        base_c = self._second_turn_baseline_calls if self._second_turn_baseline_calls is not None else 0
-                        if t.in_flight > 0 or t.api_calls > base_c:
-                            self._second_turn_saw_busy = True
-
-                    # 2. Soft watermark (85 calls / 215K): ONLY act after TRUE idle settle!
-                    hit_soft = (
-                        t.api_calls >= self.thresholds.soft_calls
-                        or t.last_input_tokens >= self.thresholds.soft_tokens
-                    )
+                if (
+                    self.stage != "rolling"
+                    and not self._rolling_lock.locked()
+                    and not self._closing_interrupt_in_progress
+                ):
                     truly_idle = (
                         t.in_flight == 0
                         and not t.last_response_has_tool_call
                         and t.last_activity_ts > 0
                         and (now - t.last_activity_ts) >= _IDLE_SETTLE_SECS
                     )
-                    if hit_soft and truly_idle:
-                        reason = (
-                            f"calls={t.api_calls}/{self.thresholds.soft_calls}"
-                            if t.api_calls >= self.thresholds.soft_calls
-                            else f"ctx={t.last_input_tokens // 1000}K/{self.thresholds.soft_tokens // 1000}K"
+                    hit_no_extra = (
+                        t.api_calls >= self.thresholds.no_extra_call_calls
+                        or t.last_input_tokens >= self.thresholds.no_extra_call_tokens
+                    )
+                    hit_hard = (
+                        t.api_calls >= self.thresholds.hard_calls
+                        or t.last_input_tokens >= self.thresholds.hard_tokens
+                    )
+                    hit_soft = (
+                        t.api_calls >= self.thresholds.soft_calls
+                        or t.last_input_tokens >= self.thresholds.soft_tokens
+                    )
+
+                    # Track closing AI handoff turn progress so we NEVER cut the PTY before it responds!
+                    if self._second_turn_sent:
+                        base_c = (
+                            self._second_turn_baseline_calls
+                            if self._second_turn_baseline_calls is not None
+                            else 0
                         )
-                        # Pirten user_turns >= 2 guarantee: if Part only had 1 user turn, send a natural
-                        # closing/handoff 2nd user turn INSIDE this Part FIRST and WAIT for it to run & settle!
-                        if (
-                            self.guard_two_turns
-                            and self.part_user_turns < 2
-                            and not self._second_turn_sent
-                            and t.api_calls < self.thresholds.hard_calls
-                        ):
-                            self._second_turn_sent = True
-                            self._second_turn_baseline_calls = t.api_calls
-                            self._second_turn_sent_at = now
-                            self._second_turn_saw_busy = False
-                            self._part_auto_user_turns += 1
-                            # Advance activity ts so next 0.5s tick cannot treat PTY as immediately settled
-                            t.last_activity_ts = now
-                            nudge = build_second_turn_closing_prompt(
-                                reason, pinned_goal=self._active_pinned_goal()
-                            )
-                            self.last_rollover_summary = {
-                                "from_part": self.part_index,
-                                "to_part": self.part_index,
-                                "reason": f"第2轮收口保底 ({reason})",
-                                "visible_phrase": nudge,
-                                "goal": self._active_pinned_goal() or self.session_title,
-                                "next_actions": "等待本段 AI 输出交接卡后无感切入下一段",
-                                "raw_xml": "",
-                                "redacted_rules": [],
-                            }
-                            self.notice = "已补发第2轮收口保底，待 AI 写完交接卡即切段"
-                            self._persist_session_settings()
-                            await self._send_cmd({"type": "submit_pty_prompt", "text": nudge})
-                        else:
-                            # If 2nd turn was just dispatched, hold rollover until it actually runs & settles (or timeout)
-                            second_turn_pending = False
-                            if self._second_turn_sent:
-                                base_c = (
-                                    self._second_turn_baseline_calls
-                                    if self._second_turn_baseline_calls is not None
-                                    else 0
-                                )
-                                completed = self._second_turn_saw_busy and t.api_calls > base_c
-                                timed_out = (now - self._second_turn_sent_at) >= _SECOND_TURN_WAIT_TIMEOUT
-                                if not completed and not timed_out:
-                                    second_turn_pending = True
-                            if second_turn_pending:
-                                pass
-                            elif self.auto_used < self.max_auto_rollovers:
+                        if t.in_flight > 0 or t.api_calls > base_c:
+                            self._second_turn_saw_busy = True
+
+                        completed = self._second_turn_saw_busy and t.api_calls > base_c and truly_idle
+                        timed_out = (now - self._second_turn_sent_at) >= _CLOSING_HANDOFF_WAIT_TIMEOUT
+                        emergency_now = hit_no_extra and not self._hard_stop_triggered
+                        if completed or timed_out or emergency_now:
+                            if emergency_now:
+                                self._hard_stop_triggered = True
+                            is_auto_roll = self._closing_handoff_is_auto
+                            roll_reason = self._closing_handoff_reason or f"calls={t.api_calls}/{self.thresholds.soft_calls}"
+                            if (not is_auto_roll) or (self.auto_used < self.max_auto_rollovers):
                                 self.stage = "rolling"
-                                asyncio.create_task(self._rollover_native_part(reason=reason, is_auto=True))
+                                asyncio.create_task(
+                                    self._rollover_native_part(
+                                        reason=roll_reason,
+                                        is_auto=is_auto_roll,
+                                        send_esc_first=emergency_now,
+                                        settle_delay=1.5 if emergency_now else 0.0,
+                                    )
+                                )
                             else:
                                 self.notice = f"已达连续续接上限({self.max_auto_rollovers})，请点 [立即换段]"
+
+                    elif self.auto_enabled:
+                        # 1. Emergency no-extra-call ceiling (97 calls / 243K): cannot send extra turn -> Esc + rich JSONL fallback!
+                        if hit_no_extra and not self._hard_stop_triggered:
+                            self._hard_stop_triggered = True
+                            reason = (
+                                f"emergency_calls={t.api_calls}/{self.thresholds.no_extra_call_calls}"
+                                if t.api_calls >= self.thresholds.no_extra_call_calls
+                                else f"emergency_ctx={t.last_input_tokens // 1000}K/{self.thresholds.no_extra_call_tokens // 1000}K"
+                            )
+                            if self.auto_used < self.max_auto_rollovers:
+                                self.stage = "rolling"
+                                self.notice = f"达极限水位({reason})，紧急收口并预热新段…"
+                                asyncio.create_task(
+                                    self._rollover_native_part(
+                                        reason=reason,
+                                        is_auto=True,
+                                        send_esc_first=True,
+                                        settle_delay=1.5,
+                                    )
+                                )
+                            else:
+                                self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
+
+                        # 2. Runaway busy agent hitting hard watermark (93 calls / 235K):
+                        #    pause cleanly via Esc and STILL ask the closing AI for a real <handoff_packet> (and 2nd turn)!
+                        elif hit_hard:
+                            reason = (
+                                f"hard_calls={t.api_calls}/{self.thresholds.hard_calls}"
+                                if t.api_calls >= self.thresholds.hard_calls
+                                else f"hard_ctx={t.last_input_tokens // 1000}K/{self.thresholds.hard_tokens // 1000}K"
+                            )
+                            if self.auto_used < self.max_auto_rollovers:
+                                self._closing_interrupt_in_progress = True
+                                asyncio.create_task(
+                                    self._dispatch_closing_handoff_turn(
+                                        reason, is_auto=True, send_esc_first=True
+                                    )
+                                )
+                            else:
+                                self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
+
+                        # 3. Normal soft watermark (85 calls / 215K) & truly idle:
+                        #    ALWAYS ask closing AI to write a genuine <handoff_packet> + <opening_line> before rollover!
+                        elif hit_soft and truly_idle:
+                            reason = (
+                                f"calls={t.api_calls}/{self.thresholds.soft_calls}"
+                                if t.api_calls >= self.thresholds.soft_calls
+                                else f"ctx={t.last_input_tokens // 1000}K/{self.thresholds.soft_tokens // 1000}K"
+                            )
+                            if self.auto_used >= self.max_auto_rollovers:
+                                self.notice = f"已达连续续接上限({self.max_auto_rollovers})，请点 [立即换段]"
+                            else:
+                                self._sync_native_jsonl_metadata()
+                                already_has_card = bool(
+                                    self._last_jsonl_summary and self._last_jsonl_summary.has_handoff_packet
+                                )
+                                needs_two_turns = self.guard_two_turns and self.part_user_turns < 2
+                                if already_has_card and not needs_two_turns:
+                                    self.stage = "rolling"
+                                    asyncio.create_task(self._rollover_native_part(reason=reason, is_auto=True))
+                                else:
+                                    await self._dispatch_closing_handoff_turn(
+                                        reason, is_auto=True, send_esc_first=False
+                                    )
 
                 await self._push_hud_state()
         except asyncio.CancelledError:
@@ -804,9 +906,14 @@ class WorkspaceSupervisor:
         self._second_turn_sent = False
         self._second_turn_baseline_calls = None
         self._second_turn_saw_busy = False
+        self._closing_handoff_reason = ""
+        self._closing_handoff_is_auto = True
+        self._closing_interrupt_in_progress = False
         self.stage = "idle"
         self.notice = "当前在系统目录，建议切到项目目录运行" if _is_system_dir(self.cwd) else ""
         self._last_handoff = None
+        self._last_jsonl_summary = None
+        self._jsonl_cache_key = None
         self._engine_home = self.seam_home / f"{engine}_home"
         self.proxy.reset_part_telemetry()
         if engine == "gemini":
@@ -823,7 +930,33 @@ class WorkspaceSupervisor:
         if name == "new_part":
             self.auto_used = 0
             self._consecutive_error_recoveries = 0
-            await self._rollover_native_part(reason="manual", is_auto=False)
+            if self._second_turn_sent:
+                # Second click while waiting for closing AI -> skip waiting & roll over immediately!
+                await self._rollover_native_part(reason="manual", is_auto=False)
+                return
+            self._sync_native_jsonl_metadata()
+            t = self.proxy.telemetry if self.proxy else None
+            already_has_card = bool(self._last_jsonl_summary and self._last_jsonl_summary.has_handoff_packet)
+            needs_two_turns = self.guard_two_turns and self.part_user_turns < 2
+            can_ask_closing_ai = (
+                t is not None
+                and t.api_calls > 0
+                and not t.last_limit_reason
+                and t.api_calls < self.thresholds.no_extra_call_calls
+                and t.last_input_tokens < self.thresholds.no_extra_call_tokens
+                and not (already_has_card and not needs_two_turns)
+            )
+            if can_ask_closing_ai and not self._closing_interrupt_in_progress:
+                self._closing_interrupt_in_progress = True
+                asyncio.create_task(
+                    self._dispatch_closing_handoff_turn(
+                        "manual",
+                        is_auto=False,
+                        send_esc_first=(self.stage == "running"),
+                    )
+                )
+            else:
+                await self._rollover_native_part(reason="manual", is_auto=False)
         elif name == "new_session":
             await self._launch_engine_workspace(self.engine, resume_session_id=None)
             await self._send_cmd({"type": "toast", "text": f"已开启全新隔离 {self.engine.upper()} 会话"})
@@ -1088,6 +1221,11 @@ class WorkspaceSupervisor:
         self._second_turn_sent = False
         self._second_turn_baseline_calls = None
         self._second_turn_saw_busy = False
+        self._closing_handoff_reason = ""
+        self._closing_handoff_is_auto = True
+        self._closing_interrupt_in_progress = False
+        self._last_jsonl_summary = None
+        self._jsonl_cache_key = None
         self.part_user_turns = 0
         self._part_auto_user_turns = 0
         self.notice = ""
@@ -1205,6 +1343,11 @@ class WorkspaceSupervisor:
         self._second_turn_sent = False
         self._second_turn_baseline_calls = None
         self._second_turn_saw_busy = False
+        self._closing_handoff_reason = ""
+        self._closing_handoff_is_auto = True
+        self._closing_interrupt_in_progress = False
+        self._last_jsonl_summary = None
+        self._jsonl_cache_key = None
         self._launched_model = self.session_model
         self._launched_effort = self.session_effort
         self._sidebar_model_override = False
@@ -1264,6 +1407,7 @@ class WorkspaceSupervisor:
             if obs_tid and obs_tid != self.native_thread_id:
                 self.native_thread_id = obs_tid
                 self._bound_jsonl_path = None
+                self._jsonl_cache_key = None
             elif (
                 not self.native_thread_id
                 and self.proxy.telemetry.api_calls == 0
@@ -1282,12 +1426,26 @@ class WorkspaceSupervisor:
             )
             if jpath is not None:
                 self._bound_jsonl_path = jpath
+                self._jsonl_cache_key = None
         if jpath is None:
             return self.native_thread_id or None, []
-        sid, entries = parse_native_jsonl_entries(self.engine, jpath)
-        if sid and not self.native_thread_id:
-            self.native_thread_id = sid
-        user_count = sum(1 for e in entries if e.get("role") == "user" and (e.get("text") or "").strip())
+
+        # Fast mtime/size cache so full-file scanning costs ~0ms when JSONL hasn't changed
+        try:
+            st = jpath.stat()
+            cache_key = (str(jpath), st.st_mtime_ns, st.st_size)
+        except OSError:
+            cache_key = None
+        if cache_key and cache_key == self._jsonl_cache_key and self._last_jsonl_summary is not None:
+            summary = self._last_jsonl_summary
+        else:
+            summary = parse_native_jsonl_summary(self.engine, jpath)
+            self._last_jsonl_summary = summary
+            self._jsonl_cache_key = cache_key
+
+        if summary.session_id and not self.native_thread_id:
+            self.native_thread_id = summary.session_id
+        user_count = summary.total_user_turns
         if user_count > self.part_user_turns:
             self.part_user_turns = user_count
             # Real human prompt resets consecutive auto-rollover counter & error circuit breaker!
@@ -1300,12 +1458,10 @@ class WorkspaceSupervisor:
         if self.store is not None and (
             self.session_title in ("", "新会话") or is_synthetic_user_preamble(self.session_title)
         ):
-            for e in entries:
-                if e.get("role") == "user" and e.get("text") and not is_synthetic_user_preamble(e["text"]):
-                    self.session_title = self.store.set_title(e["text"], only_if_default=False)
-                    self._invalidate_sessions_cache()
-                    break
-        return sid or self.native_thread_id or None, entries
+            if summary.first_user_prompt and not is_synthetic_user_preamble(summary.first_user_prompt):
+                self.session_title = self.store.set_title(summary.first_user_prompt, only_if_default=False)
+                self._invalidate_sessions_cache()
+        return summary.session_id or self.native_thread_id or None, summary.entries
 
     async def _rollover_native_part(
         self,
@@ -1328,15 +1484,19 @@ class WorkspaceSupervisor:
             if settle_delay > 0:
                 await asyncio.sleep(settle_delay)
 
+            # Force fresh full-file JSONL parse so we capture the closing AI's very last <handoff_packet>!
+            self._jsonl_cache_key = None
             sid, entries = self._sync_native_jsonl_metadata()
+            summary = self._last_jsonl_summary
             tpath: str | None = None
-            last_user = ""
-            last_asst = ""
-            for e in entries:
-                if e.get("role") == "user":
-                    last_user = e.get("text", "")
-                elif e.get("role") == "assistant":
-                    last_asst = e.get("text", "")
+            first_user = summary.first_user_prompt if summary else ""
+            if not first_user and self.session_title not in ("", "新会话"):
+                first_user = self.session_title
+            last_user = summary.last_user_prompt if summary else ""
+            last_asst = summary.last_assistant_text if summary else ""
+            mined_cmds = summary.recent_commands if summary else []
+            mined_files = summary.touched_files if summary else []
+
             if entries:
                 md, _ = render_sanitized_transcript(
                     part_index=old_part,
@@ -1353,9 +1513,11 @@ class WorkspaceSupervisor:
                 reason=reason,
                 agent_text=last_asst,
                 cwd=self.store.cwd,
-                commands=[],
+                commands=mined_cmds,
                 file_changes=[],
                 last_user_prompt=last_user,
+                first_user_prompt=first_user,
+                touched_files=mined_files,
                 transcript_path=tpath,
                 previous_handoff=self._last_handoff,
             )
@@ -1368,9 +1530,15 @@ class WorkspaceSupervisor:
             self.part_index = old_part + 1
             self.native_thread_id = ""
             self._bound_jsonl_path = None
+            self._last_jsonl_summary = None
+            self._jsonl_cache_key = None
+            self._second_turn_sent = False
+            self._second_turn_baseline_calls = None
+            self._second_turn_saw_busy = False
+            self._hard_stop_triggered = False
             self.proxy.reset_part_telemetry()
 
-            # Build clean 1-sentence visible continuation phrase; full XML rides invisibly in developer_instructions!
+            # Use the closing AI's genuine `<opening_line>` directly; full XML rides invisibly in developer_instructions!
             visible_phrase = build_visible_continuation_phrase(
                 pkt, pinned_goal=self._active_pinned_goal()
             )
@@ -1383,11 +1551,16 @@ class WorkspaceSupervisor:
                 "next_actions": pkt.next_actions,
                 "raw_xml": pkt.raw_xml,
                 "redacted_rules": pkt.redacted_rules,
+                "synthesized": pkt.synthesized,
             }
             self._persist_session_settings()
 
             self.stage = "idle"
-            self.notice = f"已无感切入 Part {self.part_index}"
+            self.notice = (
+                f"已无感切入 Part {self.part_index}（AI亲写交接）"
+                if not pkt.synthesized
+                else f"已切入 Part {self.part_index}（兜底轨迹提取）"
+            )
             await self._spawn_native_pty(
                 cwd=self.store.cwd,
                 resume_native_id=None,

@@ -512,6 +512,7 @@ class SessionStore:
                 "redacted_rules": packet.redacted_rules,
                 "synthesized": packet.synthesized,
                 "transcript_path": packet.transcript_path,
+                "opening_line": packet.opening_line,
             },
         )
         _atomic_write_text(self.root / "handoffs" / f"part-{packet.part_index:03d}.md", packet.to_markdown())
@@ -523,7 +524,8 @@ class SessionStore:
             return None
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-            return HandoffPacket(**d)
+            allowed = set(HandoffPacket.__dataclass_fields__.keys())
+            return HandoffPacket(**{k: v for k, v in d.items() if k in allowed})
         except Exception:
             return None
 
@@ -536,7 +538,8 @@ class SessionStore:
             return None
         try:
             d = json.loads(files[-1].read_text(encoding="utf-8"))
-            return HandoffPacket(**d)
+            allowed = set(HandoffPacket.__dataclass_fields__.keys())
+            return HandoffPacket(**{k: v for k, v in d.items() if k in allowed})
         except Exception:
             return None
 

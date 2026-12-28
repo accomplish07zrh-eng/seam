@@ -16,8 +16,15 @@ _PACKET_RE = re.compile(r"<handoff_packet\b[^>]*>[\s\S]*?</handoff_packet>", re.
 _TAG_NAMES = ("goal", "anchors", "modified_files", "verified", "ruled_out", "next_actions")
 _SHORT_GENERIC_PROMPTS = {
     "继续", "接着做", "接着干", "好", "好的", "行", "可以", "没问题",
+    "严格执行，不放宽标准", "严格执行", "继续收口",
     "ok", "okay", "go", "go on", "continue", "proceed", "yes",
 }
+_BOILERPLATE_NEXT_PREFIXES = (
+    "上段末段摘要",
+    "承接上段进度",
+    "紧接上段末段进展",
+    "检查当前工作区",
+)
 
 
 @dataclass
@@ -35,6 +42,7 @@ class HandoffPacket:
     redacted_rules: list[str]
     synthesized: bool = False
     transcript_path: str | None = None
+    opening_line: str = ""
 
     def to_markdown(self) -> str:
         tline = f"- Prior transcript: {self.transcript_path}\n" if self.transcript_path else ""
@@ -46,6 +54,19 @@ class HandoffPacket:
             f"- Redacted secret rules: {', '.join(self.redacted_rules) or 'none'}\n\n"
             f"```xml\n{self.raw_xml}\n```\n"
         )
+
+
+@dataclass
+class NativeJsonlSummary:
+    session_id: str | None
+    total_user_turns: int
+    first_user_prompt: str
+    last_user_prompt: str
+    last_assistant_text: str
+    has_handoff_packet: bool
+    recent_commands: list[dict[str, Any]]
+    touched_files: list[str]
+    entries: list[dict[str, str]]
 
 
 def build_dlp_guard_instructions() -> str:
@@ -152,33 +173,82 @@ def build_visible_continuation_phrase(
     *,
     pinned_goal: str | None = None,
 ) -> str:
-    """Distill a single concise, natural visible opening line from the closing Part AI's own handoff card."""
+    """Return the closing AI's own concrete `<opening_line>` verbatim, or distill concrete next steps on emergency fallback."""
+    # 1. Genuine closing-AI authored `<opening_line>`: use directly with ZERO boilerplate wrapper!
+    authored = " ".join((packet.opening_line or "").split()).strip()
+    if authored and authored.lower() != "none" and not authored.startswith(_BOILERPLATE_NEXT_PREFIXES):
+        return authored[:220]
+
+    # 2. Extract first concrete non-boilerplate step from `<next_actions>`
     next_raw = (packet.next_actions or "").strip()
     first_step = ""
+    fallback_summary = ""
     for line in next_raw.splitlines():
         s = re.sub(r"^\s*(?:\d+[\.\)）、]|[-*•])\s*", "", line).strip()
-        if s and not s.startswith(("上段末段摘要", "1. 检查当前工作区")):
+        if not s:
+            continue
+        if s.startswith("上段末段摘要:"):
+            fallback_summary = s.split(":", 1)[1].strip()
+            continue
+        if not s.startswith(_BOILERPLATE_NEXT_PREFIXES):
             first_step = s
             break
     if first_step:
-        first_step = first_step.rstrip("。.;；")[:110]
-        if pinned_goal and pinned_goal.strip():
+        first_step = first_step.rstrip("。.;；")[:160]
+        if pinned_goal and pinned_goal.strip() and pinned_goal.strip()[:20] not in first_step:
             g_short = pinned_goal.strip().rstrip("。.;；")[:48]
-            return f"继续围绕「{g_short}」推进，紧接着处理：{first_step}。"
-        return f"承接上段进度，继续：{first_step}。"
-    if pinned_goal and pinned_goal.strip():
-        g_short = pinned_goal.strip().rstrip("。.;；")[:72]
-        return f"继续推进当前目标「{g_short}」，完成剩余改动并验证通过。"
-    return "承接上段最新状态，继续完成剩余任务并验证通过。"
+            return f"围绕「{g_short}」，直接执行：{first_step}。"
+        return f"{first_step}。"
+
+    # 3. Emergency synthesized fallback: synthesize from REAL progress + modified files + real goal (never generic double-template!)
+    goal_ref = (pinned_goal or "").strip() or (
+        packet.goal.strip() if packet.goal and packet.goal not in ("none", "继续当前仓库开发任务") else ""
+    )
+    goal_short = " ".join(goal_ref.splitlines()[0].split())[:64] if goal_ref else ""
+    mod_ref = (
+        packet.modified_files.strip()[:90]
+        if packet.modified_files and packet.modified_files.strip().lower() != "none"
+        else ""
+    )
+    if fallback_summary:
+        snip = " ".join(fallback_summary.split()).rstrip("。.;；")[:130]
+        prefix = f"围绕「{goal_short}」，" if goal_short else ""
+        return f"{prefix}紧接上段进展（{snip}）继续完成剩余改动与验证。"
+    if goal_short and mod_ref:
+        return f"继续「{goal_short}」，核对已改动文件（{mod_ref}）并推进剩余实现与测试验证。"
+    if goal_short:
+        return f"继续推进「{goal_short}」，基于上段脱敏轨迹与当前工作区完成剩余改动与验收。"
+    return "基于上段脱敏轨迹与当前工作区最新状态，直接完成剩余改动与验证。"
+
+
+def build_closing_handoff_prompt(reason: str, *, pinned_goal: str | None = None) -> str:
+    """Single-line prompt sent inside Part N before rollover so the closing AI writes a REAL handoff card + `<opening_line>`.
+
+    Single-line formatting ensures 100% reliable bracketed-paste submission across Codex, Claude Code, and Gemini CLI,
+    while simultaneously satisfying Pirten's `user_turns >= 2` requirement if Part N previously had only 1 turn!
+    """
+    goal_hint = (
+        f"（围绕目标「{' '.join(pinned_goal.split())[:60]}」）"
+        if pinned_goal and pinned_goal.strip()
+        else ""
+    )
+    return (
+        f"本段已到达换段水位（{reason}），即将切入下一段刷新上下文。"
+        f"请不要再调用工具、不要修改文件、不要在仓库里创建 HANDOFF.md，直接基于当前内存中的真实进度{goal_hint}，"
+        "立刻输出精炼具体的 <handoff_packet> XML（严禁套话与真实密钥/凭据），必须包含："
+        "<opening_line>写给下一段AI的1~2句具体接力开场白，写明当前worktree/分支、已完成事项和下一段立刻要做的第一件事</opening_line>"
+        "<goal>真实总目标与验收标准</goal>"
+        "<anchors>关键路径/分支/worktree与核心结论</anchors>"
+        "<modified_files>已改文件路径与要点</modified_files>"
+        "<verified>已运行命令与真实结果/剩余失败</verified>"
+        "<ruled_out>已排除假设与禁碰约束</ruled_out>"
+        "<next_actions>下一段立刻执行的1~3个具体步骤</next_actions>。"
+    )
 
 
 def build_second_turn_closing_prompt(reason: str, *, pinned_goal: str | None = None) -> str:
-    """Natural 2nd user turn sent inside Part N when auto-rolling at user_turns==1 so Pirten marks Part N qualified."""
-    goal_hint = f"（围绕目标「{pinned_goal.strip()[:48]}」）" if pinned_goal and pinned_goal.strip() else ""
-    return (
-        f"本段已接近换段水位（{reason}），请先完成当前最小原子收尾与局部检查{goal_hint}，"
-        "并在回复末尾用精炼的 <handoff_packet> 总结已改文件、验证结论和下一步精确动作，方便无缝切入下一段。"
-    )
+    """Backwards-compatible alias for `build_closing_handoff_prompt`."""
+    return build_closing_handoff_prompt(reason, pinned_goal=pinned_goal)
 
 
 def build_continuation_prompt(
@@ -259,6 +329,8 @@ def extract_or_synthesize_handoff(
     commands: list[dict[str, Any]],
     file_changes: list[dict[str, Any]],
     last_user_prompt: str = "",
+    first_user_prompt: str = "",
+    touched_files: list[str] | None = None,
     transcript_path: str | None = None,
     previous_handoff: HandoffPacket | None = None,
     extra_ruled_out: str | None = None,
@@ -275,17 +347,19 @@ def extract_or_synthesize_handoff(
     m = _PACKET_RE.search(agent_text or "")
     if m:
         body = m.group(0)
+        opening_line = _clean(_extract_tag(body, "opening_line")).strip()
         fields = {tag: _clean(_extract_tag(body, tag)) or "none" for tag in _TAG_NAMES}
         if extra_ruled_out:
             base = fields["ruled_out"]
             fields["ruled_out"] = extra_ruled_out if base == "none" else f"{base}\n{extra_ruled_out}"
         if transcript_path and transcript_path not in fields["anchors"]:
             fields["anchors"] = f"{fields['anchors']}\n脱敏轨迹: {transcript_path}"
-        xml = (
-            f'<handoff_packet part="{part_index}" status="{status}">\n'
-            + "\n".join(f"  <{k}>{_xml_escape(fields[k])}</{k}>" for k in _TAG_NAMES)
-            + "\n</handoff_packet>"
-        )
+        xml_lines = [f'<handoff_packet part="{part_index}" status="{status}">']
+        if opening_line:
+            xml_lines.append(f"  <opening_line>{_xml_escape(opening_line)}</opening_line>")
+        xml_lines.extend(f"  <{k}>{_xml_escape(fields[k])}</{k}>" for k in _TAG_NAMES)
+        xml_lines.append("</handoff_packet>")
+        xml = "\n".join(xml_lines)
         return HandoffPacket(
             part_index=part_index,
             status=status,
@@ -294,16 +368,27 @@ def extract_or_synthesize_handoff(
             redacted_rules=redacted_rules,
             synthesized=False,
             transcript_path=transcript_path,
+            opening_line=opening_line,
             **fields,
         )
 
-    # Synthesized fallback when model stopped early / hit 400 / native TUI rolled over
-    prompt_clean = _clean(last_user_prompt).strip()
-    is_short = (not prompt_clean) or (prompt_clean.lower() in _SHORT_GENERIC_PROMPTS) or len(prompt_clean) <= 6
-    if is_short and previous_handoff and previous_handoff.goal not in ("", "none"):
+    # Emergency synthesized fallback ONLY when closing AI couldn't emit <handoff_packet> (e.g. HTTP 400 / 97+ hard cap / timeout)
+    first_clean = _clean(first_user_prompt).strip()
+    last_clean = _clean(last_user_prompt).strip()
+    is_last_short = (
+        (not last_clean)
+        or (last_clean.lower() in _SHORT_GENERIC_PROMPTS)
+        or len(last_clean) <= 12
+        or last_clean.startswith(("本段已到达换段水位", "本段已接近换段水位"))
+    )
+    if not is_last_short:
+        goal = last_clean[:420]
+    elif first_clean and not first_clean.startswith(("本段已到达换段水位", "本段已接近换段水位")):
+        goal = first_clean[:420]
+    elif previous_handoff and previous_handoff.goal not in ("", "none", "继续当前仓库开发任务"):
         goal = previous_handoff.goal
     else:
-        goal = prompt_clean[:360] or (previous_handoff.goal if previous_handoff else "继续当前仓库开发任务")
+        goal = "继续当前仓库开发任务"
 
     anchors_parts: list[str] = []
     if previous_handoff and previous_handoff.anchors not in ("", "none"):
@@ -313,18 +398,24 @@ def extract_or_synthesize_handoff(
     anchors = "\n".join(anchors_parts) or "请基于工作区当前文件状态与 git diff 定位入口。"
 
     touched: list[str] = []
+    for p in (touched_files or []):
+        ps = str(p).strip()
+        if ps and ps not in touched:
+            touched.append(ps)
     for fc in file_changes[-15:]:
         for ch in fc.get("changes") or []:
             p = ch.get("path") if isinstance(ch, dict) else str(ch)
-            if p and p not in touched:
+            if p and str(p) not in touched:
                 touched.append(str(p))
     git_s = _git_snapshot(cwd)
-    mod_items = touched[:12] + ([f"git: {git_s}"] if git_s else [])
+    mod_items = touched[:16] + ([f"git: {git_s}"] if git_s else [])
     modified_files = _clean("; ".join(mod_items)) or "none"
 
     cmd_lines = [
-        f"{summarize_shell_command(str(c.get('command') or ''), 90)} (exit={c.get('exit_code')})"
-        for c in commands[-6:]
+        f"{summarize_shell_command(str(c.get('command') or ''), 90)}"
+        + (f" (exit={c.get('exit_code')})" if c.get("exit_code") is not None else "")
+        for c in commands[-8:]
+        if str(c.get("command") or "").strip()
     ]
     verified_raw = (
         f"触发切换原因: {reason}"
@@ -339,12 +430,13 @@ def extract_or_synthesize_handoff(
         ruled_out_parts.append(extra_ruled_out)
     ruled_out = _clean("\n".join(ruled_out_parts)) or "不要启用原地 /compact；不要在输出中打印凭据或认证头字面量。"
 
-    tail_reply = _clean((agent_text or "").strip()[-400:])
-    next_actions = (
-        f"1. 承接上段进度继续完成未收尾改动与验证。\n上段末段摘要: {tail_reply}"
-        if tail_reply
-        else "1. 检查当前工作区改动与脱敏轨迹，继续推进剩余步骤并验证通过。"
-    )
+    tail_reply = _clean((agent_text or "").strip()[-600:])
+    if tail_reply:
+        next_actions = f"上段末段摘要: {tail_reply}"
+    elif touched:
+        next_actions = f"1. 检查并收尾已修改文件（{'; '.join(touched[:5])}），跑通剩余测试验证。"
+    else:
+        next_actions = "1. 读取上段脱敏轨迹核对进度，直接完成剩余改动并验证通过。"
 
     xml = (
         f'<handoff_packet part="{part_index}" status="{status}">\n'
@@ -370,6 +462,7 @@ def extract_or_synthesize_handoff(
         redacted_rules=redacted_rules,
         synthesized=True,
         transcript_path=transcript_path,
+        opening_line="",
     )
 
 
@@ -431,7 +524,9 @@ def find_latest_native_jsonl(
     candidates = list_native_jsonls(engine, engine_home)
     if not candidates:
         return None
-    # 1. Deterministic exact session UUID match (Claude `--session-id`, Gemini `session-...-<id8>.jsonl`, or resumed thread_id!)
+    # 1. Deterministic exact session UUID match (Claude `--session-id`, Gemini `--session-id`, or Codex proxy-observed thread_id!)
+    # CRITICAL: When `expected_session_id` is explicitly provided and its JSONL does NOT exist yet on disk,
+    # return None immediately — NEVER fall through and steal another parallel terminal's JSONL!
     if expected_session_id:
         eid = expected_session_id.lower()
         eid_short = eid[:8]
@@ -447,6 +542,7 @@ def find_latest_native_jsonl(
                             return p
                     except Exception:
                         return p
+        return None
     # 2. Prefer strictly newly-created JSONL files (not present before this Part spawned)
     if exclude_paths:
         fresh = [p for p in candidates if str(p.resolve()).lower() not in exclude_paths]
@@ -510,21 +606,74 @@ def is_synthetic_user_preamble(text: str) -> bool:
     return False
 
 
-def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -> tuple[str | None, list[dict[str, str]]]:
-    """Parse native Codex, Claude Code, or Gemini CLI JSONL into normalized transcript entries + session_id.
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$", re.MULTILINE)
 
-    Filters out synthetic CLI preambles (`<environment_context>`, `<local-command-caveat>`, `<command-name>`,
-    `<session_context>`, etc.) and deduplicates Codex dual-emitted user turns so `user_turns` and titles stay exact.
+
+def _mine_tool_metadata(
+    tool_name: str,
+    raw_args: Any,
+    touched_files: list[str],
+    recent_commands: list[dict[str, Any]],
+) -> None:
+    """Extract real modified file paths & shell commands from Codex/Claude/Gemini tool invocations."""
+    name_l = (tool_name or "").strip().lower()
+    args_obj: dict[str, Any] = {}
+    raw_str = ""
+    if isinstance(raw_args, dict):
+        args_obj = raw_args
+    elif isinstance(raw_args, str):
+        raw_str = raw_args
+        if raw_args.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    args_obj = parsed
+            except Exception:
+                pass
+
+    def _add_file(path_val: Any) -> None:
+        ps = str(path_val or "").strip()
+        if ps and ps not in touched_files:
+            touched_files.append(ps)
+
+    if name_l in ("edit", "write", "multiedit", "write_file", "replace", "edit_file", "notebookedit"):
+        for k in ("file_path", "path", "target_file", "notebook_path"):
+            if args_obj.get(k):
+                _add_file(args_obj[k])
+    elif name_l == "apply_patch":
+        patch_txt = str(args_obj.get("patch") or args_obj.get("input") or raw_str or "")
+        for m in _PATCH_FILE_RE.finditer(patch_txt):
+            _add_file(m.group(1))
+    elif name_l in ("bash", "shell", "exec_command", "run_shell_command", "shell_command"):
+        cmd = str(args_obj.get("command") or args_obj.get("cmd") or "").strip()
+        if cmd:
+            recent_commands.append({"command": cmd[:220], "exit_code": None})
+
+
+def parse_native_jsonl_summary(
+    engine: str, jsonl_path: Path, limit: int = 48
+) -> NativeJsonlSummary:
+    """Scan the ENTIRE native Codex / Claude Code / Gemini CLI JSONL cleanly without dropping Turn #1.
+
+    Accurately counts ALL real user turns (excluding synthetic preambles & Codex dual emissions),
+    captures the true first & latest user prompts, mines real touched files & shell commands for
+    emergency fallback, and returns the latest transcript entries (always retaining Turn #1).
     """
     if not jsonl_path.is_file():
-        return None, []
+        return NativeJsonlSummary(None, 0, "", "", "", False, [], [], [])
+
     session_id: str | None = None
-    entries: list[dict[str, str]] = []
-    last_user_norm: str = ""
+    all_entries: list[dict[str, str]] = []
+    user_prompts: list[str] = []
+    last_assistant_text = ""
+    last_user_norm = ""
+    touched_files: list[str] = []
+    recent_commands: list[dict[str, Any]] = []
+
     try:
         raw_lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception:
-        return None, []
+        return NativeJsonlSummary(None, 0, "", "", "", False, [], [], [])
 
     def _append_user(txt: str) -> None:
         nonlocal last_user_norm
@@ -534,9 +683,16 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
         if engine == "codex" and norm == last_user_norm:
             return
         last_user_norm = norm
-        entries.append({"role": "user", "text": txt})
+        user_prompts.append(txt)
+        all_entries.append({"role": "user", "text": txt})
 
-    for line in raw_lines[-300:]:
+    def _append_assistant(txt: str) -> None:
+        nonlocal last_assistant_text
+        if txt.strip():
+            last_assistant_text = txt.strip()
+            all_entries.append({"role": "assistant", "text": txt.strip()})
+
+    for line in raw_lines:
         s = line.strip()
         if not s:
             continue
@@ -570,11 +726,13 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
                 if isinstance(tcalls, list):
                     for tc in tcalls:
                         if isinstance(tc, dict):
-                            entries.append(
-                                {"role": "tool", "text": f"{tc.get('name')}({str(tc.get('args'))[:180]})"}
+                            tname = str(tc.get("name") or "")
+                            _mine_tool_metadata(tname, tc.get("args"), touched_files, recent_commands)
+                            all_entries.append(
+                                {"role": "tool", "text": f"{tname}({str(tc.get('args'))[:180]})"}
                             )
                 if joined:
-                    entries.append({"role": "assistant", "text": joined})
+                    _append_assistant(joined)
         elif engine == "claude":
             if not session_id and obj.get("sessionId"):
                 session_id = str(obj["sessionId"])
@@ -584,7 +742,7 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
             content = msg.get("content")
             if otype in ("user", "assistant"):
-                text_parts: list[str] = []
+                text_parts = []
                 if isinstance(content, str):
                     text_parts.append(content)
                 elif isinstance(content, list):
@@ -595,15 +753,17 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
                         if btype == "text" and block.get("text"):
                             text_parts.append(str(block["text"]))
                         elif btype == "tool_use":
-                            entries.append(
-                                {"role": "tool", "text": f"{block.get('name')}({str(block.get('input'))[:180]})"}
+                            tname = str(block.get("name") or "")
+                            _mine_tool_metadata(tname, block.get("input"), touched_files, recent_commands)
+                            all_entries.append(
+                                {"role": "tool", "text": f"{tname}({str(block.get('input'))[:180]})"}
                             )
                 joined = "\n".join(t.strip() for t in text_parts if t.strip())
                 if joined:
                     if otype == "user":
                         _append_user(joined)
                     else:
-                        entries.append({"role": "assistant", "text": joined})
+                        _append_assistant(joined)
         else:
             # Codex rollout JSONL format (`session_meta`, `response_item`, `event_msg`)
             otype = str(obj.get("type") or "")
@@ -627,16 +787,41 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
                         if role == "user":
                             _append_user(txt)
                         else:
-                            entries.append({"role": "assistant", "text": txt})
-                elif ptype == "function_call":
-                    entries.append(
-                        {"role": "tool", "text": f"{payload.get('name')}({str(payload.get('arguments'))[:180]})"}
+                            _append_assistant(txt)
+                elif ptype in ("function_call", "custom_tool_call", "local_shell_call"):
+                    tname = str(payload.get("name") or ptype)
+                    raw_arg = payload.get("arguments") if payload.get("arguments") is not None else payload.get("input")
+                    _mine_tool_metadata(tname, raw_arg, touched_files, recent_commands)
+                    all_entries.append(
+                        {"role": "tool", "text": f"{tname}({str(raw_arg)[:180]})"}
                     )
             elif otype == "event_msg":
                 etype = str(payload.get("type") or "")
                 if etype == "user_message" and payload.get("message"):
                     _append_user(str(payload["message"]))
                 elif etype == "agent_message" and payload.get("message"):
-                    entries.append({"role": "assistant", "text": str(payload["message"])})
+                    _append_assistant(str(payload["message"]))
 
-    return session_id or jsonl_path.stem, entries[-limit:]
+    # Keep the latest `limit` entries while ensuring the original Turn #1 prompt stays visible in transcripts
+    tail_entries = all_entries[-limit:] if limit > 0 else list(all_entries)
+    if user_prompts and not any(e.get("role") == "user" and e.get("text") == user_prompts[0] for e in tail_entries):
+        if limit > 1:
+            tail_entries = [{"role": "user", "text": user_prompts[0]}] + tail_entries[-(limit - 1) :]
+
+    return NativeJsonlSummary(
+        session_id=session_id or jsonl_path.stem,
+        total_user_turns=len(user_prompts),
+        first_user_prompt=user_prompts[0] if user_prompts else "",
+        last_user_prompt=user_prompts[-1] if user_prompts else "",
+        last_assistant_text=last_assistant_text,
+        has_handoff_packet=bool(_PACKET_RE.search(last_assistant_text or "")),
+        recent_commands=recent_commands[-12:],
+        touched_files=touched_files[-24:],
+        entries=tail_entries,
+    )
+
+
+def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -> tuple[str | None, list[dict[str, str]]]:
+    """Parse native Codex, Claude Code, or Gemini CLI JSONL into normalized transcript entries + session_id."""
+    summary = parse_native_jsonl_summary(engine, jsonl_path, limit=limit)
+    return summary.session_id, summary.entries

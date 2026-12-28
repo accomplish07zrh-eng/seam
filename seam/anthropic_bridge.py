@@ -126,6 +126,7 @@ def anthropic_to_responses_request(
     *,
     default_model: str = "gpt-6.3-astra",
     default_effort: str = "xhigh",
+    session_key: str | None = None,
 ) -> dict[str, Any]:
     """Convert an Anthropic `/v1/messages` JSON body into an OpenAI `/v1/responses` JSON body."""
     model = str(payload.get("model") or default_model).strip() or default_model
@@ -307,12 +308,17 @@ def anthropic_to_responses_request(
     if effort:
         req["reasoning"] = {"effort": effort, "summary": "auto"}
 
-    # Stable prompt_cache_key per session/prefix so upstream maintains 90%+ cache hit rate!
-    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-    uid = str(meta.get("user_id") or "")
-    seed = f"{model}|{uid}|{instructions[:600]}|{','.join(tool_names[:30])}"
-    cache_hash = hashlib.sha256(seed.encode("utf-8", errors="ignore")).hexdigest()[:24]
-    req["prompt_cache_key"] = f"seam_cc_{cache_hash}"
+    # Immutable per-Part prompt_cache_key: NEVER hash mutable `tools` or `instructions`,
+    # otherwise Claude `ToolSearch` or system-prompt refreshes mutate the key mid-session
+    # and split the live recording on upstream gateways (like Pirten)!
+    if session_key:
+        req["prompt_cache_key"] = session_key
+    else:
+        meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        uid = str(meta.get("user_id") or "")
+        seed = f"{model}|{uid}"
+        cache_hash = hashlib.sha256(seed.encode("utf-8", errors="ignore")).hexdigest()[:24]
+        req["prompt_cache_key"] = f"seam_cc_{cache_hash}"
     return req
 
 
