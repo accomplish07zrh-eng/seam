@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import subprocess
 import time
 import uuid
@@ -33,6 +34,7 @@ from .handoff import (
     NativeJsonlSummary,
     build_auto_close_second_turn_prompt,
     build_closing_handoff_prompt,
+    build_cooldown_resume_prompt,
     build_invisible_rollover_instructions,
     build_visible_continuation_phrase,
     extract_or_synthesize_handoff,
@@ -43,6 +45,7 @@ from .handoff import (
     parse_native_jsonl_summary,
     render_sanitized_transcript,
 )
+from .metrics import parse_cooldown_resume_ts
 from .isolation import (
     SeamCredentials,
     WindowsProcessJobGuard,
@@ -80,6 +83,8 @@ _IDLE_SETTLE_SECS = 3.5
 _EARLY_IDLE_VERIFY_SECS = 45.0
 _EARLY_IDLE_COUNTDOWN_SECS = 15.0
 _MIN_QUALIFIED_ASSISTANT_CALLS = 15
+_MAX_COOLDOWN_RESUMES_PER_PART = 3
+_COOLDOWN_JITTER_MAX_SECS = 20.0
 _CLOSING_HANDOFF_NO_START_TIMEOUT = 45.0
 _CLOSING_HANDOFF_IN_FLIGHT_MAX_WAIT = 600.0
 _CLOSING_HANDOFF_WAIT_TIMEOUT = _CLOSING_HANDOFF_NO_START_TIMEOUT
@@ -174,6 +179,10 @@ class WorkspaceSupervisor:
         self._closing_allow_complete: bool = False
         self._closing_interrupt_in_progress: bool = False
         self._pending_safe_stop: tuple[str, bool, bool] | None = None  # (reason, is_auto, is_emergency)
+        self._cooldown_resume_at: float = 0.0
+        self._cooldown_label: str = ""
+        self._cooldown_reason: str = ""
+        self._cooldown_retries_on_part: int = 0
         self._early_verify_turn_sent: bool = False
         self._part_confirmed_complete: bool = False
         self._confirmed_complete_turn_floor: int = 0
@@ -454,7 +463,21 @@ class WorkspaceSupervisor:
             except RuntimeError:
                 pass
         else:
-            self.notice = f"上游 HTTP {status_code}"
+            parsed_cd = parse_cooldown_resume_ts(status_code, body_text)
+            if (
+                parsed_cd is not None
+                and self.store is not None
+                and self.auto_enabled
+                and self._cooldown_retries_on_part < _MAX_COOLDOWN_RESUMES_PER_PART
+            ):
+                resume_ts, label = parsed_cd
+                jitter = random.uniform(0.0, _COOLDOWN_JITTER_MAX_SECS) if _COOLDOWN_JITTER_MAX_SECS > 0 else 0.0
+                self._cooldown_resume_at = resume_ts + jitter
+                self._cooldown_label = label
+                self._cooldown_reason = f"HTTP {status_code}"
+                self.notice = f"上游{status_code}限停至{label}，到点自动续跑（输入即取消）"
+            else:
+                self.notice = f"上游 HTTP {status_code}"
             self._schedule_hud_push()
 
     async def _dispatch_closing_handoff_turn(
@@ -584,11 +607,57 @@ class WorkspaceSupervisor:
                     self._sync_native_jsonl_metadata()
                     self._persist_active_part(status="active")
 
+                # Clear active cooldown ONLY once a real upstream inference request succeeds (`HTTP 200`)!
+                # (Never clear merely on `in_flight > 0`, because SDK auto-retries immediately after a 403/429!)
+                if self._cooldown_resume_at > 0 and t.last_status_code == 200:
+                    self._cooldown_resume_at = 0.0
+                    self._cooldown_label = ""
+                    self._cooldown_reason = ""
+                    self._cooldown_retries_on_part = 0
+                    if self.notice.startswith(("冷却中(", "上游")):
+                        self.notice = ""
+
                 if (
                     self.stage != "rolling"
                     and not self._rolling_lock.locked()
                     and not self._closing_interrupt_in_progress
                 ):
+                    # 0. Temporary upstream 403/429 cooldown wait & staggered auto-resume:
+                    #    Freezes closing-handoff timeouts AND 45s auto-close until cooldown clears!
+                    if self._cooldown_resume_at > 0:
+                        if self._second_turn_sent:
+                            # Keep closing-turn wait clock paused across cooldown so it never falsely times out
+                            self._second_turn_sent_at = now
+                        rem_s = self._cooldown_resume_at - now
+                        if rem_s > 0:
+                            mm, ss = divmod(max(0, int(rem_s)), 60)
+                            self.notice = f"冷却中(至{self._cooldown_label})，{mm:02d}:{ss:02d}后自动续跑(输入取消)"
+                        elif t.in_flight == 0:
+                            label = self._cooldown_label
+                            self._cooldown_resume_at = 0.0
+                            self._cooldown_label = ""
+                            self._cooldown_reason = ""
+                            self._cooldown_retries_on_part += 1
+                            self._part_auto_user_turns += 1
+                            t.last_activity_ts = now
+                            if self._second_turn_sent:
+                                self._second_turn_sent_at = now
+                                resume_prompt = build_closing_handoff_prompt(
+                                    self._closing_handoff_reason or "cooldown_resume",
+                                    pinned_goal=self._active_pinned_goal(),
+                                    allow_complete_without_rollover=self._closing_allow_complete,
+                                )
+                                self.notice = f"冷却({label})已过，已重发收口交接指令"
+                            else:
+                                resume_prompt = build_cooldown_resume_prompt(
+                                    pinned_goal=self._active_pinned_goal(),
+                                    cooldown_label=label,
+                                )
+                                self.notice = f"冷却({label})已过，已自动唤醒续跑"
+                            await self._send_cmd({"type": "submit_pty_prompt", "text": resume_prompt})
+                        await self._push_hud_state()
+                        continue
+
                     truly_idle = (
                         t.in_flight == 0
                         and not t.last_response_has_tool_call
@@ -771,6 +840,8 @@ class WorkspaceSupervisor:
                         and not self._second_turn_sent
                         and not self._early_verify_turn_sent
                         and not self._part_confirmed_complete
+                        and self._cooldown_resume_at <= 0
+                        and t.last_status_code < 400
                         and t.api_calls >= _MIN_QUALIFIED_ASSISTANT_CALLS
                         and not hit_soft
                         and t.in_flight == 0
@@ -1051,8 +1122,16 @@ class WorkspaceSupervisor:
                 )
         elif etype == "user_typing":
             self._last_user_input_ts = time.time()
-            if self.notice.startswith("1轮已停机，"):
+            cleared = False
+            if self._cooldown_resume_at > 0:
+                self._cooldown_resume_at = 0.0
+                self._cooldown_label = ""
+                self._cooldown_reason = ""
+                cleared = True
+            if self.notice.startswith(("1轮已停机，", "冷却中(", "上游")):
                 self.notice = ""
+                cleared = True
+            if cleared:
                 await self._push_hud_state()
         elif etype == "save_scrollback":
             lines = ev.get("lines")
@@ -1105,6 +1184,10 @@ class WorkspaceSupervisor:
         self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
         self._pending_safe_stop = None
+        self._cooldown_resume_at = 0.0
+        self._cooldown_label = ""
+        self._cooldown_reason = ""
+        self._cooldown_retries_on_part = 0
         self._early_verify_turn_sent = False
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
@@ -1443,6 +1526,10 @@ class WorkspaceSupervisor:
         self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
         self._pending_safe_stop = None
+        self._cooldown_resume_at = 0.0
+        self._cooldown_label = ""
+        self._cooldown_reason = ""
+        self._cooldown_retries_on_part = 0
         self._early_verify_turn_sent = False
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
@@ -1571,6 +1658,10 @@ class WorkspaceSupervisor:
         self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
         self._pending_safe_stop = None
+        self._cooldown_resume_at = 0.0
+        self._cooldown_label = ""
+        self._cooldown_reason = ""
+        self._cooldown_retries_on_part = 0
         self._early_verify_turn_sent = False
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
@@ -1770,6 +1861,10 @@ class WorkspaceSupervisor:
             self._hard_stop_triggered = False
             self._closing_allow_complete = False
             self._pending_safe_stop = None
+            self._cooldown_resume_at = 0.0
+            self._cooldown_label = ""
+            self._cooldown_reason = ""
+            self._cooldown_retries_on_part = 0
             self._early_verify_turn_sent = False
             self._part_confirmed_complete = False
             self._confirmed_complete_turn_floor = 0

@@ -320,6 +320,24 @@ def build_auto_close_second_turn_prompt(
     )
 
 
+def build_cooldown_resume_prompt(
+    *,
+    pinned_goal: str | None = None,
+    cooldown_label: str = "",
+) -> str:
+    """Single-line prompt sent automatically after an upstream 403/429 cooldown expires to resume cleanly in-place."""
+    goal_hint = (
+        f"（围绕目标「{' '.join(pinned_goal.split())[:52]}」）"
+        if pinned_goal and pinned_goal.strip()
+        else ""
+    )
+    until_hint = f"（冷却至 {cooldown_label}）" if cooldown_label else ""
+    return (
+        f"上游临时限停{until_hint}已恢复，请直接承接刚才中断前的上下文{goal_hint}继续完成剩余任务与验证；"
+        "请保持输出卫生，不要在终端或回复中打印明文凭据/认证头或敏感过滤正则字面量。"
+    )
+
+
 def build_auto_verify_second_turn_prompt(
     *,
     touched_files: list[str] | None = None,

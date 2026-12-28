@@ -345,6 +345,8 @@ class SeamLoopbackProxy:
         self.telemetry.total_input_tokens += max(0, input_tokens)
         self.telemetry.total_cached_tokens += max(0, cached_tokens)
         self.telemetry.total_output_tokens += max(0, output_tokens)
+        self.telemetry.last_status_code = 200
+        self.telemetry.last_error = None
         self.telemetry.last_activity_ts = time.time()
         self._emit_telemetry()
 

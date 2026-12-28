@@ -4,9 +4,81 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .config import HandoffThresholds
+
+_BJ_TZ = timezone(timedelta(hours=8))
+_COOLDOWN_CLOCK_RE = re.compile(
+    r"(?:停到|暂停(?:至|到)|限停(?:至|到)|恢复时间[为:：\s]*|解禁时间[为:：\s]*|until)\s*"
+    r"(?:(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+)?(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?",
+    re.IGNORECASE,
+)
+_COOLDOWN_REL_RE = re.compile(
+    r"(?:retry[- ]?after|please retry in|请于|约)\s*(\d{1,4})\s*(seconds?|secs?|s|秒|minutes?|mins?|m|分钟)",
+    re.IGNORECASE,
+)
+
+
+def parse_cooldown_resume_ts(
+    status_code: int,
+    error_text: str | None,
+    *,
+    now_ts: float | None = None,
+    base_buffer_secs: float = 15.0,
+) -> tuple[float, str] | None:
+    """Parse temporary upstream cooldown/suspension resume timestamp (e.g. Pirten 403 `停到 02:21 (北京时间)`).
+
+    Returns `(resume_epoch_ts, display_label)` when a bounded temporary suspension (`<= 6h`) is detected, else None.
+    """
+    if status_code not in (400, 403, 429, 503) or not error_text:
+        return None
+    text = error_text
+    now_val = float(now_ts) if now_ts is not None else datetime.now(timezone.utc).timestamp()
+
+    # 1. Explicit Beijing clock time (`停到 02:21 (北京时间)` / `停到 2026-12-29 02:21`)
+    m = _COOLDOWN_CLOCK_RE.search(text)
+    if m:
+        # For status 400 (e.g. Codex WS wrapped error frame), require explicit suspension/rate-limit keywords
+        if status_code == 400 and not any(
+            kw in text.lower()
+            for kw in ("403", "429", "安全风险", "自动恢复", "北京时间", "限流", "rate limit", "suspend")
+        ):
+            return None
+        yr_s, mo_s, dy_s, hh_s, mm_s, ss_s = m.groups()
+        hh, mm, ss = int(hh_s), int(mm_s), int(ss_s or 0)
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None
+        now_bj = datetime.fromtimestamp(now_val, tz=_BJ_TZ)
+        if yr_s and mo_s and dy_s:
+            try:
+                target_bj = datetime(int(yr_s), int(mo_s), int(dy_s), hh, mm, ss, tzinfo=_BJ_TZ)
+            except ValueError:
+                return None
+        else:
+            target_bj = now_bj.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+            # Handle midnight wraparound (e.g. now 23:55 -> `停到 00:05`)
+            if target_bj.timestamp() <= now_val - 60.0:
+                target_bj += timedelta(days=1)
+        delta = target_bj.timestamp() - now_val
+        if -60.0 <= delta <= 6 * 3600:
+            resume_ts = max(now_val + base_buffer_secs, target_bj.timestamp() + base_buffer_secs)
+            return resume_ts, f"{hh:02d}:{mm:02d}"
+        return None
+
+    # 2. Relative cooldown (`Retry-After 60s` / `5 分钟后重试`) on 429/403/503
+    if status_code in (403, 429, 503):
+        m2 = _COOLDOWN_REL_RE.search(text)
+        if m2:
+            val = int(m2.group(1))
+            unit = m2.group(2).lower()
+            secs = val * 60 if unit.startswith(("m", "分")) else val
+            if 5 <= secs <= 3600:
+                resume_ts = now_val + secs + base_buffer_secs
+                label_bj = datetime.fromtimestamp(resume_ts, tz=_BJ_TZ).strftime("%H:%M")
+                return resume_ts, label_bj
+    return None
 
 _UPSTREAM_LIMIT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Pirten 禁压缩", re.compile(r"不支持上下文压缩|compaction.{0,20}not supported", re.IGNORECASE)),
