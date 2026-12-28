@@ -80,7 +80,9 @@ _IDLE_SETTLE_SECS = 3.5
 _EARLY_IDLE_VERIFY_SECS = 45.0
 _EARLY_IDLE_COUNTDOWN_SECS = 15.0
 _MIN_QUALIFIED_ASSISTANT_CALLS = 15
-_CLOSING_HANDOFF_WAIT_TIMEOUT = 75.0
+_CLOSING_HANDOFF_NO_START_TIMEOUT = 45.0
+_CLOSING_HANDOFF_IN_FLIGHT_MAX_WAIT = 600.0
+_CLOSING_HANDOFF_WAIT_TIMEOUT = _CLOSING_HANDOFF_NO_START_TIMEOUT
 _SESSIONS_CACHE_TTL = 10.0
 _MAX_CLI_PROMPT_CHARS = 1800
 
@@ -164,6 +166,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_is_auto: bool = True
         self._closing_allow_complete: bool = False
         self._closing_interrupt_in_progress: bool = False
+        self._pending_safe_stop: tuple[str, bool, bool] | None = None  # (reason, is_auto, is_emergency)
         self._early_verify_turn_sent: bool = False
         self._part_confirmed_complete: bool = False
         self._confirmed_complete_turn_floor: int = 0
@@ -288,7 +291,7 @@ class WorkspaceSupervisor:
         self.proxy = SeamLoopbackProxy(
             self.creds,
             dlp_guard=self.dlp_guard,
-            on_telemetry=lambda _t: self._schedule_hud_push(),
+            on_telemetry=self._on_proxy_telemetry,
             on_upstream_error=self._on_proxy_error,
             on_redact=self._on_proxy_redact,
             on_model_observed=self._on_model_observed,
@@ -344,6 +347,43 @@ class WorkspaceSupervisor:
             asyncio.get_running_loop().create_task(self._push_hud_state())
         except RuntimeError:
             pass
+
+    def _on_proxy_telemetry(self, t: Any) -> None:
+        """React instantaneously (~ms) when an in-flight upstream call completes so we catch fast local tools BEFORE they fire another API call!"""
+        self._schedule_hud_push()
+        if (
+            self._pending_safe_stop is not None
+            and t.in_flight == 0
+            and not self._closing_interrupt_in_progress
+            and not self._rolling_lock.locked()
+            and self.stage != "rolling"
+        ):
+            reason, is_auto, is_emergency = self._pending_safe_stop
+            self._pending_safe_stop = None
+            try:
+                loop = asyncio.get_running_loop()
+                if is_emergency:
+                    self._hard_stop_triggered = True
+                    self.stage = "rolling"
+                    loop.create_task(
+                        self._rollover_native_part(
+                            reason=reason,
+                            is_auto=is_auto,
+                            send_esc_first=bool(t.last_response_has_tool_call),
+                            settle_delay=1.5 if t.last_response_has_tool_call else 0.3,
+                        )
+                    )
+                else:
+                    self._closing_interrupt_in_progress = True
+                    loop.create_task(
+                        self._dispatch_closing_handoff_turn(
+                            reason,
+                            is_auto=is_auto,
+                            send_esc_first=bool(t.last_response_has_tool_call),
+                        )
+                    )
+            except RuntimeError:
+                pass
 
     def _on_model_observed(self, model: str | None, effort: str | None) -> None:
         """Inherit model & reasoning effort changes made inside native CLI `/model` without clobbering sidebar picks!"""
@@ -421,17 +461,28 @@ class WorkspaceSupervisor:
         t = self.proxy.telemetry
         self._closing_interrupt_in_progress = True
         try:
-            if send_esc_first:
-                self.notice = f"到达高水位({reason})，暂停工具并请本段 AI 写交接卡…"
+            # IRON LAW: NEVER send Esc while an upstream HTTP/SSE/WS response is in flight!
+            # Wait cleanly for the in-flight response to finish intact so Pirten never sees a truncated reply!
+            if t.in_flight > 0:
+                self.notice = f"到达高水位({reason})，等待当前回复完整结束（绝不中途断流）…"
+                await self._push_hud_state()
+                wait_start = time.monotonic()
+                while t.in_flight > 0 and (time.monotonic() - wait_start) < _CLOSING_HANDOFF_IN_FLIGHT_MAX_WAIT:
+                    await asyncio.sleep(0.15)
+                if t.in_flight > 0:
+                    return
+
+            if send_esc_first and t.last_response_has_tool_call:
+                self.notice = f"到达高水位({reason})，暂停本地工具并请本段 AI 写交接卡…"
                 await self._push_hud_state()
                 await self._send_cmd({"type": "send_pty_input", "text": "\x1b"})
-                # Wait cleanly until the in-flight call settles (up to 6s, min 1.8s)
+                # Wait briefly for the CLI to return to input prompt cleanly (never aborting any new in-flight call!)
                 start_w = time.monotonic()
                 await asyncio.sleep(1.8)
                 while (time.monotonic() - start_w) < 6.0 and t.in_flight > 0:
                     await asyncio.sleep(0.3)
-                # If calls hit emergency ceiling while settling, skip extra turn and roll immediately
-                if (
+                # If calls hit emergency ceiling while settling (and NO request is in flight!), roll immediately
+                if t.in_flight == 0 and (
                     t.api_calls >= self.thresholds.no_extra_call_calls
                     or t.last_input_tokens >= self.thresholds.no_extra_call_tokens
                 ):
@@ -543,7 +594,7 @@ class WorkspaceSupervisor:
                         or t.last_input_tokens >= self.thresholds.soft_tokens
                     )
 
-                    # Track closing AI handoff turn progress so we NEVER cut the PTY before it responds!
+                    # Track closing AI handoff turn progress so we NEVER cut the PTY mid-stream!
                     if self._second_turn_sent:
                         base_c = (
                             self._second_turn_baseline_calls
@@ -554,8 +605,30 @@ class WorkspaceSupervisor:
                             self._second_turn_saw_busy = True
 
                         completed = self._second_turn_saw_busy and t.api_calls > base_c and truly_idle
-                        timed_out = (now - self._second_turn_sent_at) >= _CLOSING_HANDOFF_WAIT_TIMEOUT
-                        emergency_now = hit_no_extra and not self._hard_stop_triggered
+                        wait_elapsed = now - self._second_turn_sent_at
+                        stream_silence = (now - t.last_activity_ts) if t.last_activity_ts > 0 else wait_elapsed
+
+                        # IRON LAW: NEVER time out & kill a live PTY while `t.in_flight > 0` (235K max-effort thinking
+                        # easily takes 80~180s!). Only give up if:
+                        # (a) NO upstream call is in flight AND no reply arrived for >= 45s (submission failed / error), OR
+                        # (b) Extreme dead-socket safety valve: >= 600s total wait AND >= 180s total silence!
+                        if t.in_flight > 0:
+                            timed_out = (
+                                wait_elapsed >= _CLOSING_HANDOFF_IN_FLIGHT_MAX_WAIT
+                                and stream_silence >= 180.0
+                            )
+                            if not timed_out and wait_elapsed >= 20.0:
+                                self.notice = f"等待本段AI写完交接卡({int(wait_elapsed)}s，绝不中途断流)…"
+                        else:
+                            timed_out = wait_elapsed >= _CLOSING_HANDOFF_NO_START_TIMEOUT
+
+                        # NEVER abort an in-flight closing turn even at high tokens/calls!
+                        emergency_now = (
+                            t.in_flight == 0
+                            and hit_no_extra
+                            and not self._hard_stop_triggered
+                            and (self._second_turn_saw_busy or wait_elapsed >= 10.0)
+                        )
                         if completed or timed_out or emergency_now:
                             # Source prevention: if AI at soft-idle watermark confirms `<task_complete>true</task_complete>`,
                             # stay cleanly in THIS Part (already >= 85 calls & >= 2 user turns) instead of spawning a 3-call Part N+1!
@@ -588,38 +661,44 @@ class WorkspaceSupervisor:
                                     self._rollover_native_part(
                                         reason=roll_reason,
                                         is_auto=is_auto_roll,
-                                        send_esc_first=emergency_now,
-                                        settle_delay=1.5 if emergency_now else 0.0,
+                                        send_esc_first=(emergency_now and t.in_flight == 0 and bool(t.last_response_has_tool_call)),
+                                        settle_delay=1.5 if (emergency_now and t.last_response_has_tool_call) else 0.0,
                                     )
                                 )
                             else:
                                 self.notice = f"已达连续续接上限({self.max_auto_rollovers})，请点 [立即换段]"
 
                     elif self.auto_enabled and not self._part_confirmed_complete:
-                        # 1. Emergency no-extra-call ceiling (97 calls / 243K): cannot send extra turn -> Esc + rich JSONL fallback!
+                        # 1. Emergency no-extra-call ceiling (97 calls / 243K): wait for in_flight == 0 first, NEVER abort mid-stream!
                         if hit_no_extra and not self._hard_stop_triggered:
-                            self._hard_stop_triggered = True
                             reason = (
                                 f"emergency_calls={t.api_calls}/{self.thresholds.no_extra_call_calls}"
                                 if t.api_calls >= self.thresholds.no_extra_call_calls
                                 else f"emergency_ctx={t.last_input_tokens // 1000}K/{self.thresholds.no_extra_call_tokens // 1000}K"
                             )
                             if self.auto_used < self.max_auto_rollovers:
-                                self.stage = "rolling"
-                                self.notice = f"达极限水位({reason})，紧急收口并预热新段…"
-                                asyncio.create_task(
-                                    self._rollover_native_part(
-                                        reason=reason,
-                                        is_auto=True,
-                                        send_esc_first=True,
-                                        settle_delay=1.5,
+                                if t.in_flight > 0:
+                                    self._pending_safe_stop = (reason, True, True)
+                                    self.notice = f"达极限水位({reason})，等待当前回复完整结束再安全切段…"
+                                else:
+                                    self._pending_safe_stop = None
+                                    self._hard_stop_triggered = True
+                                    self.stage = "rolling"
+                                    self.notice = f"达极限水位({reason})，安全收口并预热新段…"
+                                    asyncio.create_task(
+                                        self._rollover_native_part(
+                                            reason=reason,
+                                            is_auto=True,
+                                            send_esc_first=bool(t.last_response_has_tool_call),
+                                            settle_delay=1.5 if t.last_response_has_tool_call else 0.3,
+                                        )
                                     )
-                                )
                             else:
                                 self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
 
                         # 2. Runaway busy agent hitting hard watermark (93 calls / 235K):
-                        #    pause cleanly via Esc and STILL ask the closing AI for a real <handoff_packet> (and 2nd turn)!
+                        #    NEVER abort an in-flight upstream response! Wait for `in_flight == 0` (hooked at ~ms in on_telemetry),
+                        #    then cancel only local tool execution via Esc and ask closing AI for a real <handoff_packet>!
                         elif hit_hard:
                             reason = (
                                 f"hard_calls={t.api_calls}/{self.thresholds.hard_calls}"
@@ -627,12 +706,19 @@ class WorkspaceSupervisor:
                                 else f"hard_ctx={t.last_input_tokens // 1000}K/{self.thresholds.hard_tokens // 1000}K"
                             )
                             if self.auto_used < self.max_auto_rollovers:
-                                self._closing_interrupt_in_progress = True
-                                asyncio.create_task(
-                                    self._dispatch_closing_handoff_turn(
-                                        reason, is_auto=True, send_esc_first=True
+                                if t.in_flight > 0:
+                                    self._pending_safe_stop = (reason, True, False)
+                                    self.notice = f"达高水位({reason})，等待当前回复完整结束再写交接卡…"
+                                else:
+                                    self._pending_safe_stop = None
+                                    self._closing_interrupt_in_progress = True
+                                    asyncio.create_task(
+                                        self._dispatch_closing_handoff_turn(
+                                            reason,
+                                            is_auto=True,
+                                            send_esc_first=bool(t.last_response_has_tool_call),
+                                        )
                                     )
-                                )
                             else:
                                 self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
 
@@ -1004,6 +1090,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_is_auto = True
         self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
+        self._pending_safe_stop = None
         self._early_verify_turn_sent = False
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
@@ -1046,14 +1133,19 @@ class WorkspaceSupervisor:
                 and not (already_has_card and not needs_two_turns)
             )
             if can_ask_closing_ai and not self._closing_interrupt_in_progress:
-                self._closing_interrupt_in_progress = True
-                asyncio.create_task(
-                    self._dispatch_closing_handoff_turn(
-                        "manual",
-                        is_auto=False,
-                        send_esc_first=(self.stage == "running"),
+                if t is not None and t.in_flight > 0:
+                    self._pending_safe_stop = ("manual", False, False)
+                    self.notice = "等待当前回复完整结束再写交接卡（绝不中途断流）…"
+                    await self._push_hud_state()
+                else:
+                    self._closing_interrupt_in_progress = True
+                    asyncio.create_task(
+                        self._dispatch_closing_handoff_turn(
+                            "manual",
+                            is_auto=False,
+                            send_esc_first=bool(t is not None and t.last_response_has_tool_call),
+                        )
                     )
-                )
             else:
                 await self._rollover_native_part(reason="manual", is_auto=False)
         elif name == "new_session":
@@ -1324,6 +1416,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_is_auto = True
         self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
+        self._pending_safe_stop = None
         self._early_verify_turn_sent = False
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
@@ -1451,6 +1544,7 @@ class WorkspaceSupervisor:
         self._closing_handoff_is_auto = True
         self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
+        self._pending_safe_stop = None
         self._early_verify_turn_sent = False
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
@@ -1591,7 +1685,7 @@ class WorkspaceSupervisor:
             self.notice = f"正在后台预热 Part {old_part + 1}…"
             await self._push_hud_state()
 
-            if send_esc_first:
+            if send_esc_first and self.proxy.telemetry.in_flight == 0:
                 await self._send_cmd({"type": "send_pty_input", "text": "\x1b"})
             if settle_delay > 0:
                 await asyncio.sleep(settle_delay)
@@ -1649,6 +1743,7 @@ class WorkspaceSupervisor:
             self._second_turn_saw_busy = False
             self._hard_stop_triggered = False
             self._closing_allow_complete = False
+            self._pending_safe_stop = None
             self._early_verify_turn_sent = False
             self._part_confirmed_complete = False
             self._confirmed_complete_turn_floor = 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.12) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
+ * seam-host-node (v0.1.13) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
  * & 4-Layer Progressive Vertical Dock.
  *
  * Craft highlights:

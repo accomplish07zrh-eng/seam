@@ -700,14 +700,20 @@ class SeamLoopbackProxy:
                             break
 
                 async def _upstream_to_client() -> None:
+                    last_stream_ts = 0.0
                     async for msg in upstream_ws:
                         if msg.type == WSMsgType.TEXT:
+                            now_s = time.time()
+                            if now_s - last_stream_ts >= 1.0:
+                                last_stream_ts = now_s
+                                self.telemetry.last_activity_ts = now_s
                             try:
                                 evt = json.loads(msg.data)
                                 if isinstance(evt, dict):
                                     etype = str(evt.get("type") or "")
                                     if etype in ("response.completed", "response.done", "response.failed", "error"):
                                         self.telemetry.in_flight = max(0, self.telemetry.in_flight - 1)
+                                        self._emit_telemetry()
                                     self._inspect_protocol_event(evt, anthropic_state)
                             except Exception:
                                 pass
@@ -825,9 +831,14 @@ class SeamLoopbackProxy:
                 )
                 await stream_resp.prepare(request)
                 translator = ResponsesToAnthropicStreamTranslator(model=req_model)
+                last_stream_ts = 0.0
                 async for chunk in upstream.content.iter_any():
                     if not chunk:
                         continue
+                    now_s = time.time()
+                    if now_s - last_stream_ts >= 1.0:
+                        last_stream_ts = now_s
+                        self.telemetry.last_activity_ts = now_s
                     out_bytes = translator.feed_bytes(chunk)
                     if out_bytes:
                         await stream_resp.write(out_bytes)
@@ -960,9 +971,14 @@ class SeamLoopbackProxy:
                     stream_resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
                     await stream_resp.prepare(request)
                     sse_buf = ""
+                    last_stream_ts = 0.0
                     async for chunk in upstream.content.iter_any():
                         if not chunk:
                             continue
+                        now_s = time.time()
+                        if now_s - last_stream_ts >= 1.0:
+                            last_stream_ts = now_s
+                            self.telemetry.last_activity_ts = now_s
                         sse_buf += chunk.decode("utf-8", errors="replace")
                         sse_buf = self._inspect_sse_buffer(
                             sse_buf, anthropic_state, gemini_state, skip_usage=is_micro

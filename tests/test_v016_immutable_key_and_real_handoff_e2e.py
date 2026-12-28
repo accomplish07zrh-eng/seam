@@ -359,7 +359,7 @@ def test_normal_multiturn_and_busy_hard_rollover_always_ask_closing_ai_for_real_
             except asyncio.CancelledError:
                 pass
 
-        # Case 2: Busy runaway agent hitting hard_calls (33) with ONLY 1 user turn -> sends Esc, waits, THEN sends closing prompt!
+        # Case 2: Busy agent executing local tool at hard_calls (33) with ONLY 1 user turn (in_flight == 0) -> sends Esc, waits, THEN sends closing prompt!
         sup2 = WorkspaceSupervisor(
             cwd=tmp_path,
             seam_home=seam_home,
@@ -376,14 +376,13 @@ def test_normal_multiturn_and_busy_hard_rollover_always_ask_closing_ai_for_real_
         async def _fake_send2(cmd: dict) -> None:
             cmds2.append(cmd)
             if cmd.get("type") == "send_pty_input" and cmd.get("text") == "\x1b":
-                sup2.proxy.telemetry.in_flight = 0
                 sup2.proxy.telemetry.last_response_has_tool_call = False
             elif cmd.get("type") == "submit_pty_prompt":
                 submitted_ev2.set()
 
         sup2._send_cmd = _fake_send2  # type: ignore[method-assign]
         sup2.proxy.telemetry.api_calls = sup2.thresholds.hard_calls
-        sup2.proxy.telemetry.in_flight = 1
+        sup2.proxy.telemetry.in_flight = 0
         sup2.proxy.telemetry.last_response_has_tool_call = True
         sup2.proxy.telemetry.last_activity_ts = time.time()
 
