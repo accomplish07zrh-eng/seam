@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.6) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
+ * seam-host-node (v0.1.7) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
  * & 4-Layer Progressive Vertical Dock.
  *
  * Craft highlights:
@@ -387,14 +387,105 @@ function setMouseCapture(enabled) {
   state.dirty = true;
 }
 
+// --- Seamless Rollover Helpers: Strip Dead Composer Chrome + Suppress Repeated Startup Splash Banners ---
+function isTrailingComposerLine(plain) {
+  const t = String(plain || "").trim();
+  if (!t) return true;
+  if (/^[─━═\-╭╮╰╯│┌┐└┘\s]+$/.test(t)) return true;
+  if (/^[>›❯]\s*[█▉▊▋▌▍▎▏_]?\s*$/.test(t)) return true;
+  if (
+    t.includes("Ask Codex to do anything") ||
+    t.includes("? for shortcuts") ||
+    t.includes("for agents") ||
+    t.includes("context left") ||
+    t.includes("f2 to view") ||
+    /^GPT-[\d.]+.*·/.test(t) ||
+    t.includes("bypass permissions on") ||
+    t.includes("shift+tab to cycle") ||
+    t.includes("What should Claude do instead?") ||
+    t.includes("esc to interrupt") ||
+    t.includes("ctrl+o to expand") ||
+    t.includes("Type your message") ||
+    t.includes("YOLO mode") ||
+    t.includes("auto-accept") ||
+    t.includes("ctrl+c to cancel")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isLeadingSplashLine(plain) {
+  const t = String(plain || "").trim();
+  if (!t) return true;
+  if (/^[─━═\-╭╮╰╯│┌┐└┘\s]+$/.test(t)) return true;
+  if (/^[▛▜▝▘▙▟█▀▄░▒▓\s]+$/.test(t)) return true;
+  if (
+    t.includes("Claude Code v") ||
+    t.includes("API Usage Billing") ||
+    t.includes("OpenAI Codex") ||
+    t.includes("permissions:") ||
+    t.includes("YOLO mode") ||
+    t.includes("Gemini CLI") ||
+    t.includes("Tips for getting started") ||
+    t.includes("with max effort") ||
+    t.includes("with xhigh effort") ||
+    t.includes("with high effort") ||
+    /^[>›❯]_?\s*OpenAI Codex/.test(t) ||
+    /^[A-Za-z]:\\[^\s]{0,120}$/.test(t) ||
+    /^\/[^\s]{0,120}$/.test(t) ||
+    /^gpt-[\d.]+-/.test(t) ||
+    /^gemini-[\d.]+-/.test(t)
+  ) {
+    return true;
+  }
+  // Claude Code ASCII logo lines often have block-art prefix + banner text
+  if (/[▛▜▝▘▙▟█▀▄]{2,}/.test(t)) return true;
+  return false;
+}
+
+function detectLeadingBannerRows(inst) {
+  if (!inst || !inst.xterm || !inst.isSeamlessContinuation) return 0;
+  const buf = inst.xterm.buffer.active;
+  const scanMax = Math.min(16, buf.length);
+  let sawBanner = false;
+  for (let y = 0; y < Math.min(10, scanMax); y++) {
+    const t = (buf.getLine(y)?.translateToString(true) || "").trim();
+    if (
+      t.includes("Claude Code v") ||
+      t.includes("OpenAI Codex") ||
+      t.includes("permissions:") ||
+      t.includes("API Usage Billing") ||
+      t.includes("Gemini CLI") ||
+      /[▛▜▝▘▙▟█▀▄]{3,}/.test(t)
+    ) {
+      sawBanner = true;
+      break;
+    }
+  }
+  if (!sawBanner) return inst.skipTopRows || 0;
+  let skip = 0;
+  for (let y = 0; y < scanMax; y++) {
+    const t = (buf.getLine(y)?.translateToString(true) || "").trim();
+    if (isLeadingSplashLine(t)) {
+      skip = y + 1;
+    } else {
+      break;
+    }
+  }
+  const cursorAbs = buf.viewportY + buf.cursorY;
+  return Math.max(0, Math.min(skip, cursorAbs));
+}
+
 // --- Snapshot Colored ANSI Lines from an Active xterm for Cross-Part Scrollback Continuity ---
-function snapshotXtermAnsiLines(inst, maxLines = 180) {
+function snapshotXtermAnsiLines(inst, maxLines = 180, stripComposer = false) {
   if (!inst || !inst.xterm) return [];
   const buf = inst.xterm.buffer.active;
   const total = buf.length;
   const cell = buf.getNullCell();
   const out = [];
-  const start = Math.max(0, total - maxLines);
+  const minRow = inst.isSeamlessContinuation ? detectLeadingBannerRows(inst) : 0;
+  const start = Math.max(minRow, total - maxLines);
   for (let y = start; y < total; y++) {
     const line = buf.getLine(y);
     if (!line) continue;
@@ -404,20 +495,28 @@ function snapshotXtermAnsiLines(inst, maxLines = 180) {
   while (out.length > 0 && !out[out.length - 1].plain.trim()) {
     out.pop();
   }
+  if (stripComposer) {
+    let trimmed = 0;
+    while (out.length > 0 && trimmed < 14 && isTrailingComposerLine(out[out.length - 1].plain)) {
+      out.pop();
+      trimmed += 1;
+    }
+  }
   return out.map((x) => x.ansi);
 }
 
 function buildDividerAnsiLine(label, width) {
-  const txt = ` ${label || "上下文已刷新"} `;
+  const txt = ` · ${label || "上下文已刷新"} · `;
   const tw = strWidth(txt);
   const side = Math.max(2, Math.floor((Math.max(10, width) - tw) / 2));
   const right = Math.max(2, Math.max(10, width) - tw - side);
-  return FG_BORDER + "─".repeat(side) + FG_CYAN + txt + FG_BORDER + "─".repeat(right) + RST;
+  return FG_BORDER + "─".repeat(side) + FG_DARK + txt + FG_BORDER + "─".repeat(right) + RST;
 }
 
 function archiveActiveScreen(dividerLabel) {
   if (!state.activePty) return;
-  const snapped = snapshotXtermAnsiLines(state.activePty, 180);
+  const isRollover = Boolean(dividerLabel);
+  const snapped = snapshotXtermAnsiLines(state.activePty, 180, isRollover);
   if (snapped.length === 0) return;
   if (dividerLabel) {
     snapped.push(buildDividerAnsiLine(dividerLabel, state.activePty.cols));
@@ -550,6 +649,8 @@ function spawnWorkspacePty(cmd) {
         }
         if (state.stagingPty !== staged) return;
         state.stagingPty = null;
+        staged.isSeamlessContinuation = true;
+        staged.skipTopRows = detectLeadingBannerRows(staged);
         archiveActiveScreen(cmd.divider_label || `Part ${cmd.part_index}`);
         const old = state.activePty;
         state.activePty = staged;
@@ -570,11 +671,13 @@ function spawnWorkspacePty(cmd) {
         }
         const b = staged.xterm.buffer.active;
         let nonEmpty = 0;
+        let hasPostBannerContent = false;
         let hasPrompt = false;
         for (let y = 0; y < staged.rows; y++) {
           const t = (b.getLine(b.viewportY + y)?.translateToString(true) || "").trim();
           if (t) {
             nonEmpty += 1;
+            if (!isLeadingSplashLine(t)) hasPostBannerContent = true;
             if (
               t.includes("›") ||
               t.includes("❯") ||
@@ -588,7 +691,7 @@ function spawnWorkspacePty(cmd) {
             }
           }
         }
-        if ((hasPrompt && nonEmpty >= 2 && elapsed >= 600) || elapsed >= 4500) {
+        if ((hasPostBannerContent && elapsed >= 700) || (hasPrompt && nonEmpty >= 3 && elapsed >= 1500) || elapsed >= 4500) {
           finishSwap();
         }
       }, 120);
@@ -1457,29 +1560,71 @@ function renderFrame() {
     const { cols, rows, leftW, sideW } = lay;
     const sideRows = sideW > 0 ? buildClickableSidebar(rows, sideW, leftW) : null;
     if (state.activePty) {
-      const buf = state.activePty.xterm.buffer.active;
+      const inst = state.activePty;
+      const buf = inst.xterm.buffer.active;
       const archLen = state.archivedScrollback.length;
-      const maxScroll = archLen + buf.viewportY;
-      state.scrollOffset = Math.max(0, Math.min(state.scrollOffset, maxScroll));
-      const topV = archLen + buf.viewportY - state.scrollOffset;
       const cell = buf.getNullCell();
 
-      for (let r = 0; r < rows; r++) {
-        const v = topV + r;
-        let leftStr;
-        if (v < archLen) {
-          // Archived colored ANSI line from prior Part, safely clipped to current leftW!
-          leftStr = clipAnsiToWidth(state.archivedScrollback[v] || "", leftW);
-        } else {
-          leftStr = renderXtermRow(buf, v - archLen, leftW, cell);
+      if (inst.isSeamlessContinuation && archLen > 0) {
+        // True zero-seam unified stream: Part N trimmed output -> hairline -> Part N+1 live output (NO splash logo, NO empty gap!)
+        const skip = detectLeadingBannerRows(inst);
+        inst.skipTopRows = skip;
+        const cursorAbs = buf.viewportY + buf.cursorY;
+        let lastNonEmpty = cursorAbs;
+        for (let y = Math.min(buf.length - 1, buf.viewportY + inst.rows - 1); y >= skip; y--) {
+          const ln = buf.getLine(y);
+          if (ln && ln.translateToString(true).trim()) {
+            lastNonEmpty = Math.max(lastNonEmpty, y);
+            break;
+          }
         }
-        const rightStr = sideRows ? `\x1b[${r + 1};${leftW + 1}H` + FG_BORDER + "│" + RST + sideRows[r] : "";
-        frame += `\x1b[${r + 1};1H\x1b[2K` + leftStr + rightStr;
-      }
-      if (state.modal === "none" && !state.cmdBarActive && state.scrollOffset === 0) {
-        const cx = Math.min(leftW, buf.cursorX + 1);
-        const cy = Math.min(rows, buf.cursorY + 1);
-        cursorSeq = `\x1b[${cy};${cx}H\x1b[?25h`;
+        const liveEnd = Math.max(skip, lastNonEmpty);
+        const liveCount = liveEnd - skip + 1;
+        const totalVirt = archLen + liveCount;
+        const maxScroll = Math.max(0, totalVirt - rows);
+        state.scrollOffset = Math.max(0, Math.min(state.scrollOffset, maxScroll));
+        const topV = Math.max(0, totalVirt - rows) - state.scrollOffset;
+
+        for (let r = 0; r < rows; r++) {
+          const v = topV + r;
+          let leftStr;
+          if (v < archLen) {
+            leftStr = clipAnsiToWidth(state.archivedScrollback[v] || "", leftW);
+          } else {
+            const by = skip + (v - archLen);
+            leftStr = by <= liveEnd ? renderXtermRow(buf, by, leftW, cell) : " ".repeat(leftW);
+          }
+          const rightStr = sideRows ? `\x1b[${r + 1};${leftW + 1}H` + FG_BORDER + "│" + RST + sideRows[r] : "";
+          frame += `\x1b[${r + 1};1H\x1b[2K` + leftStr + rightStr;
+        }
+        if (state.modal === "none" && !state.cmdBarActive && state.scrollOffset === 0) {
+          const liveCursorVirt = archLen + Math.max(0, cursorAbs - skip);
+          const cx = Math.min(leftW, buf.cursorX + 1);
+          const cy = Math.max(1, Math.min(rows, liveCursorVirt - topV + 1));
+          cursorSeq = `\x1b[${cy};${cx}H\x1b[?25h`;
+        }
+      } else {
+        const maxScroll = archLen + buf.viewportY;
+        state.scrollOffset = Math.max(0, Math.min(state.scrollOffset, maxScroll));
+        const topV = archLen + buf.viewportY - state.scrollOffset;
+
+        for (let r = 0; r < rows; r++) {
+          const v = topV + r;
+          let leftStr;
+          if (v < archLen) {
+            // Archived colored ANSI line from prior Part, safely clipped to current leftW!
+            leftStr = clipAnsiToWidth(state.archivedScrollback[v] || "", leftW);
+          } else {
+            leftStr = renderXtermRow(buf, v - archLen, leftW, cell);
+          }
+          const rightStr = sideRows ? `\x1b[${r + 1};${leftW + 1}H` + FG_BORDER + "│" + RST + sideRows[r] : "";
+          frame += `\x1b[${r + 1};1H\x1b[2K` + leftStr + rightStr;
+        }
+        if (state.modal === "none" && !state.cmdBarActive && state.scrollOffset === 0) {
+          const cx = Math.min(leftW, buf.cursorX + 1);
+          const cy = Math.min(rows, buf.cursorY + 1);
+          cursorSeq = `\x1b[${cy};${cx}H\x1b[?25h`;
+        }
       }
     } else {
       for (let r = 0; r < rows; r++) {

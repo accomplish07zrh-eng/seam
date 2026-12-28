@@ -369,10 +369,19 @@ class SeamLoopbackProxy:
         rel = request.raw_path.lstrip("/")
         target = urljoin(base, rel)
         # Never forward `?key=...` query param on Gemini routes (Pirten explicitly requires header auth!)
-        if is_gemini and "?" in target:
-            sp = urlsplit(target)
-            q_items = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k.lower() != "key"]
-            target = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q_items), sp.fragment))
+        if is_gemini:
+            if "pirten.com" in base.lower() and self.creds.gemini_model:
+                # Pirten Gemini group only serves configured gemini_model (e.g. gemini-4-neon-high);
+                # rewrite any internal flash/flash-lite probe path so it never triggers unsupported-model HTTP 400!
+                m_mod = _GEMINI_MODEL_PATH_RE.search(target)
+                if m_mod:
+                    req_m = m_mod.group(1)
+                    if req_m.lower() != self.creds.gemini_model.lower() and "flash" in req_m.lower():
+                        target = target[: m_mod.start(1)] + self.creds.gemini_model + target[m_mod.end(1) :]
+            if "?" in target:
+                sp = urlsplit(target)
+                q_items = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k.lower() != "key"]
+                target = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q_items), sp.fragment))
         return target
 
     def _build_upstream_headers(self, request: web.Request, *, is_ws: bool = False) -> dict[str, str]:
@@ -839,6 +848,7 @@ class SeamLoopbackProxy:
         path_l = request.path.lower()
         is_anthropic_messages = request.method.upper() == "POST" and "/messages" in path_l and not path_l.endswith("/count_tokens")
         is_count_tokens = request.method.upper() == "POST" and path_l.endswith("/count_tokens")
+        is_gemini_count_tokens = request.method.upper() == "POST" and self._is_gemini_path(path_l) and ":counttokens" in path_l
         is_gemini_gen = self._is_gemini_path(path_l) and (
             ":generatecontent" in path_l or ":streamgeneratecontent" in path_l
         )
@@ -848,9 +858,11 @@ class SeamLoopbackProxy:
             or ("/responses" in path_l)
         )
 
-        # Fast local fallback for `/v1/messages/count_tokens` when bridging to Responses-only upstream
+        # Fast local fallback for `/v1/messages/count_tokens` and Gemini `:countTokens` on Pirten
         if is_count_tokens and (self._use_responses_bridge or "pirten.com" in (self.creds.upstream_url or "").lower()):
             return web.json_response({"input_tokens": max(1, len(raw_body) // 4)}, status=200)
+        if is_gemini_count_tokens and "pirten.com" in (self.creds.effective_gemini_upstream() or "").lower():
+            return web.json_response({"totalTokens": max(1, len(raw_body) // 4)}, status=200)
 
         parsed_anth_payload: dict[str, Any] | None = None
         if raw_body:

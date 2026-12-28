@@ -467,6 +467,7 @@ def provision_gemini_home(
         "model": {
             "compressionThreshold": 0.99 if disable_auto_compact else 0.5,
             "skipNextSpeakerCheck": True,
+            "disableLoopDetection": True,
         },
         "security": {
             "auth": {"selectedType": "gemini-api-key"},
@@ -479,6 +480,14 @@ def provision_gemini_home(
             dot_gemini / "settings.json",
             json.dumps(settings, ensure_ascii=False, indent=2),
         )
+        # Clean up stale projects.json.*.tmp artifacts left if unselected launcher panes were terminated mid-write
+        cutoff = time.time() - 20.0
+        for stale_tmp in dot_gemini.glob("projects.json.*.tmp"):
+            try:
+                if stale_tmp.stat().st_mtime < cutoff:
+                    stale_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     child_env = {
         "GEMINI_CLI_HOME": str(gemini_home),

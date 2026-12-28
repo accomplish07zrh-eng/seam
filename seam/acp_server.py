@@ -26,11 +26,13 @@ class SeamAcpServer:
         default_engine: EngineName = "codex",
         codex_cmd: list[str] | None = None,
         claude_cmd: list[str] | None = None,
+        gemini_cmd: list[str] | None = None,
     ) -> None:
         self.seam_home = (seam_home or default_seam_home()).resolve()
         self.default_engine: EngineName = default_engine
         self._codex_cmd = codex_cmd
         self._claude_cmd = claude_cmd
+        self._gemini_cmd = gemini_cmd
         self._sessions: dict[str, DualEngineOrchestrator] = {}
         self._write_lock = asyncio.Lock()
 
@@ -273,6 +275,7 @@ class SeamAcpServer:
             pinned_goal=pinned_goal.strip(),
             codex_cmd=self._codex_cmd,
             claude_cmd=self._claude_cmd,
+            gemini_cmd=self._gemini_cmd,
         )
         orch = DualEngineOrchestrator(
             cfg,
