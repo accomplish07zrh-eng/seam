@@ -235,7 +235,7 @@ def test_full_jsonl_summary_past_400_lines_and_strict_expected_session_id(tmp_pa
     assert "godot/npc/pose_audit.gd" in cx_sum.touched_files
     assert any("npc_pose.gd" in c["command"] for c in cx_sum.recent_commands)
 
-    # Emergency fallback (no <handoff_packet>) uses mined files/goal/summary — ZERO double-boilerplate!
+    # Emergency fallback (no <handoff_packet>) keeps rich mined XML invisibly, and uses crisp standard left-pane phrasing!
     fb_pkt = extract_or_synthesize_handoff(
         part_index=1,
         status="error_recovery",
@@ -254,7 +254,7 @@ def test_full_jsonl_summary_past_400_lines_and_strict_expected_session_id(tmp_pa
     assert "npc_pose.gd" in fb_pkt.verified
     fb_phrase = build_visible_continuation_phrase(fb_pkt)
     assert "承接上段进度，继续：承接上段进度" not in fb_phrase
-    assert "新版审计已跑过少年和奶奶的全部动作" in fb_phrase or "【W01" in fb_phrase
+    assert "脱敏轨迹" in fb_phrase and len(fb_phrase) <= 80
 
 
 def test_normal_multiturn_and_busy_hard_rollover_always_ask_closing_ai_for_real_handoff(tmp_path: Path):

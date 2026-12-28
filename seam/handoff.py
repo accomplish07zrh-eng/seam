@@ -173,24 +173,26 @@ def build_visible_continuation_phrase(
     *,
     pinned_goal: str | None = None,
 ) -> str:
-    """Return the closing AI's own concrete `<opening_line>` verbatim, or distill concrete next steps on emergency fallback."""
-    # 1. Genuine closing-AI authored `<opening_line>`: use directly with ZERO boilerplate wrapper!
+    """Return the closing AI's own `<opening_line>` on normal rollover, or clean standard phrasing on emergency fallback."""
+    # 1. Genuine closing-AI authored `<opening_line>`: use verbatim with ZERO boilerplate wrapper!
     authored = " ".join((packet.opening_line or "").split()).strip()
     if authored and authored.lower() != "none" and not authored.startswith(_BOILERPLATE_NEXT_PREFIXES):
         return authored[:220]
 
-    # 2. Extract first concrete non-boilerplate step from `<next_actions>`
+    # 2. Emergency synthesized fallback (`synthesized=True`, e.g. HTTP 400 / 97+ cap / timeout):
+    #    Keep the visible left-pane line clean & concise (full mined goal/files/commands/transcript ride invisibly in system prompt!).
+    if packet.synthesized:
+        if pinned_goal and pinned_goal.strip():
+            g_short = " ".join(pinned_goal.strip().splitlines()[0].split()).rstrip("。.;；")[:64]
+            return f"继续围绕「{g_short}」推进，核对当前工作区改动与上段脱敏轨迹后完成剩余任务并验证通过。"
+        return "承接上段最新状态，核对当前工作区改动与脱敏轨迹后继续完成剩余任务并验证通过。"
+
+    # 3. Non-synthesized closing-AI card without `<opening_line>`: distill first concrete step from `<next_actions>`
     next_raw = (packet.next_actions or "").strip()
     first_step = ""
-    fallback_summary = ""
     for line in next_raw.splitlines():
         s = re.sub(r"^\s*(?:\d+[\.\)）、]|[-*•])\s*", "", line).strip()
-        if not s:
-            continue
-        if s.startswith("上段末段摘要:"):
-            fallback_summary = s.split(":", 1)[1].strip()
-            continue
-        if not s.startswith(_BOILERPLATE_NEXT_PREFIXES):
+        if s and not s.startswith(_BOILERPLATE_NEXT_PREFIXES):
             first_step = s
             break
     if first_step:
@@ -200,25 +202,10 @@ def build_visible_continuation_phrase(
             return f"围绕「{g_short}」，直接执行：{first_step}。"
         return f"{first_step}。"
 
-    # 3. Emergency synthesized fallback: synthesize from REAL progress + modified files + real goal (never generic double-template!)
-    goal_ref = (pinned_goal or "").strip() or (
-        packet.goal.strip() if packet.goal and packet.goal not in ("none", "继续当前仓库开发任务") else ""
-    )
-    goal_short = " ".join(goal_ref.splitlines()[0].split())[:64] if goal_ref else ""
-    mod_ref = (
-        packet.modified_files.strip()[:90]
-        if packet.modified_files and packet.modified_files.strip().lower() != "none"
-        else ""
-    )
-    if fallback_summary:
-        snip = " ".join(fallback_summary.split()).rstrip("。.;；")[:130]
-        prefix = f"围绕「{goal_short}」，" if goal_short else ""
-        return f"{prefix}紧接上段进展（{snip}）继续完成剩余改动与验证。"
-    if goal_short and mod_ref:
-        return f"继续「{goal_short}」，核对已改动文件（{mod_ref}）并推进剩余实现与测试验证。"
-    if goal_short:
-        return f"继续推进「{goal_short}」，基于上段脱敏轨迹与当前工作区完成剩余改动与验收。"
-    return "基于上段脱敏轨迹与当前工作区最新状态，直接完成剩余改动与验证。"
+    if pinned_goal and pinned_goal.strip():
+        g_short = " ".join(pinned_goal.strip().splitlines()[0].split()).rstrip("。.;；")[:64]
+        return f"继续围绕「{g_short}」推进，核对当前工作区改动与上段脱敏轨迹后完成剩余任务并验证通过。"
+    return "承接上段最新状态，核对当前工作区改动与脱敏轨迹后继续完成剩余任务并验证通过。"
 
 
 def build_closing_handoff_prompt(reason: str, *, pinned_goal: str | None = None) -> str:
