@@ -805,7 +805,9 @@ class DualEngineOrchestrator:
         assert self.metrics is not None
         old_p = self.metrics.part_index
         steers = list(self._part_interjections)
-        if not self.config.auto_continue or self._auto_rollovers_used >= self.config.max_auto_rollovers:
+        if not self.config.auto_continue or (
+            self.config.max_auto_rollovers >= 0 and self._auto_rollovers_used >= self.config.max_auto_rollovers
+        ):
             self.pending_handoff = packet
             self.stage = "ready_to_rotate"
             self._emit_status()

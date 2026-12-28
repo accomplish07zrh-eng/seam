@@ -105,11 +105,15 @@ class WorkspaceSupervisor:
         thresholds: HandoffThresholds | None = None,
         max_auto_rollovers: int | None = None,
         dlp_guard: bool = True,
+        initial_goal_enabled: bool = False,
+        initial_pinned_goal: str = "",
     ) -> None:
         self.cwd = cwd.resolve()
         self.seam_home = (seam_home or default_seam_home()).resolve()
         self.initial_engine = initial_engine
         self.resume_query = resume_query
+        self.initial_goal_enabled = bool(initial_goal_enabled or (initial_pinned_goal and initial_pinned_goal.strip()))
+        self.initial_pinned_goal = (initial_pinned_goal or "").strip()
 
         prefs = self._load_prefs()
         self.dlp_guard = bool(prefs.get("dlp_guard", True)) if dlp_guard else False
@@ -122,10 +126,13 @@ class WorkspaceSupervisor:
         else:
             self.thresholds = self._thresholds_from_soft(soft_calls, soft_tokens)
 
+        # No upper cap on max_auto_rollovers! `< 0` means unlimited (`∞`), `0` disables auto-rollover, `>= 1` exact limit.
         if max_auto_rollovers is not None:
-            self.max_auto_rollovers = max(0, min(20, max_auto_rollovers))
+            self.max_auto_rollovers = -1 if max_auto_rollovers < 0 else int(max_auto_rollovers)
+            self.auto_enabled = self.max_auto_rollovers != 0
         else:
-            self.max_auto_rollovers = max(0, min(20, int(prefs.get("max_auto_rollovers", 5))))
+            raw_pref = int(prefs.get("max_auto_rollovers", 5))
+            self.max_auto_rollovers = -1 if raw_pref < 0 else raw_pref
 
         self.creds: SeamCredentials = load_credentials(self.seam_home)
         self.codex_bin = discover_codex_binary()
@@ -142,8 +149,8 @@ class WorkspaceSupervisor:
         self._launched_model: str = self.session_model
         self._launched_effort: str = self.session_effort
         self._sidebar_model_override: bool = False
-        self.goal_enabled: bool = False
-        self.pinned_goal: str = ""
+        self.goal_enabled: bool = self.initial_goal_enabled
+        self.pinned_goal: str = self.initial_pinned_goal
         self.last_rollover_summary: dict[str, Any] | None = None
 
         self.part_index: int = 1
@@ -264,6 +271,13 @@ class WorkspaceSupervisor:
             ),
             encoding="utf-8",
         )
+
+    def _has_auto_budget(self) -> bool:
+        """Return True when auto-rollover budget remains (`< 0` means unlimited `∞`)."""
+        return self.max_auto_rollovers < 0 or self.auto_used < self.max_auto_rollovers
+
+    def _auto_max_label(self) -> str:
+        return "∞" if self.max_auto_rollovers < 0 else str(self.max_auto_rollovers)
 
     def _active_pinned_goal(self) -> str | None:
         if self.goal_enabled and self.pinned_goal.strip():
@@ -655,7 +669,7 @@ class WorkspaceSupervisor:
                                 self._hard_stop_triggered = True
                             is_auto_roll = self._closing_handoff_is_auto
                             roll_reason = self._closing_handoff_reason or f"calls={t.api_calls}/{self.thresholds.soft_calls}"
-                            if (not is_auto_roll) or (self.auto_used < self.max_auto_rollovers):
+                            if (not is_auto_roll) or self._has_auto_budget():
                                 self.stage = "rolling"
                                 asyncio.create_task(
                                     self._rollover_native_part(
@@ -666,7 +680,7 @@ class WorkspaceSupervisor:
                                     )
                                 )
                             else:
-                                self.notice = f"已达连续续接上限({self.max_auto_rollovers})，请点 [立即换段]"
+                                self.notice = f"已达连续续接上限({self._auto_max_label()})，请点 [立即换段]"
 
                     elif self.auto_enabled and not self._part_confirmed_complete:
                         # 1. Emergency no-extra-call ceiling (97 calls / 243K): wait for in_flight == 0 first, NEVER abort mid-stream!
@@ -676,7 +690,7 @@ class WorkspaceSupervisor:
                                 if t.api_calls >= self.thresholds.no_extra_call_calls
                                 else f"emergency_ctx={t.last_input_tokens // 1000}K/{self.thresholds.no_extra_call_tokens // 1000}K"
                             )
-                            if self.auto_used < self.max_auto_rollovers:
+                            if self._has_auto_budget():
                                 if t.in_flight > 0:
                                     self._pending_safe_stop = (reason, True, True)
                                     self.notice = f"达极限水位({reason})，等待当前回复完整结束再安全切段…"
@@ -694,7 +708,7 @@ class WorkspaceSupervisor:
                                         )
                                     )
                             else:
-                                self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
+                                self.notice = f"已达连续上限({self._auto_max_label()})，请点 [立即换段]"
 
                         # 2. Runaway busy agent hitting hard watermark (93 calls / 235K):
                         #    NEVER abort an in-flight upstream response! Wait for `in_flight == 0` (hooked at ~ms in on_telemetry),
@@ -705,7 +719,7 @@ class WorkspaceSupervisor:
                                 if t.api_calls >= self.thresholds.hard_calls
                                 else f"hard_ctx={t.last_input_tokens // 1000}K/{self.thresholds.hard_tokens // 1000}K"
                             )
-                            if self.auto_used < self.max_auto_rollovers:
+                            if self._has_auto_budget():
                                 if t.in_flight > 0:
                                     self._pending_safe_stop = (reason, True, False)
                                     self.notice = f"达高水位({reason})，等待当前回复完整结束再写交接卡…"
@@ -720,7 +734,7 @@ class WorkspaceSupervisor:
                                         )
                                     )
                             else:
-                                self.notice = f"已达连续上限({self.max_auto_rollovers})，请点 [立即换段]"
+                                self.notice = f"已达连续上限({self._auto_max_label()})，请点 [立即换段]"
 
                         # 3. Normal soft watermark (85 calls / 215K) & truly idle:
                         #    ALWAYS ask closing AI to write a genuine <handoff_packet> + <opening_line> before rollover!
@@ -730,8 +744,8 @@ class WorkspaceSupervisor:
                                 if t.api_calls >= self.thresholds.soft_calls
                                 else f"ctx={t.last_input_tokens // 1000}K/{self.thresholds.soft_tokens // 1000}K"
                             )
-                            if self.auto_used >= self.max_auto_rollovers:
-                                self.notice = f"已达连续续接上限({self.max_auto_rollovers})，请点 [立即换段]"
+                            if not self._has_auto_budget():
+                                self.notice = f"已达连续续接上限({self._auto_max_label()})，请点 [立即换段]"
                             else:
                                 self._sync_native_jsonl_metadata()
                                 already_has_card = bool(
@@ -1066,8 +1080,8 @@ class WorkspaceSupervisor:
         self._launched_model = self.session_model
         self._launched_effort = self.session_effort
         self._sidebar_model_override = False
-        self.goal_enabled = False
-        self.pinned_goal = ""
+        self.goal_enabled = self.initial_goal_enabled
+        self.pinned_goal = self.initial_pinned_goal
         self.last_rollover_summary = None
         self.part_index = 1
         self.part_user_turns = 0
@@ -1195,10 +1209,14 @@ class WorkspaceSupervisor:
             await self._push_hud_state()
         elif name == "adjust_auto":
             delta = int(arg) if arg.lstrip("-+").isdigit() else 0
-            self.max_auto_rollovers = max(0, min(20, self.max_auto_rollovers + delta))
-            self.auto_enabled = self.max_auto_rollovers > 0
+            if self.max_auto_rollovers < 0:
+                if delta < 0:
+                    self.max_auto_rollovers = 200
+            else:
+                self.max_auto_rollovers = max(0, self.max_auto_rollovers + delta)
+            self.auto_enabled = self.max_auto_rollovers != 0
             self._save_prefs()
-            self.notice = f"连续自动续接上限 → {self.max_auto_rollovers} 段"
+            self.notice = f"连续自动续接上限 → {self._auto_max_label()} 段"
             await self._push_hud_state()
         elif name == "adjust_calls":
             delta = int(arg) if arg.lstrip("-+").isdigit() else 0
@@ -1318,12 +1336,20 @@ class WorkspaceSupervisor:
                 await self._handle_action("set_goal", rest)
         elif cmd == "undo":
             await self._handle_action("undo_delete", rest)
-        elif cmd in ("auto", "max-auto") and rest.isdigit():
-            self.max_auto_rollovers = max(0, min(20, int(rest)))
-            self.auto_enabled = self.max_auto_rollovers > 0
-            self._save_prefs()
-            self.notice = f"连续续接上限 → {self.max_auto_rollovers}"
-            await self._push_hud_state()
+        elif cmd in ("auto", "max-auto") and rest:
+            rl = rest.strip().lower()
+            if rl in ("inf", "unlimited", "infinity", "∞", "无上限", "无限", "-1"):
+                self.max_auto_rollovers = -1
+                self.auto_enabled = True
+                self._save_prefs()
+                self.notice = "连续续接上限 → ∞ (无上限)"
+                await self._push_hud_state()
+            elif rl.isdigit():
+                self.max_auto_rollovers = max(0, int(rl))
+                self.auto_enabled = self.max_auto_rollovers != 0
+                self._save_prefs()
+                self.notice = f"连续续接上限 → {self._auto_max_label()}"
+                await self._push_hud_state()
         elif cmd in ("calls", "soft-calls") and rest.isdigit():
             self.thresholds = self._thresholds_from_soft(int(rest), self.thresholds.soft_tokens)
             self._save_prefs()
@@ -1403,8 +1429,8 @@ class WorkspaceSupervisor:
         self._launched_model = self.session_model
         self._launched_effort = self.session_effort
         self._sidebar_model_override = False
-        self.goal_enabled = False
-        self.pinned_goal = ""
+        self.goal_enabled = self.initial_goal_enabled
+        self.pinned_goal = self.initial_pinned_goal
         self.last_rollover_summary = None
         self.auto_used = 0
         self._consecutive_error_recoveries = 0

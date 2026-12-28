@@ -46,7 +46,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-c", "--continue", dest="continue_latest", action="store_true", help="Resume latest isolated seam session")
     p.add_argument("-r", "--resume", nargs="?", const="__LATEST__", default=None, help="Resume session by ID, suffix, thread_id, or title")
     p.add_argument("--no-dlp-guard", action="store_true", help="Start with real-time DLP shield disabled")
-    p.add_argument("--max-auto-rollovers", type=int, default=None, help="Max consecutive automatic rollovers (default: saved pref or 5)")
+    p.add_argument(
+        "--max-auto-rollovers",
+        "--max-auto",
+        dest="max_auto_rollovers",
+        type=str,
+        default=None,
+        help="Max consecutive automatic rollovers (any integer e.g. 200, or inf / -1 for unlimited)",
+    )
+    p.add_argument(
+        "--goal",
+        nargs="?",
+        const="__ON__",
+        default=None,
+        help="Start in 🎯Goal mode (optionally with an initial pinned goal string)",
+    )
     p.add_argument("--soft-calls", type=int, default=None, help="Soft rollover call threshold (default: saved pref or 85)")
     p.add_argument("--soft-tokens", type=int, default=None, help="Soft rollover input token threshold (default: 215000)")
     p.add_argument("command", nargs="?", default=None, help="Subcommand: codex | claude | gemini | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
@@ -148,12 +162,66 @@ def _cmd_lineage(seam_home: Path, args: list[str]) -> int:
     return 0
 
 
+def _parse_max_auto_value(raw: str | int | None) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, int):
+        return -1 if raw < 0 else raw
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    if s in ("inf", "unlimited", "infinity", "∞", "无上限", "无限"):
+        return -1
+    val = int(s)
+    return -1 if val < 0 else val
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     ns = parser.parse_args(argv)
     seam_home = (ns.seam_home or default_seam_home()).expanduser().resolve()
     cmd = (ns.command or "").lower()
     sub_args: list[str] = list(ns.args or [])
+
+    # Allow `--max-auto` / `--max-auto-rollovers` / `--goal` / `--cwd` / `--soft-calls` / `--soft-tokens`
+    # AFTER `codex` / `claude` / `gemini` subcommands as well!
+    if cmd in ("codex", "claude", "gemini") and sub_args:
+        i = 0
+        rem: list[str] = []
+        while i < len(sub_args):
+            tok = sub_args[i]
+            if tok in ("--max-auto", "--max-auto-rollovers") and i + 1 < len(sub_args):
+                ns.max_auto_rollovers = sub_args[i + 1]
+                i += 2
+            elif tok.startswith(("--max-auto=", "--max-auto-rollovers=")):
+                ns.max_auto_rollovers = tok.split("=", 1)[1]
+                i += 1
+            elif tok == "--goal":
+                if i + 1 < len(sub_args) and not sub_args[i + 1].startswith("-"):
+                    ns.goal = sub_args[i + 1]
+                    i += 2
+                else:
+                    ns.goal = "__ON__"
+                    i += 1
+            elif tok.startswith("--goal="):
+                ns.goal = tok.split("=", 1)[1] or "__ON__"
+                i += 1
+            elif tok == "--cwd" and i + 1 < len(sub_args):
+                ns.cwd = Path(sub_args[i + 1])
+                i += 2
+            elif tok == "--soft-calls" and i + 1 < len(sub_args):
+                ns.soft_calls = int(sub_args[i + 1])
+                i += 2
+            elif tok == "--soft-tokens" and i + 1 < len(sub_args):
+                ns.soft_tokens = int(sub_args[i + 1])
+                i += 2
+            elif tok == "--no-dlp-guard":
+                ns.no_dlp_guard = True
+                i += 1
+            else:
+                rem.append(tok)
+                i += 1
+        sub_args = rem
 
     if cmd == "check":
         return _cmd_check(seam_home)
@@ -210,14 +278,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if (ns.soft_calls is not None or ns.soft_tokens is not None)
         else None
     )
+    goal_enabled = ns.goal is not None
+    pinned_goal = "" if (ns.goal in (None, "__ON__")) else str(ns.goal).strip()
     sup = WorkspaceSupervisor(
         cwd=ns.cwd,
         seam_home=seam_home,
         initial_engine=initial_engine,
         resume_query=resume_query,
         thresholds=thresholds,
-        max_auto_rollovers=ns.max_auto_rollovers,
+        max_auto_rollovers=_parse_max_auto_value(ns.max_auto_rollovers),
         dlp_guard=not ns.no_dlp_guard,
+        initial_goal_enabled=goal_enabled,
+        initial_pinned_goal=pinned_goal,
     )
     return asyncio.run(sup.run())
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.13) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
+ * seam-host-node (v0.1.14) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
  * & 4-Layer Progressive Vertical Dock.
  *
  * Craft highlights:
@@ -1078,9 +1078,10 @@ function buildClickableSidebar(rows, sideW, leftW) {
 
   // === LAYER ②: ↻ 接续实况（动态交接展示 + 随时可切 Goal/自由）===
   const goalOn = Boolean(hud.goal_enabled);
-  const autoOn = hud.auto_enabled !== false && hud.auto_max > 0;
+  const autoOn = hud.auto_enabled !== false && hud.auto_max !== 0;
+  const autoMaxLabel = hud.auto_max < 0 ? "∞" : String(hud.auto_max);
   const goalPill = goalOn ? "🎯Goal" : "🌊自由";
-  const rHdrLeft = ` ↻ 接续 ${hud.auto_used}/${hud.auto_max} `;
+  const rHdrLeft = ` ↻ 接续 ${hud.auto_used}/${autoMaxLabel} `;
   const rGap = Math.max(1, innerW - strWidth(rHdrLeft) - strWidth(goalPill) - 4);
   pushRow([
     { text: rHdrLeft, style: autoOn ? FG_GRAY : FG_DARK },
@@ -1188,7 +1189,7 @@ function buildClickableSidebar(rows, sideW, leftW) {
   const summaryRight = state.tunersExpanded ? "[▾]" : "[▸]";
   const summaryTxt = state.tunersExpanded
     ? " ⚙ 调节参数"
-    : ` ⚙ ${hud.auto_max}段·${hud.soft_calls}轮·${Math.floor(hud.soft_tokens / 1000)}K·${shortModel(hud.model)}`;
+    : ` ⚙ ${autoMaxLabel}段·${hud.soft_calls}轮·${Math.floor(hud.soft_tokens / 1000)}K·${shortModel(hud.model)}`;
   const tGap = Math.max(1, innerW - strWidth(summaryTxt) - 4);
   pushRow([
     {
@@ -1219,16 +1220,16 @@ function buildClickableSidebar(rows, sideW, leftW) {
         text: "[-]",
         style: BOLD + BG_BTN + FG_CYAN,
         onClick: () => {
-          state.hud.auto_max = Math.max(0, state.hud.auto_max - 1);
+          state.hud.auto_max = state.hud.auto_max < 0 ? 200 : Math.max(0, state.hud.auto_max - 1);
           sendEvent({ type: "action", name: "adjust_auto", arg: "-1" });
         },
       },
-      { text: ` ${hud.auto_used}/${hud.auto_max} `, style: BOLD + FG_WHITE },
+      { text: ` ${hud.auto_used}/${autoMaxLabel} `, style: BOLD + FG_WHITE },
       {
         text: "[+]",
         style: BOLD + BG_BTN + FG_CYAN,
         onClick: () => {
-          state.hud.auto_max = Math.min(20, state.hud.auto_max + 1);
+          if (state.hud.auto_max >= 0) state.hud.auto_max = state.hud.auto_max + 1;
           sendEvent({ type: "action", name: "adjust_auto", arg: "1" });
         },
       },
