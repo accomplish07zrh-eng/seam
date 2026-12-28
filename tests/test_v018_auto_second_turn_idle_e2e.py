@@ -89,12 +89,12 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
         sup._send_cmd = _fake_send  # type: ignore[method-assign]
         sup._rollover_native_part = _fake_rollover  # type: ignore[method-assign]
 
-        # Simulate finishing early at 24 calls (< 85) and sitting idle for 15 seconds with only 1 user turn!
+        # Simulate finishing early at 24 calls (< 85) and sitting idle for 50 seconds with only 1 user turn!
         sup.proxy.telemetry.api_calls = 24
         sup.proxy.telemetry.last_input_tokens = 80_000
         sup.proxy.telemetry.in_flight = 0
         sup.proxy.telemetry.last_response_has_tool_call = False
-        sup.proxy.telemetry.last_activity_ts = time.time() - 15.0
+        sup.proxy.telemetry.last_activity_ts = time.time() - 50.0
 
         ticker = asyncio.create_task(sup._hud_ticker())
         try:
@@ -102,12 +102,15 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
             submits = [c for c in sent_cmds if c.get("type") == "submit_pty_prompt"]
             assert len(submits) == 1
             assert "mahjong.ts" in submits[0]["text"]
+            assert "无需再调用工具" in submits[0]["text"]
+            assert "git status" not in submits[0]["text"]
             assert sup._early_verify_turn_sent is True
+            assert sup._part_confirmed_complete is True
             # Must NOT trigger a Part rollover!
             assert rollovers == []
 
-            # Even if it idles again later, must NOT spam a 2nd auto-verify prompt!
-            sup.proxy.telemetry.last_activity_ts = time.time() - 20.0
+            # Even if it idles again later, must NOT spam a 2nd auto-close prompt!
+            sup.proxy.telemetry.last_activity_ts = time.time() - 60.0
             await asyncio.sleep(1.1)
             assert len([c for c in sent_cmds if c.get("type") == "submit_pty_prompt"]) == 1
         finally:
@@ -117,7 +120,7 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
             except asyncio.CancelledError:
                 pass
 
-        # Verify: even if auto_enabled=False and api_calls=2 (short Part 2 wrap-up), guard_two_turns STILL fires!
+        # Verify: even if auto_enabled=False and api_calls=2 (short Part 2 wrap-up), guard_two_turns STILL fires lightweight close!
         sup3 = WorkspaceSupervisor(cwd=tmp_path, seam_home=seam_home, initial_engine="claude")
         sup3.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
         sup3.store = SessionStore(cwd=tmp_path, engine="claude", seam_home=seam_home, lazy=False)
@@ -136,12 +139,15 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
         sup3.proxy.telemetry.api_calls = 2
         sup3.proxy.telemetry.in_flight = 0
         sup3.proxy.telemetry.last_response_has_tool_call = False
-        sup3.proxy.telemetry.last_activity_ts = time.time() - 20.0
+        sup3.proxy.telemetry.last_activity_ts = time.time() - 50.0
 
         ticker3 = asyncio.create_task(sup3._hud_ticker())
         try:
             await asyncio.wait_for(ev3.wait(), timeout=3.0)
-            assert any(c.get("type") == "submit_pty_prompt" and "git status" in c.get("text", "") for c in cmds3)
+            assert any(
+                c.get("type") == "submit_pty_prompt" and "交付物与验收结果" in c.get("text", "") and "无需再调用工具" in c.get("text", "")
+                for c in cmds3
+            )
         finally:
             ticker3.cancel()
             try:
@@ -149,7 +155,7 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
             except asyncio.CancelledError:
                 pass
 
-        # Verify: if session ALREADY has 2 real user turns, early-idle auto-verify MUST NOT fire!
+        # Verify: if session ALREADY has 2 real user turns, early-idle auto-close MUST NOT fire!
         sup2 = WorkspaceSupervisor(cwd=tmp_path, seam_home=seam_home, initial_engine="claude")
         sup2.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
         sup2.store = SessionStore(cwd=tmp_path, engine="claude", seam_home=seam_home, lazy=False)
@@ -163,7 +169,7 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
         sup2.proxy.telemetry.api_calls = 24
         sup2.proxy.telemetry.in_flight = 0
         sup2.proxy.telemetry.last_response_has_tool_call = False
-        sup2.proxy.telemetry.last_activity_ts = time.time() - 20.0
+        sup2.proxy.telemetry.last_activity_ts = time.time() - 60.0
 
         ticker2 = asyncio.create_task(sup2._hud_ticker())
         try:

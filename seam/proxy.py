@@ -206,6 +206,26 @@ class SeamLoopbackProxy:
             max_tok = int(gcfg.get("maxOutputTokens") or 0)
             if not has_tools and 0 < max_tok <= 1024:
                 return True
+        is_responses = "/responses" in p or ("input" in payload and "messages" not in payload and "contents" not in payload)
+        if is_responses and not payload.get("tools"):
+            inp = payload.get("input")
+            if isinstance(inp, list) and inp:
+                for item in reversed(inp):
+                    if not isinstance(item, dict) or item.get("role") != "user":
+                        continue
+                    content = item.get("content")
+                    txt = ""
+                    if isinstance(content, str):
+                        txt = content
+                    elif isinstance(content, list):
+                        txt = " ".join(
+                            str(b.get("text") or "")
+                            for b in content
+                            if isinstance(b, dict) and b.get("text")
+                        )
+                    if txt.lstrip().lower().startswith("generate a concise, single-line task title"):
+                        return True
+                    break
         return False
 
     def reset_part_telemetry(self) -> None:

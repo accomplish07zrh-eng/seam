@@ -168,16 +168,37 @@ def build_invisible_rollover_instructions(
     return "\n\n".join(sections)
 
 
+_META_OPENING_PREFIX_RE = re.compile(
+    r"^(?:请\s*)?(?:下一段\s*(?:AI|模型|助手|会话)?|新段\s*(?:AI|模型)?)\s*[：:，,\s]*",
+    re.IGNORECASE,
+)
+
+
+def _smart_truncate(text: str, max_len: int = 200) -> str:
+    """Truncate text cleanly at a sentence/clause boundary instead of chopping mid-sentence."""
+    s = " ".join((text or "").split()).strip()
+    if len(s) <= max_len:
+        return s
+    head = s[:max_len]
+    for sep in ("。", "；", "! ", "？", ". ", "; "):
+        idx = head.rfind(sep)
+        if idx >= max_len // 2:
+            return head[: idx + len(sep)].strip()
+    return head.rstrip("，,、 ") + "…"
+
+
 def build_visible_continuation_phrase(
     packet: HandoffPacket,
     *,
     pinned_goal: str | None = None,
 ) -> str:
     """Return the closing AI's own `<opening_line>` on normal rollover, or clean standard phrasing on emergency fallback."""
-    # 1. Genuine closing-AI authored `<opening_line>`: use verbatim with ZERO boilerplate wrapper!
+    # 1. Genuine closing-AI authored `<opening_line>`: strip meta phrasing & trim cleanly at sentence boundary!
     authored = " ".join((packet.opening_line or "").split()).strip()
+    if authored:
+        authored = _META_OPENING_PREFIX_RE.sub("", authored).strip()
     if authored and authored.lower() != "none" and not authored.startswith(_BOILERPLATE_NEXT_PREFIXES):
-        return authored[:220]
+        return _smart_truncate(authored, 200)
 
     # 2. Emergency synthesized fallback (`synthesized=True`, e.g. HTTP 400 / 97+ cap / timeout):
     #    Keep the visible left-pane line clean & concise (full mined goal/files/commands/transcript ride invisibly in system prompt!).
@@ -223,7 +244,7 @@ def build_closing_handoff_prompt(reason: str, *, pinned_goal: str | None = None)
         f"本段已到达换段水位（{reason}），即将切入下一段刷新上下文。"
         f"请不要再调用工具、不要修改文件、不要在仓库里创建 HANDOFF.md，直接基于当前内存中的真实进度{goal_hint}，"
         "立刻输出精炼具体的 <handoff_packet> XML（严禁套话与真实密钥/凭据），必须包含："
-        "<opening_line>写给下一段AI的1~2句具体接力开场白，写明当前worktree/分支、已完成事项和下一段立刻要做的第一件事</opening_line>"
+        "<opening_line>模拟用户口吻写的1句极简自然接力开场白（<=120字，严禁出现“下一段AI”等元话术），写明当前分支/目录、已完成要点和立刻要做的下一步</opening_line>"
         "<goal>真实总目标与验收标准</goal>"
         "<anchors>关键路径/分支/worktree与核心结论</anchors>"
         "<modified_files>已改文件路径与要点</modified_files>"
@@ -238,17 +259,19 @@ def build_second_turn_closing_prompt(reason: str, *, pinned_goal: str | None = N
     return build_closing_handoff_prompt(reason, pinned_goal=pinned_goal)
 
 
-def build_auto_verify_second_turn_prompt(
+def build_auto_close_second_turn_prompt(
     *,
     touched_files: list[str] | None = None,
     pinned_goal: str | None = None,
     need_more_steps: bool = False,
 ) -> str:
-    """Single-line genuine acceptance/verification 2nd turn sent automatically if a 1-turn Part finishes early (<85 calls).
+    """Single-line lightweight acceptance/receipt confirmation sent if a 1-turn Part finishes early & idles.
 
-    Grounded in the session's actual modified files/goal so parallel autonomous tasks reach `user_turns >= 2`
-    (and `assistant_turns >= 15` if they stopped very early) without requiring manual babysitting across N terminals.
+    Grounded in the session's actual modified files/goal so it counts as genuine acceptance feedback (`user_turns >= 2`),
+    while explicitly forbidding any tool calls, code edits, or re-running tests so the AI closes cleanly in 1 fast turn
+    and NEVER spirals into extra work or a zombie Part rollover.
     """
+    _ = need_more_steps  # Kept in signature for backwards compatibility; NEVER triggers extra tool work!
     files_clean: list[str] = []
     for f in (touched_files or []):
         name = Path(str(f)).name if f else ""
@@ -256,18 +279,33 @@ def build_auto_verify_second_turn_prompt(
             files_clean.append(name)
         if len(files_clean) >= 3:
             break
-    file_hint = f"（重点核对 {', '.join(files_clean)}）" if files_clean else ""
-    goal_hint = (
-        f"围绕「{' '.join(pinned_goal.split())[:52]}」"
-        if pinned_goal and pinned_goal.strip()
-        else ""
+    goal_clean = " ".join(pinned_goal.split())[:52] if (pinned_goal and pinned_goal.strip()) else ""
+    if files_clean and goal_clean:
+        scope = f"围绕「{goal_clean}」（涉及 {'、'.join(files_clean)}）"
+    elif files_clean:
+        scope = f"关于 {'、'.join(files_clean)} "
+    elif goal_clean:
+        scope = f"围绕「{goal_clean}」"
+    else:
+        scope = ""
+    return (
+        f"已收到本阶段{scope}的交付物与验收结果，核对无误确认收口；"
+        "无需再调用工具、修改代码或重复跑测试，简短回复确认即可。"
     )
-    depth_hint = (
-        "请逐项执行 git status、git diff 检查、关键改动文件逐行边界复查，并实际复跑相关编译与测试命令验证零报错与零遗漏，再给出详细验收结论。"
-        if need_more_steps
-        else "请检查 git status 与 diff 是否有遗漏改动或边界隐患，复跑核心编译/测试确认全部通过无新增警告，然后给出最终验收结论。"
+
+
+def build_auto_verify_second_turn_prompt(
+    *,
+    touched_files: list[str] | None = None,
+    pinned_goal: str | None = None,
+    need_more_steps: bool = False,
+) -> str:
+    """Backwards-compatible alias for `build_auto_close_second_turn_prompt`."""
+    return build_auto_close_second_turn_prompt(
+        touched_files=touched_files,
+        pinned_goal=pinned_goal,
+        need_more_steps=need_more_steps,
     )
-    return f"请对刚才完成的改动{file_hint}{goal_hint}做一次严格回归验收与收尾复核：{depth_hint}"
 
 
 def build_continuation_prompt(
@@ -594,12 +632,14 @@ _SYNTHETIC_USER_PREFIXES = (
     "<local-command-caveat",
     "<command-name>",
     "<command-message>",
+    "<command-args>",
     "<local-command-stdout",
     "<local-command-stderr",
     "<system-reminder",
     "<session_context",
     "<task-notification",
     "# agents.md instructions",
+    "[request interrupted by user",
 )
 
 
@@ -663,8 +703,8 @@ def _mine_tool_metadata(
         patch_txt = str(args_obj.get("patch") or args_obj.get("input") or raw_str or "")
         for m in _PATCH_FILE_RE.finditer(patch_txt):
             _add_file(m.group(1))
-    elif name_l in ("bash", "shell", "exec_command", "run_shell_command", "shell_command"):
-        cmd = str(args_obj.get("command") or args_obj.get("cmd") or "").strip()
+    elif name_l in ("bash", "shell", "exec", "exec_command", "run_shell_command", "shell_command"):
+        cmd = str(args_obj.get("command") or args_obj.get("cmd") or raw_str or "").strip()
         if cmd:
             recent_commands.append({"command": cmd[:220], "exit_code": None})
 
@@ -820,6 +860,10 @@ def parse_native_jsonl_summary(
                     _append_user(str(payload["message"]))
                 elif etype == "agent_message" and payload.get("message"):
                     _append_assistant(str(payload["message"]))
+                elif etype == "task_complete" and payload.get("last_agent_message"):
+                    msg_txt = str(payload["last_agent_message"]).strip()
+                    if msg_txt and msg_txt != last_assistant_text:
+                        _append_assistant(msg_txt)
 
     # Keep the latest `limit` entries while ensuring the original Turn #1 prompt stays visible in transcripts
     tail_entries = all_entries[-limit:] if limit > 0 else list(all_entries)

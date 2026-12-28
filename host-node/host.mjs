@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.7) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
+ * seam-host-node (v0.1.10) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
  * & 4-Layer Progressive Vertical Dock.
  *
  * Craft highlights:
@@ -304,6 +304,7 @@ const state = {
 
 let ipcSocket = null;
 let exiting = false;
+let lastTypingNotifyMs = 0;
 
 function sendEvent(ev) {
   if (ipcSocket && !ipcSocket.destroyed) {
@@ -391,8 +392,8 @@ function setMouseCapture(enabled) {
 function isTrailingComposerLine(plain) {
   const t = String(plain || "").trim();
   if (!t) return true;
-  if (/^[─━═\-╭╮╰╯│┌┐└┘\s]+$/.test(t)) return true;
-  if (/^[>›❯]\s*[█▉▊▋▌▍▎▏_]?\s*$/.test(t)) return true;
+  if (/^[─━═\-╭╮╰╯│┌┐└┘▄▀\s]+$/.test(t)) return true;
+  if (/^[>›❯*]\s*[█▉▊▋▌▍▎▏_]?\s*$/.test(t)) return true;
   if (
     t.includes("Ask Codex to do anything") ||
     t.includes("? for shortcuts") ||
@@ -407,6 +408,11 @@ function isTrailingComposerLine(plain) {
     t.includes("ctrl+o to expand") ||
     t.includes("Type your message") ||
     t.includes("YOLO mode") ||
+    t.includes("YOLO Ctrl+Y") ||
+    t.includes("workspace (/directory)") ||
+    t.includes("no sandbox") ||
+    (/\bsandbox\b/.test(t) && (t.includes("/model") || t.includes("gemini-"))) ||
+    t.includes("Request cancelled.") ||
     t.includes("auto-accept") ||
     t.includes("ctrl+c to cancel")
   ) {
@@ -419,7 +425,7 @@ function isLeadingSplashLine(plain) {
   const t = String(plain || "").trim();
   if (!t) return true;
   if (/^[─━═\-╭╮╰╯│┌┐└┘\s]+$/.test(t)) return true;
-  if (/^[▛▜▝▘▙▟█▀▄░▒▓\s]+$/.test(t)) return true;
+  if (/^[▖▗▘▙▚▛▜▝▞▟█▀▄░▒▓\s]+$/.test(t)) return true;
   if (
     t.includes("Claude Code v") ||
     t.includes("API Usage Billing") ||
@@ -427,20 +433,22 @@ function isLeadingSplashLine(plain) {
     t.includes("permissions:") ||
     t.includes("YOLO mode") ||
     t.includes("Gemini CLI") ||
+    t.includes("Authenticated with") ||
     t.includes("Tips for getting started") ||
     t.includes("with max effort") ||
     t.includes("with xhigh effort") ||
     t.includes("with high effort") ||
     /^[>›❯]_?\s*OpenAI Codex/.test(t) ||
-    /^[A-Za-z]:\\[^\s]{0,120}$/.test(t) ||
-    /^\/[^\s]{0,120}$/.test(t) ||
+    /^[A-Za-z]:\\[^\s]{0,160}$/.test(t) ||
+    /^~[\\/][^\s]{0,160}$/.test(t) ||
+    /^\/[^\s]{0,160}$/.test(t) ||
     /^gpt-[\d.]+-/.test(t) ||
     /^gemini-[\d.]+-/.test(t)
   ) {
     return true;
   }
-  // Claude Code ASCII logo lines often have block-art prefix + banner text
-  if (/[▛▜▝▘▙▟█▀▄]{2,}/.test(t)) return true;
+  // Claude Code & Gemini CLI ASCII logo lines carry block-art prefix + banner text
+  if (/[▖▗▘▙▚▛▜▝▞▟█▀▄]{2,}/.test(t)) return true;
   return false;
 }
 
@@ -457,7 +465,8 @@ function detectLeadingBannerRows(inst) {
       t.includes("permissions:") ||
       t.includes("API Usage Billing") ||
       t.includes("Gemini CLI") ||
-      /[▛▜▝▘▙▟█▀▄]{3,}/.test(t)
+      t.includes("Authenticated with") ||
+      /[▖▗▘▙▚▛▜▝▞▟█▀▄]{2,}/.test(t)
     ) {
       sawBanner = true;
       break;
@@ -496,8 +505,23 @@ function snapshotXtermAnsiLines(inst, maxLines = 180, stripComposer = false) {
     out.pop();
   }
   if (stripComposer) {
+    // Codex 0.180 footer wraps long session titles between `GPT-... · ...` and `← for agents · ? for shortcuts`;
+    // strip that whole wrapped footer block first so the dead input box above it is cleanly removed!
+    const tailLen = out.length;
+    if (tailLen >= 2) {
+      const lastPlain = out[tailLen - 1].plain.trim();
+      if (lastPlain.includes("for agents") || lastPlain.includes("f2 to view") || lastPlain.includes("? for shortcuts")) {
+        for (let back = 1; back <= Math.min(5, tailLen - 1); back++) {
+          const p = out[tailLen - 1 - back].plain.trim();
+          if (/^GPT-[\d.]+.*·/.test(p)) {
+            out.length = tailLen - 1 - back;
+            break;
+          }
+        }
+      }
+    }
     let trimmed = 0;
-    while (out.length > 0 && trimmed < 14 && isTrailingComposerLine(out[out.length - 1].plain)) {
+    while (out.length > 0 && trimmed < 16 && isTrailingComposerLine(out[out.length - 1].plain)) {
       out.pop();
       trimmed += 1;
     }
@@ -691,7 +715,8 @@ function spawnWorkspacePty(cmd) {
             }
           }
         }
-        if ((hasPostBannerContent && elapsed >= 700) || (hasPrompt && nonEmpty >= 3 && elapsed >= 1500) || elapsed >= 4500) {
+        const maxWait = cmd.engine === "gemini" ? 7500 : 4500;
+        if ((hasPostBannerContent && elapsed >= 700) || (hasPrompt && nonEmpty >= 3 && elapsed >= 1500) || elapsed >= maxWait) {
           finishSwap();
         }
       }, 120);
@@ -1874,11 +1899,16 @@ function handleRawInput(chunkBuf) {
       return;
     }
 
-    // Forward 100% of remaining raw bytes verbatim straight to the real native Codex / Claude Code PTY!
+    // Forward 100% of remaining raw bytes verbatim straight to the real native Codex / Claude Code / Gemini CLI PTY!
     if (state.activePty && state.activePty.alive) {
       if (state.scrollOffset > 0) {
         state.scrollOffset = 0;
         state.dirty = true;
+      }
+      const nowMs = Date.now();
+      if (nowMs - lastTypingNotifyMs >= 1000) {
+        lastTypingNotifyMs = nowMs;
+        sendEvent({ type: "user_typing" });
       }
       state.activePty.proc.write(s);
     }
