@@ -117,6 +117,38 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
             except asyncio.CancelledError:
                 pass
 
+        # Verify: even if auto_enabled=False and api_calls=2 (short Part 2 wrap-up), guard_two_turns STILL fires!
+        sup3 = WorkspaceSupervisor(cwd=tmp_path, seam_home=seam_home, initial_engine="claude")
+        sup3.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
+        sup3.store = SessionStore(cwd=tmp_path, engine="claude", seam_home=seam_home, lazy=False)
+        sup3.part_user_turns = 1
+        sup3.guard_two_turns = True
+        sup3.auto_enabled = False
+        cmds3: list[dict] = []
+        ev3 = asyncio.Event()
+
+        async def _fake_send3(cmd: dict) -> None:
+            cmds3.append(cmd)
+            if cmd.get("type") == "submit_pty_prompt":
+                ev3.set()
+
+        sup3._send_cmd = _fake_send3  # type: ignore[method-assign]
+        sup3.proxy.telemetry.api_calls = 2
+        sup3.proxy.telemetry.in_flight = 0
+        sup3.proxy.telemetry.last_response_has_tool_call = False
+        sup3.proxy.telemetry.last_activity_ts = time.time() - 20.0
+
+        ticker3 = asyncio.create_task(sup3._hud_ticker())
+        try:
+            await asyncio.wait_for(ev3.wait(), timeout=3.0)
+            assert any(c.get("type") == "submit_pty_prompt" and "git status" in c.get("text", "") for c in cmds3)
+        finally:
+            ticker3.cancel()
+            try:
+                await ticker3
+            except asyncio.CancelledError:
+                pass
+
         # Verify: if session ALREADY has 2 real user turns, early-idle auto-verify MUST NOT fire!
         sup2 = WorkspaceSupervisor(cwd=tmp_path, seam_home=seam_home, initial_engine="claude")
         sup2.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)

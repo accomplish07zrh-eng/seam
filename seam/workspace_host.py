@@ -626,33 +626,34 @@ class WorkspaceSupervisor:
                                         reason, is_auto=True, send_esc_first=False
                                     )
 
-                        # 4. Early completion 2nd-turn auto-verification guard:
-                        #    If an autonomous 1-turn Part finishes early (< soft_calls) and sits idle for 12s+,
-                        #    automatically dispatch ONE concrete regression/acceptance 2nd turn so parallel windows
-                        #    NEVER get stranded at `user_turns == 1` requiring manual babysitting!
-                        elif (
-                            self.guard_two_turns
-                            and not self._early_verify_turn_sent
-                            and t.api_calls >= 5
-                            and not hit_soft
-                            and t.in_flight == 0
-                            and not t.last_response_has_tool_call
-                            and t.last_activity_ts > 0
-                            and (now - t.last_activity_ts) >= _EARLY_IDLE_VERIFY_SECS
-                        ):
-                            self._sync_native_jsonl_metadata()
-                            if self.part_user_turns < 2:
-                                self._early_verify_turn_sent = True
-                                self._part_auto_user_turns += 1
-                                t.last_activity_ts = now
-                                touched = self._last_jsonl_summary.touched_files if self._last_jsonl_summary else []
-                                verify_prompt = build_auto_verify_second_turn_prompt(
-                                    touched_files=touched,
-                                    pinned_goal=self._active_pinned_goal(),
-                                    need_more_steps=(t.api_calls < 16),
-                                )
-                                self.notice = "本段1轮已停机，已自动补发第2轮回归验收"
-                                await self._send_cmd({"type": "submit_pty_prompt", "text": verify_prompt})
+                    # 4. Early completion 2nd-turn auto-verification guard (independent of auto_enabled!):
+                    #    If ANY 1-turn Part finishes early (< soft_calls, even after just 1-4 calls on a final Part 2!)
+                    #    and sits idle for 15s+, automatically dispatch ONE concrete regression/acceptance 2nd turn so
+                    #    parallel windows NEVER get stranded at `user_turns == 1` even without reaching 85 calls!
+                    if (
+                        self.guard_two_turns
+                        and not self._second_turn_sent
+                        and not self._early_verify_turn_sent
+                        and t.api_calls >= 1
+                        and not hit_soft
+                        and t.in_flight == 0
+                        and not t.last_response_has_tool_call
+                        and t.last_activity_ts > 0
+                        and (now - t.last_activity_ts) >= _EARLY_IDLE_VERIFY_SECS
+                    ):
+                        self._sync_native_jsonl_metadata()
+                        if self.part_user_turns < 2:
+                            self._early_verify_turn_sent = True
+                            self._part_auto_user_turns += 1
+                            t.last_activity_ts = now
+                            touched = self._last_jsonl_summary.touched_files if self._last_jsonl_summary else []
+                            verify_prompt = build_auto_verify_second_turn_prompt(
+                                touched_files=touched,
+                                pinned_goal=self._active_pinned_goal(),
+                                need_more_steps=(t.api_calls < 16),
+                            )
+                            self.notice = "本段1轮已停机，已自动补发第2轮回归验收"
+                            await self._send_cmd({"type": "submit_pty_prompt", "text": verify_prompt})
 
                 await self._push_hud_state()
         except asyncio.CancelledError:
