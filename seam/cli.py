@@ -95,6 +95,8 @@ def _cmd_config(seam_home: Path, args: list[str]) -> int:
             creds.codex_model = next(it).strip()
         elif tok == "--claude-model":
             creds.claude_model = next(it).strip()
+        elif tok == "--claude-effort":
+            creds.claude_effort = next(it).strip()
         elif tok == "--codex-effort":
             creds.codex_effort = next(it).strip()
         elif tok == "--gemini-upstream":

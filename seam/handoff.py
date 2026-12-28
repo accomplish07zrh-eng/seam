@@ -470,16 +470,71 @@ def find_latest_native_jsonl(
     return candidates[0]
 
 
+_SYNTHETIC_USER_PREFIXES = (
+    "<environment_context",
+    "<permissions instructions",
+    "<instructions>",
+    "<collaboration_mode",
+    "<turn_aborted",
+    "<local-command-caveat",
+    "<command-name>",
+    "<command-message>",
+    "<local-command-stdout",
+    "<local-command-stderr",
+    "<system-reminder",
+    "<session_context",
+    "<task-notification",
+    "# agents.md instructions",
+)
+
+
+def is_synthetic_user_preamble(text: str) -> bool:
+    """Return True if a JSONL `user` record is actually a CLI-injected metadata/slash-command wrapper."""
+    s = (text or "").lstrip()
+    if not s:
+        return True
+    sl = s.lower()
+    if sl.startswith(_SYNTHETIC_USER_PREFIXES):
+        return True
+    if sl.startswith("<") and any(
+        tag in sl[:120]
+        for tag in (
+            "<local-command-caveat",
+            "<command-name>",
+            "<local-command-stdout",
+            "<environment_context",
+            "<session_context",
+        )
+    ):
+        return True
+    return False
+
+
 def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -> tuple[str | None, list[dict[str, str]]]:
-    """Parse native Codex rollout JSONL or Claude Code session JSONL into normalized transcript entries + session_id."""
+    """Parse native Codex, Claude Code, or Gemini CLI JSONL into normalized transcript entries + session_id.
+
+    Filters out synthetic CLI preambles (`<environment_context>`, `<local-command-caveat>`, `<command-name>`,
+    `<session_context>`, etc.) and deduplicates Codex dual-emitted user turns so `user_turns` and titles stay exact.
+    """
     if not jsonl_path.is_file():
         return None, []
     session_id: str | None = None
     entries: list[dict[str, str]] = []
+    last_user_norm: str = ""
     try:
         raw_lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception:
         return None, []
+
+    def _append_user(txt: str) -> None:
+        nonlocal last_user_norm
+        if is_synthetic_user_preamble(txt):
+            return
+        norm = " ".join(txt.split())
+        if engine == "codex" and norm == last_user_norm:
+            return
+        last_user_norm = norm
+        entries.append({"role": "user", "text": txt})
 
     for line in raw_lines[-300:]:
         s = line.strip()
@@ -509,9 +564,7 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
                         text_parts.append(block)
             joined = "\n".join(t.strip() for t in text_parts if t.strip()).strip()
             if otype == "user":
-                # Skip Gemini CLI's auto-injected `<session_context>` preamble so user_turns & title stay accurate!
-                if joined and not joined.lstrip().startswith("<session_context>"):
-                    entries.append({"role": "user", "text": joined})
+                _append_user(joined)
             elif otype in ("gemini", "assistant", "model"):
                 tcalls = obj.get("toolCalls")
                 if isinstance(tcalls, list):
@@ -525,6 +578,8 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
         elif engine == "claude":
             if not session_id and obj.get("sessionId"):
                 session_id = str(obj["sessionId"])
+            if obj.get("isMeta") is True:
+                continue
             otype = str(obj.get("type") or "")
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
             content = msg.get("content")
@@ -545,7 +600,10 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
                             )
                 joined = "\n".join(t.strip() for t in text_parts if t.strip())
                 if joined:
-                    entries.append({"role": otype, "text": joined})
+                    if otype == "user":
+                        _append_user(joined)
+                    else:
+                        entries.append({"role": "assistant", "text": joined})
         else:
             # Codex rollout JSONL format (`session_meta`, `response_item`, `event_msg`)
             otype = str(obj.get("type") or "")
@@ -566,7 +624,10 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
                                 parts.append(str(b["text"]))
                     txt = "\n".join(parts).strip()
                     if txt:
-                        entries.append({"role": role, "text": txt})
+                        if role == "user":
+                            _append_user(txt)
+                        else:
+                            entries.append({"role": "assistant", "text": txt})
                 elif ptype == "function_call":
                     entries.append(
                         {"role": "tool", "text": f"{payload.get('name')}({str(payload.get('arguments'))[:180]})"}
@@ -574,7 +635,7 @@ def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -
             elif otype == "event_msg":
                 etype = str(payload.get("type") or "")
                 if etype == "user_message" and payload.get("message"):
-                    entries.append({"role": "user", "text": str(payload["message"])})
+                    _append_user(str(payload["message"]))
                 elif etype == "agent_message" and payload.get("message"):
                     entries.append({"role": "assistant", "text": str(payload["message"])})
 

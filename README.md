@@ -2,7 +2,7 @@
 
 **Tri-engine (`Codex` + `Claude Code` + `Gemini CLI`) 100% isolated native split-pane terminal, live loopback DLP proxy, zero-flash automatic multi-Part rollover, and external AI subagent platform (MCP + ACP).**
 
-## Highlights (v0.1.4)
+## Highlights (v0.1.5)
 
 - **Live Tri-Native Split-Screen Launcher (`seam`)**:
   - Opens real official **`codex.exe`**, **`claude.exe`**, and isolated **`@google/gemini-cli`** side by side (zero API calls at startup, zero onboarding/trust/auth popups).
@@ -14,9 +14,10 @@
   - Stores per-engine credentials strictly in `~/.seam/secrets.json` (never in Git); supports separate Codex/Claude key and Gemini key.
   - Isolates Codex in `~/.seam/codex_home` (`CODEX_HOME`), Claude Code in `~/.seam/claude_home` (`CLAUDE_CONFIG_DIR` + `PreCompact` hook), and Gemini CLI in `~/.seam/gemini_home` (`GEMINI_CLI_HOME`), stripping ambient `OPENAI_*` / `ANTHROPIC_*` / `CODEX_*` / `CLAUDE_*` / `GEMINI_*` / `GOOGLE_*` env vars so global `~/.codex`, `~/.claude`, and `~/.gemini` stay 100% untouched.
   - Dynamic proxy ports & models live strictly in per-process env/CLI args (never clobbered in shared `settings.json`), with atomic locked config writes and Windows Job Object process-tree cleanup.
-- **Live Loopback Transparent Proxy (HTTP/SSE + WebSocket + Anthropic + Gemini)**:
+- **Live Loopback Transparent Proxy (HTTP/SSE + WebSocket + Anthropic↔Responses Auto-Bridge + Gemini `/v1beta`)**:
   - Child CLIs only receive `SEAM_PROXY_MANAGED`; real per-engine keys are injected strictly in proxy RAM (`Authorization` / `x-api-key` / `x-goog-api-key`, stripping any `?key=` query param).
-  - Real-time code-safe DLP scrubbing on `input` / `messages` / `contents` (preserving `thoughtSignature`, `encrypted_content`, and prompt-cache prefixes), micro-helper call filtering, strict WebSocket JSON `type == "response.create"` tracking, and invisible Gemini `systemInstruction` handoff injection.
+  - Built-in transparent **Anthropic `/v1/messages` ↔ OpenAI `/v1/responses` streaming bridge** (`thinking_delta`, `text_delta`, `tool_use`/`tool_result`, `max→xhigh`, `prompt_cache_key`, local `count_tokens` fallback) so Claude Code (`--effort max` by default) runs seamlessly even on Responses-only upstreams.
+  - Real-time code-safe DLP scrubbing on `input` / `messages` / `contents` (preserving `thoughtSignature`, `encrypted_content`, and prompt-cache prefixes), micro-helper call filtering, strict WebSocket JSON `type == "response.create"` tracking, exclusive-proxy Codex `thread_id` binding for 16-way parallel terminals, and invisible Gemini `systemInstruction` handoff injection.
 - **External AI Subagent Ready (MCP + ACP)**:
   - `seam mcp-server` — native MCP Server over stdio supporting `codex`, `claude`, and `gemini`, async turns, live `steer`, `seam_set_goal`, and undoable `seam_delete_session`.
   - `seam acp` — standard Agent Client Protocol (ACP) over stdio with aligned `dlp_on`/`dlp_off`/`goal_on`/`goal_off` mode switching.
@@ -49,7 +50,7 @@ seam clean
 
 # Configure isolated upstream & per-engine API keys (saved strictly to ~/.seam/secrets.json)
 seam config --upstream https://api.pirten.com --api-key <codex_claude_key>
-seam config --gemini-api-key <gemini_key> --gemini-model gemini-4-neon
+seam config --gemini-api-key <gemini_key> --gemini-model gemini-4-neon-high
 
 # Run as external AI subagent server
 seam mcp-server

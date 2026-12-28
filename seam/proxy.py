@@ -29,6 +29,11 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import aiohttp
 from aiohttp import WSMsgType, web
 
+from .anthropic_bridge import (
+    ResponsesToAnthropicStreamTranslator,
+    anthropic_to_responses_request,
+    responses_json_to_anthropic_message,
+)
 from .isolation import PROXY_PLACEHOLDER_TOKEN, SeamCredentials
 from .metrics import (
     compute_anthropic_context_tokens,
@@ -44,6 +49,20 @@ RedactCallback = Callable[[list[str]], None]
 ModelObservedCallback = Callable[[str | None, str | None], None]
 
 _GEMINI_MODEL_PATH_RE = re.compile(r"/models/([^/:?]+)(?::|$)", re.IGNORECASE)
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_MESSAGES_UNSUPPORTED_RE = re.compile(
+    r"不支持\s*/v1/messages|改用\s*/v1/responses|/v1/messages.*(?:not supported|disabled|unsupported)",
+    re.IGNORECASE,
+)
+
+
+def _decode_json_unicode(text: str) -> str:
+    if not text or "\\u" not in text:
+        return text
+    try:
+        return json.dumps(json.loads(text), ensure_ascii=False)
+    except Exception:
+        return re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
 
 _HOP_BY_HOP = {
     "connection",
@@ -74,6 +93,7 @@ class ProxyTelemetrySnapshot:
     last_response_has_tool_call: bool = False
     active_model: str | None = None
     active_effort: str | None = None
+    observed_thread_id: str | None = None
     ws_connected: bool = False
     last_status_code: int = 0
     last_error: str | None = None
@@ -102,6 +122,7 @@ class ProxyTelemetrySnapshot:
             "last_response_has_tool_call": self.last_response_has_tool_call,
             "active_model": self.active_model,
             "active_effort": self.active_effort,
+            "observed_thread_id": self.observed_thread_id,
             "ws_connected": self.ws_connected,
             "last_status_code": self.last_status_code,
             "last_error": self.last_error,
@@ -133,6 +154,7 @@ class SeamLoopbackProxy:
         self.telemetry = ProxyTelemetrySnapshot()
         self.port: int = 0
         self._gemini_system_append: str = ""
+        self._use_responses_bridge: bool = False
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -156,8 +178,7 @@ class SeamLoopbackProxy:
             or "/models/" in p
         )
 
-    @staticmethod
-    def _is_helper_micro_call(payload: dict[str, Any], path: str) -> bool:
+    def _is_helper_micro_call(self, payload: dict[str, Any], path: str) -> bool:
         """Detect lightweight background helper calls (title/summary/classifier) that must not pollute watermarks."""
         if not isinstance(payload, dict):
             return False
@@ -166,7 +187,15 @@ class SeamLoopbackProxy:
         if is_anthropic:
             has_tools = bool(payload.get("tools"))
             max_tok = int(payload.get("max_tokens") or 0)
+            req_model = str(payload.get("model") or "").strip()
             if not has_tools and 0 < max_tok <= 1024:
+                return True
+            if (
+                not has_tools
+                and req_model
+                and req_model == self.creds.claude_small_model
+                and self.creds.claude_small_model != self.creds.claude_model
+            ):
                 return True
         is_gemini = SeamLoopbackProxy._is_gemini_path(p) or ("contents" in payload and "input" not in payload)
         if is_gemini:
@@ -186,9 +215,31 @@ class SeamLoopbackProxy:
             ws_connected=ws,
             active_model=am,
             active_effort=ae,
+            observed_thread_id=None,
             last_activity_ts=time.time(),
         )
         self._emit_telemetry()
+
+    def _observe_thread_identity(self, payload: dict[str, Any] | None = None, headers: Any = None) -> None:
+        """Sniff Codex's own thread UUID from exclusive proxy headers (`session_id`) or `prompt_cache_key`."""
+        if self.telemetry.observed_thread_id:
+            return
+        candidates: list[str] = []
+        if headers is not None:
+            for hk in ("session_id", "x-codex-conversation-id", "x-session-id"):
+                hv = headers.get(hk)
+                if hv:
+                    candidates.append(str(hv))
+        if isinstance(payload, dict):
+            pck = payload.get("prompt_cache_key")
+            if isinstance(pck, str) and pck:
+                candidates.append(pck)
+        for cand in candidates:
+            m = _UUID_RE.search(cand)
+            if m:
+                self.telemetry.observed_thread_id = m.group(0).lower()
+                self._emit_telemetry()
+                return
 
     def _observe_request_model_and_effort(self, payload: dict[str, Any], path: str = "") -> None:
         """Sniff live model & reasoning effort from main inference requests (ignoring tiny background helper calls)."""
@@ -402,6 +453,8 @@ class SeamLoopbackProxy:
         is_micro = self._is_helper_micro_call(payload, path)
         if not is_micro:
             self._observe_request_model_and_effort(payload, path)
+            if "/responses" in path.lower():
+                self._observe_thread_identity(payload=payload)
 
         mutated = False
         # Inject invisible Gemini handoff / pinned-goal / hygiene instructions cleanly without touching core system prompt
@@ -447,6 +500,7 @@ class SeamLoopbackProxy:
             return text, False
         is_create = payload.get("type") == "response.create"
         self._observe_request_model_and_effort(payload, "/v1/responses")
+        self._observe_thread_identity(payload=payload)
         if not self.dlp_guard:
             return text, is_create
         cleaned, hits = redact_api_payload(payload)
@@ -589,6 +643,7 @@ class SeamLoopbackProxy:
         await client_ws.prepare(request)
 
         headers = self._build_upstream_headers(request, is_ws=True)
+        self._observe_thread_identity(headers=request.headers)
         anthropic_state: dict[str, int] = {}
         try:
             async with self._client.ws_connect(
@@ -651,30 +706,164 @@ class SeamLoopbackProxy:
             self._emit_telemetry()
         return client_ws
 
+    def _should_preemptively_bridge_anthropic(self, payload: dict[str, Any] | None) -> bool:
+        if self._use_responses_bridge:
+            return True
+        if not isinstance(payload, dict):
+            return False
+        up = (self.creds.upstream_url or "").lower()
+        model = str(payload.get("model") or "").strip().lower()
+        # Pirten currently serves gpt-* models exclusively via /v1/responses; bridge proactively on first call!
+        return ("pirten.com" in up) and model.startswith("gpt-")
+
+    async def _handle_anthropic_via_responses(
+        self,
+        request: web.Request,
+        anth_payload: dict[str, Any],
+        *,
+        is_micro: bool,
+    ) -> web.StreamResponse:
+        """Translate Claude Code `/v1/messages` request & SSE stream seamlessly via upstream `/v1/responses`."""
+        assert self._client is not None
+        req_model = str(anth_payload.get("model") or self.creds.claude_model or "gpt-6.3-astra").strip()
+        # Avoid sending unsupported small model alias on Pirten responses-only gateway
+        if "pirten.com" in (self.creds.upstream_url or "").lower() and req_model == "gpt-6.2-sol":
+            req_model = self.creds.claude_model or "gpt-6.3-astra"
+            anth_payload = {**anth_payload, "model": req_model}
+
+        resp_payload = anthropic_to_responses_request(
+            anth_payload,
+            default_model=self.creds.claude_model or "gpt-6.3-astra",
+            default_effort=self.creds.claude_effort or "max",
+        )
+        if self.dlp_guard:
+            scrubbed, hits = redact_api_payload(resp_payload)
+            if hits:
+                self._record_redaction(hits)
+                resp_payload = scrubbed
+
+        body_bytes = json.dumps(resp_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        target = urljoin(self.creds.upstream_url.rstrip("/") + "/", "v1/responses")
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "Accept": "text/event-stream" if resp_payload.get("stream") else "application/json",
+        }
+        if self.creds.api_key:
+            headers["Authorization"] = f"Bearer {self.creds.api_key}"
+        ua = request.headers.get("User-Agent")
+        if ua:
+            headers["User-Agent"] = ua
+
+        async with self._client.request(
+            "POST",
+            target,
+            headers=headers,
+            data=body_bytes,
+            allow_redirects=False,
+        ) as upstream:
+            self.telemetry.last_status_code = upstream.status
+            if upstream.status >= 400:
+                err_bytes = await upstream.read()
+                err_text = err_bytes.decode("utf-8", errors="replace")
+                self._record_error(upstream.status, err_text)
+                err_msg = err_text
+                try:
+                    ej = json.loads(err_text)
+                    if isinstance(ej, dict) and isinstance(ej.get("error"), dict) and ej["error"].get("message"):
+                        err_msg = str(ej["error"]["message"])
+                except Exception:
+                    pass
+                return web.json_response(
+                    {"type": "error", "error": {"type": "invalid_request_error", "message": err_msg}},
+                    status=upstream.status,
+                )
+
+            ctype = upstream.headers.get("Content-Type", "").lower()
+            if "text/event-stream" in ctype or resp_payload.get("stream"):
+                stream_resp = web.StreamResponse(
+                    status=200,
+                    headers={
+                        "Content-Type": "text/event-stream; charset=utf-8",
+                        "Cache-Control": "no-cache",
+                    },
+                )
+                await stream_resp.prepare(request)
+                translator = ResponsesToAnthropicStreamTranslator(model=req_model)
+                async for chunk in upstream.content.iter_any():
+                    if not chunk:
+                        continue
+                    out_bytes = translator.feed_bytes(chunk)
+                    if out_bytes:
+                        await stream_resp.write(out_bytes)
+                tail = translator.finish()
+                if tail:
+                    await stream_resp.write(tail)
+                if translator.error_text:
+                    self._record_error(400, translator.error_text)
+                elif not is_micro and translator.saw_usage:
+                    self.telemetry.last_response_has_tool_call = translator.has_tool_call
+                    self._record_usage(
+                        input_tokens=translator.final_input_tokens,
+                        cached_tokens=translator.final_cached_tokens,
+                        output_tokens=translator.final_output_tokens,
+                    )
+                await stream_resp.write_eof()
+                return stream_resp
+
+            data = await upstream.read()
+            try:
+                parsed_resp = json.loads(data.decode("utf-8", errors="replace"))
+            except Exception:
+                return web.Response(status=upstream.status, body=data)
+            if not isinstance(parsed_resp, dict):
+                return web.Response(status=upstream.status, body=data)
+            anth_msg, eff_in, cached, out_tok, saw_tool = responses_json_to_anthropic_message(
+                parsed_resp, requested_model=req_model
+            )
+            if not is_micro and (eff_in > 0 or out_tok > 0):
+                self.telemetry.last_response_has_tool_call = saw_tool
+                self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out_tok)
+            return web.json_response(anth_msg, status=200)
+
     async def _handle_http(self, request: web.Request) -> web.StreamResponse:
         assert self._client is not None
         target = self._upstream_target_url(request)
         raw_body = await request.read()
         path_l = request.path.lower()
+        is_anthropic_messages = request.method.upper() == "POST" and "/messages" in path_l and not path_l.endswith("/count_tokens")
+        is_count_tokens = request.method.upper() == "POST" and path_l.endswith("/count_tokens")
         is_gemini_gen = self._is_gemini_path(path_l) and (
             ":generatecontent" in path_l or ":streamgeneratecontent" in path_l
         )
         is_inference_path = request.method.upper() == "POST" and (
             is_gemini_gen
-            or (
-                any(seg in path_l for seg in ("/responses", "/messages"))
-                and not path_l.endswith("/count_tokens")
-            )
+            or is_anthropic_messages
+            or ("/responses" in path_l)
         )
 
+        # Fast local fallback for `/v1/messages/count_tokens` when bridging to Responses-only upstream
+        if is_count_tokens and (self._use_responses_bridge or "pirten.com" in (self.creds.upstream_url or "").lower()):
+            return web.json_response({"input_tokens": max(1, len(raw_body) // 4)}, status=200)
+
+        parsed_anth_payload: dict[str, Any] | None = None
         if raw_body:
             body_to_send, stripped_enc, is_micro = self._maybe_scrub_json_bytes(
                 raw_body, request.path, request.headers.get("Content-Encoding", "")
             )
+            if is_anthropic_messages and body_to_send:
+                try:
+                    cand = json.loads(body_to_send.decode("utf-8"))
+                    if isinstance(cand, dict):
+                        parsed_anth_payload = cand
+                except Exception:
+                    parsed_anth_payload = None
         else:
             body_to_send, stripped_enc, is_micro = None, False, False
 
         is_inference = is_inference_path and not is_micro
+        if "/responses" in path_l:
+            self._observe_thread_identity(headers=request.headers)
         headers = self._build_upstream_headers(request, is_ws=False)
         if stripped_enc:
             for k in list(headers.keys()):
@@ -689,6 +878,13 @@ class SeamLoopbackProxy:
         anthropic_state: dict[str, int] = {}
         gemini_state: dict[str, int] | None = {} if is_gemini_gen else None
         try:
+            # Direct transparent bridge when upstream is Responses-only (e.g. Pirten gpt-6.3-astra)
+            if is_anthropic_messages and parsed_anth_payload is not None and self._should_preemptively_bridge_anthropic(parsed_anth_payload):
+                self._use_responses_bridge = True
+                return await self._handle_anthropic_via_responses(
+                    request, parsed_anth_payload, is_micro=is_micro
+                )
+
             async with self._client.request(
                 request.method,
                 target,
@@ -706,7 +902,19 @@ class SeamLoopbackProxy:
                 if upstream.status >= 400:
                     err_bytes = await upstream.read()
                     err_text = err_bytes.decode("utf-8", errors="replace")
-                    self._record_error(upstream.status, err_text)
+                    err_decoded = _decode_json_unicode(err_text)
+                    # Auto-detect Responses-only upstream and seamlessly retry THIS exact request via /v1/responses!
+                    if (
+                        is_anthropic_messages
+                        and parsed_anth_payload is not None
+                        and upstream.status in (400, 404, 405)
+                        and _MESSAGES_UNSUPPORTED_RE.search(err_decoded)
+                    ):
+                        self._use_responses_bridge = True
+                        return await self._handle_anthropic_via_responses(
+                            request, parsed_anth_payload, is_micro=is_micro
+                        )
+                    self._record_error(upstream.status, err_decoded)
                     return web.Response(status=upstream.status, headers=resp_headers, body=err_bytes)
 
                 ctype = upstream.headers.get("Content-Type", "").lower()

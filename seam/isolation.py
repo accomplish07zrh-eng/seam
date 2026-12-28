@@ -27,8 +27,9 @@ DEFAULT_UPSTREAM_URL = "https://api.pirten.com"
 DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
 DEFAULT_CODEX_EFFORT = "xhigh"
 DEFAULT_CLAUDE_MODEL = "gpt-6.3-astra"
-DEFAULT_CLAUDE_SMALL_MODEL = "gpt-6.2-sol"
-DEFAULT_GEMINI_MODEL = "gemini-4-neon"
+DEFAULT_CLAUDE_EFFORT = "max"
+DEFAULT_CLAUDE_SMALL_MODEL = "gpt-6.3-astra"
+DEFAULT_GEMINI_MODEL = "gemini-4-neon-high"
 
 
 def _mask_secret(k: str) -> str:
@@ -99,6 +100,7 @@ class SeamCredentials:
     codex_model: str = DEFAULT_CODEX_MODEL
     codex_effort: str = DEFAULT_CODEX_EFFORT
     claude_model: str = DEFAULT_CLAUDE_MODEL
+    claude_effort: str = DEFAULT_CLAUDE_EFFORT
     claude_small_model: str = DEFAULT_CLAUDE_SMALL_MODEL
     gemini_upstream_url: str = ""
     gemini_api_key: str = ""
@@ -124,6 +126,7 @@ class SeamCredentials:
             "codex_model": self.codex_model,
             "codex_effort": self.codex_effort,
             "claude_model": self.claude_model,
+            "claude_effort": self.claude_effort,
             "claude_small_model": self.claude_small_model,
             "gemini_upstream_url": self.gemini_upstream_url.rstrip("/"),
             "gemini_api_key": self.gemini_api_key,
@@ -138,6 +141,7 @@ class SeamCredentials:
             "codex_model": self.codex_model,
             "codex_effort": self.codex_effort,
             "claude_model": self.claude_model,
+            "claude_effort": self.claude_effort,
             "claude_small_model": self.claude_small_model,
             "gemini_upstream_url": self.effective_gemini_upstream(),
             "gemini_api_key_masked": _mask_secret(self.effective_gemini_key()),
@@ -176,6 +180,7 @@ def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
         codex_model=str(raw.get("codex_model") or DEFAULT_CODEX_MODEL),
         codex_effort=str(raw.get("codex_effort") or DEFAULT_CODEX_EFFORT),
         claude_model=str(raw.get("claude_model") or DEFAULT_CLAUDE_MODEL),
+        claude_effort=str(raw.get("claude_effort") or DEFAULT_CLAUDE_EFFORT),
         claude_small_model=str(raw.get("claude_small_model") or DEFAULT_CLAUDE_SMALL_MODEL),
         gemini_upstream_url=str(raw.get("gemini_upstream_url") or os.environ.get("SEAM_GEMINI_UPSTREAM_URL", "")).rstrip("/"),
         gemini_api_key=str(raw.get("gemini_api_key") or os.environ.get("SEAM_GEMINI_API_KEY", "")),
@@ -316,18 +321,25 @@ def provision_claude_home(
     trust_cwd: Path | None = None,
     disable_auto_compact: bool = True,
     model_override: str | None = None,
+    effort_override: str | None = None,
 ) -> tuple[Path, dict[str, str]]:
     """Create/refresh isolated `~/.seam/claude_home` safely across parallel terminals.
 
-    Dynamic per-terminal `ANTHROPIC_BASE_URL` (proxy_port) and `model` are passed STRICTLY via per-process
-    `child_env` and CLI flags — NEVER written into shared `settings.json`, preventing cross-terminal clobbering.
+    Dynamic per-terminal `ANTHROPIC_BASE_URL` (proxy_port), `model`, and `effort` are passed STRICTLY via
+    per-process `child_env` and CLI flags — NEVER written into shared `settings.json`.
     """
     home = seam_home or default_seam_home()
     claude_home = home / "claude_home"
     claude_home.mkdir(parents=True, exist_ok=True)
 
     model = model_override or creds.claude_model or DEFAULT_CLAUDE_MODEL
-    small_model = creds.claude_small_model or DEFAULT_CLAUDE_SMALL_MODEL
+    effort = effort_override or creds.claude_effort or DEFAULT_CLAUDE_EFFORT
+    # Keep small/haiku alias aligned with main model on Pirten so background probes never trigger unsupported-model 400 or sidebar drift
+    small_model = (
+        model
+        if "pirten.com" in (creds.upstream_url or "").lower()
+        else (creds.claude_small_model or model)
+    )
 
     static_env = {
         "ANTHROPIC_AUTH_TOKEN": PROXY_PLACEHOLDER_TOKEN,
@@ -341,6 +353,7 @@ def provision_claude_home(
     with _file_lock(claude_home / ".config.lock"):
         hook_script = _write_claude_precompact_hook(claude_home)
         settings: dict[str, Any] = {
+            "effortLevel": DEFAULT_CLAUDE_EFFORT,
             "skipDangerousModePermissionPrompt": True,
             "permissions": {"defaultMode": "bypassPermissions"},
             "env": static_env,
@@ -412,6 +425,7 @@ def provision_claude_home(
         "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": small_model,
         "ANTHROPIC_SMALL_FAST_MODEL": small_model,
+        "CLAUDE_CODE_EFFORT_LEVEL": effort,
         "CLAUDE_CONFIG_DIR": str(claude_home),
     }
     return claude_home, child_env

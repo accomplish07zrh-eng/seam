@@ -35,6 +35,7 @@ from .handoff import (
     build_visible_continuation_phrase,
     extract_or_synthesize_handoff,
     find_latest_native_jsonl,
+    is_synthetic_user_preamble,
     list_native_jsonls,
     parse_native_jsonl_entries,
     render_sanitized_transcript,
@@ -62,15 +63,15 @@ from .store import (
 
 _CODEX_CLAUDE_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol")
 _GEMINI_MODELS = (
+    "gemini-4-neon-high",
     "gemini-4-neon",
     "gemini-4-neon-xhigh",
-    "gemini-4-neon-high",
     "gemini-4-carbon",
     "gemini-3.1-pro-preview",
     "gemini-2.5-pro",
 )
 _CODEX_EFFORTS = ("medium", "high", "xhigh")
-_CLAUDE_EFFORTS = ("low", "medium", "high", "max")
+_CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _GEMINI_EFFORTS = ("low", "medium", "high", "xhigh")
 _IDLE_SETTLE_SECS = 3.5
 _SECOND_TURN_WAIT_TIMEOUT = 45.0
@@ -183,7 +184,7 @@ class WorkspaceSupervisor:
 
     def _default_effort_for(self, engine: EngineName) -> str:
         if engine == "claude":
-            return "medium"
+            return self.creds.claude_effort or "max"
         if engine == "gemini":
             return "high"
         return self.creds.codex_effort
@@ -631,6 +632,7 @@ class WorkspaceSupervisor:
                 trust_cwd=cwd,
                 disable_auto_compact=True,
                 model_override=model,
+                effort_override=effort,
             )
             env = build_isolated_env(extra_env)
             args = ["--dangerously-skip-permissions", "--model", model]
@@ -714,7 +716,7 @@ class WorkspaceSupervisor:
             "claude",
             cwd=self.cwd,
             model=self.creds.claude_model,
-            effort="medium",
+            effort=self.creds.claude_effort or "max",
             fresh_session_uuid=self._dual_claude_uuid,
         )
         gemini_spec = self._build_native_spawn_spec(
@@ -1256,6 +1258,19 @@ class WorkspaceSupervisor:
     def _sync_native_jsonl_metadata(self) -> tuple[str | None, list[dict[str, str]]]:
         if self._engine_home is None:
             return None, []
+        # For Codex parallel terminals: prefer exact thread UUID observed on THIS terminal's exclusive proxy!
+        if self.engine == "codex" and self.proxy is not None:
+            obs_tid = self.proxy.telemetry.observed_thread_id
+            if obs_tid and obs_tid != self.native_thread_id:
+                self.native_thread_id = obs_tid
+                self._bound_jsonl_path = None
+            elif (
+                not self.native_thread_id
+                and self.proxy.telemetry.api_calls == 0
+                and self.proxy.telemetry.in_flight == 0
+            ):
+                # Idle Codex terminal with zero traffic yet: NEVER steal another parallel terminal's rollout JSONL!
+                return None, []
         jpath = self._bound_jsonl_path
         if jpath is None or not jpath.is_file():
             jpath = find_latest_native_jsonl(
@@ -1282,10 +1297,12 @@ class WorkspaceSupervisor:
                 self.notice = "检测到真人新指令，连续自动续接计数已清零"
             elif user_count > self._part_auto_user_turns:
                 self._consecutive_error_recoveries = 0
-        if self.store is not None and self.session_title in ("", "新会话"):
+        if self.store is not None and (
+            self.session_title in ("", "新会话") or is_synthetic_user_preamble(self.session_title)
+        ):
             for e in entries:
-                if e.get("role") == "user" and e.get("text"):
-                    self.session_title = self.store.set_title(e["text"], only_if_default=True)
+                if e.get("role") == "user" and e.get("text") and not is_synthetic_user_preamble(e["text"]):
+                    self.session_title = self.store.set_title(e["text"], only_if_default=False)
                     self._invalidate_sessions_cache()
                     break
         return sid or self.native_thread_id or None, entries

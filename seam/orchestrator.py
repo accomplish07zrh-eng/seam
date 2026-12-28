@@ -292,6 +292,7 @@ class DualEngineOrchestrator:
                     trust_cwd=self.config.cwd,
                     disable_auto_compact=self.config.disable_auto_compact,
                     model_override=self.config.model,
+                    effort_override=self.config.effort or self.creds.claude_effort,
                 )
                 self._engine_home = clh
                 self._isolated_env = build_isolated_env(extra_env)
@@ -353,6 +354,9 @@ class DualEngineOrchestrator:
         model = self.config.model or self.creds.claude_model
         if model:
             cmd.extend(["--model", model])
+        effort = self.config.effort or self.creds.claude_effort or "max"
+        if effort in ("low", "medium", "high", "xhigh", "max"):
+            cmd.extend(["--effort", effort])
         if self.config.dlp_guard or self._active_pinned_goal():
             instr = build_invisible_rollover_instructions(
                 pinned_goal=self._active_pinned_goal(),
