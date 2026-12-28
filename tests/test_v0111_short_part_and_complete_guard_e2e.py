@@ -1,11 +1,11 @@
-"""Offline E2E tests for seam v0.1.11 across ALL THREE engines (Codex 0.180 + Claude 2.1.358 + Gemini 0.74.1):
+"""Offline E2E tests for seam v0.1.12 across ALL THREE engines (Codex 0.180 + Claude 2.1.358 + Gemini 0.74.1):
 1. Source prevention: soft-idle watermark (85..92 calls) lets AI reply `<task_complete>true</task_complete>` to stay
    cleanly in the current Part instead of spawning a pointless 3-call Part N+1!
-2. Two-zone early-idle quality guard:
-   - Zone A (`api_calls >= 15`): lightweight closing confirmation (forbids tool calls/edits, locks out rollover).
-   - Zone B (`1 <= api_calls < 15`, e.g. rollover Part 2 stopping at 3 calls!): sends bounded step-by-step audit
-     (proportional step target, max 2 attempts hard cap) so Part 2 reliably crosses >= 15 calls without scope creep!
-   - Countdown notice differentiates `< 15` vs `>= 15` and cancels immediately on `user_typing`.
+2. `< 15` calls silence across ANY Part (Part 1, Part 2, Part 3):
+   - When ANY Part stops with `< 15` assistant calls (`api_calls < 15`), seam sends ZERO automatic prompts
+     (no closing confirmation, no audit padding, never locks the session), leaving it cleanly open so the user
+     can keep assigning follow-up tasks in the same session to cross 15 calls naturally!
+   - Once the session reaches `>= 15` calls and sits idle 45s+ with `user_turns < 2`, lightweight closing confirmation fires cleanly!
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from pathlib import Path
 from seam.config import HandoffThresholds
 from seam.handoff import (
     build_closing_handoff_prompt,
-    build_short_part_audit_prompt,
     has_task_complete_signal,
 )
 from seam.isolation import SeamCredentials
@@ -154,98 +153,51 @@ def test_v0111_soft_idle_task_complete_cancels_unnecessary_rollover_across_all_t
     asyncio.run(_run())
 
 
-def test_v0111_short_rollover_part_two_below_15_calls_gets_bounded_audit_capped_at_2_attempts(tmp_path: Path):
-    """If rollover Part 2 wraps up in only 3 calls (< 15), seam runs bounded step-by-step audit (max 2 attempts) across all 3 engines, and stops cleanly once >= 15."""
-    p1 = build_short_part_audit_prompt(
-        touched_files=["D:/dev/server/src/match.ts"],
-        pinned_goal="收尾联调",
-        current_calls=3,
-        target_calls=16,
-        attempt=1,
-    )
-    p2 = build_short_part_audit_prompt(
-        touched_files=["D:/dev/server/src/match.ts"],
-        pinned_goal="收尾联调",
-        current_calls=9,
-        target_calls=16,
-        attempt=2,
-    )
-    assert "\n" not in p1 and "\n" not in p2
-    assert "match.ts" in p1 and "严禁新开需求或大重构" in p1
-    assert "15~21 步" in p1
-    assert "9~15 步" in p2
+def test_v0112_any_part_below_15_calls_never_auto_prompts_across_all_three_engines(tmp_path: Path):
+    """For ANY Part (Part 1 or Part 2) stopping at `< 15` calls (e.g. 3 or 14 calls), seam sends ZERO auto prompts and leaves session unlocked."""
 
     async def _run():
         for engine in ("codex", "claude", "gemini"):
-            seam_home = tmp_path / f".seam_short_{engine}"
-            sup = WorkspaceSupervisor(
-                cwd=tmp_path,
-                seam_home=seam_home,
-                initial_engine=engine,  # type: ignore[arg-type]
-                thresholds=HandoffThresholds(soft_calls=85, soft_tokens=215_000),
-            )
-            sup.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
-            sup.store = SessionStore(cwd=tmp_path, engine=engine, seam_home=seam_home, lazy=False)  # type: ignore[arg-type]
-            sup.part_index = 2  # Rollover Part 2!
-            sup.part_user_turns = 1
-            sup.guard_two_turns = True
+            for part_idx, calls in ((1, 3), (2, 3), (1, 14), (2, 14)):
+                seam_home = tmp_path / f".seam_lt15_{engine}_p{part_idx}_{calls}"
+                sup = WorkspaceSupervisor(
+                    cwd=tmp_path,
+                    seam_home=seam_home,
+                    initial_engine=engine,  # type: ignore[arg-type]
+                    thresholds=HandoffThresholds(soft_calls=85, soft_tokens=215_000),
+                )
+                sup.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
+                sup.store = SessionStore(cwd=tmp_path, engine=engine, seam_home=seam_home, lazy=False)  # type: ignore[arg-type]
+                sup.part_index = part_idx
+                sup.part_user_turns = 1
+                sup.guard_two_turns = True
+                sup.auto_enabled = True
 
-            sent_cmds: list[dict] = []
-            ev1 = asyncio.Event()
-            ev2 = asyncio.Event()
+                sent_cmds: list[dict] = []
 
-            async def _fake_send(cmd: dict) -> None:
-                sent_cmds.append(cmd)
-                if cmd.get("type") == "submit_pty_prompt":
-                    submits = [c for c in sent_cmds if c.get("type") == "submit_pty_prompt"]
-                    if len(submits) == 1:
-                        ev1.set()
-                    elif len(submits) == 2:
-                        ev2.set()
+                async def _fake_send(cmd: dict) -> None:
+                    sent_cmds.append(cmd)
 
-            sup._send_cmd = _fake_send  # type: ignore[method-assign]
+                sup._send_cmd = _fake_send  # type: ignore[method-assign]
+                sup.proxy.telemetry.api_calls = calls
+                sup.proxy.telemetry.in_flight = 0
+                sup.proxy.telemetry.last_response_has_tool_call = False
+                sup.proxy.telemetry.last_activity_ts = time.time() - 90.0
 
-            # Step 1: Part 2 finishes in 3 calls (< 15), 35s idle -> countdown warning shown, NOT submitted yet!
-            sup.proxy.telemetry.api_calls = 3
-            sup.proxy.telemetry.in_flight = 0
-            sup.proxy.telemetry.last_response_has_tool_call = False
-            sup.proxy.telemetry.last_activity_ts = time.time() - 35.0
-
-            ticker = asyncio.create_task(sup._hud_ticker())
-            try:
-                await asyncio.sleep(0.7)
-                assert sup.notice.startswith("本段仅3轮(<15)，")
-                assert not ev1.is_set()
-
-                # Step 2: Reaches 46s idle -> Attempt 1 bounded audit fires!
-                sup.proxy.telemetry.last_activity_ts = time.time() - 46.0
-                await asyncio.wait_for(ev1.wait(), timeout=3.0)
-                submits = [c for c in sent_cmds if c.get("type") == "submit_pty_prompt"]
-                assert len(submits) == 1
-                assert "交付前分步质量审计" in submits[0]["text"]
-                assert sup._short_part_audit_attempts == 1
-
-                # Step 3: Suppose AI only ran 6 calls (now 9 calls, STILL < 15!) and idles 46s again -> Attempt 2 fires!
-                sup.part_user_turns = 2
-                sup.proxy.telemetry.api_calls = 9
-                sup.proxy.telemetry.last_activity_ts = time.time() - 46.0
-                await asyncio.wait_for(ev2.wait(), timeout=3.0)
-                submits = [c for c in sent_cmds if c.get("type") == "submit_pty_prompt"]
-                assert len(submits) == 2
-                assert "只读复核" in submits[1]["text"]
-                assert sup._short_part_audit_attempts == 2
-
-                # Step 4: Hard cap at 2 attempts — even if still < 15 and idle 60s, MUST NEVER spam Attempt 3!
-                sup.part_user_turns = 3
-                sup.proxy.telemetry.api_calls = 12
-                sup.proxy.telemetry.last_activity_ts = time.time() - 60.0
-                await asyncio.sleep(1.1)
-                assert len([c for c in sent_cmds if c.get("type") == "submit_pty_prompt"]) == 2
-            finally:
-                ticker.cancel()
+                ticker = asyncio.create_task(sup._hud_ticker())
                 try:
-                    await ticker
-                except asyncio.CancelledError:
-                    pass
+                    await asyncio.sleep(0.8)
+                    assert not any(c.get("type") == "submit_pty_prompt" for c in sent_cmds), (
+                        f"{engine} P{part_idx} ({calls} calls < 15) MUST NOT send any auto prompt!"
+                    )
+                    assert sup._part_confirmed_complete is False
+                    assert sup._early_verify_turn_sent is False
+                    assert sup.notice == ""
+                finally:
+                    ticker.cancel()
+                    try:
+                        await ticker
+                    except asyncio.CancelledError:
+                        pass
 
     asyncio.run(_run())

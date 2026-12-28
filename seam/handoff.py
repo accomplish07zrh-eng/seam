@@ -320,54 +320,6 @@ def build_auto_close_second_turn_prompt(
     )
 
 
-def build_short_part_audit_prompt(
-    *,
-    touched_files: list[str] | None = None,
-    pinned_goal: str | None = None,
-    current_calls: int = 1,
-    target_calls: int = 16,
-    attempt: int = 1,
-) -> str:
-    """Single-line bounded step-by-step audit prompt ONLY for Parts that stop early with `< 15` assistant calls
-    (e.g. a rollover Part 2/3 that wrapped up the tail of Part 1 in 3~12 calls).
-
-    Strictly forbids scope creep / big refactors while asking for real, distinct step-by-step engineering checks
-    so the Part crosses the 15-call quality floor cleanly (landing around ~18-28 calls, nowhere near rollover!).
-    """
-    files_clean: list[str] = []
-    for f in (touched_files or []):
-        name = Path(str(f)).name if f else ""
-        if name and name not in files_clean:
-            files_clean.append(name)
-        if len(files_clean) >= 4:
-            break
-    goal_clean = " ".join(pinned_goal.split())[:52] if (pinned_goal and pinned_goal.strip()) else ""
-    if files_clean and goal_clean:
-        scope = f"围绕「{goal_clean}」（重点核对 {'、'.join(files_clean)}）"
-    elif files_clean:
-        scope = f"重点核对 {'、'.join(files_clean)} 等改动文件"
-    elif goal_clean:
-        scope = f"围绕「{goal_clean}」"
-    else:
-        scope = "针对当前工作区最新交付改动"
-
-    gap = max(3, target_calls - max(0, int(current_calls)))
-    low_steps = max(4, gap + 2)
-    high_steps = max(low_steps + 4, gap + 8)
-    if attempt >= 2:
-        return (
-            f"刚才收尾核查步骤偏简略，请{scope}再分步补充几项只读复核（每项独立调用工具、不要合并成单条大命令，控制在约 {low_steps}~{high_steps} 步内完成，严禁扩需求或大重构）："
-            "逐个检查改动相关的边界输入/错误处理/日志与残留临时文件，单独复核关键测试或构建输出，确认无隐患后给出简洁最终验收清单即可。"
-        )
-    return (
-        f"本阶段收尾步骤较短，请{scope}做一次有边界的交付前分步质量审计（每项独立执行不要合并成一条大命令，整体控制在约 {low_steps}~{high_steps} 步内完成，严禁新开需求或大重构）："
-        "1) 依次执行 git status、git log -n 5 与 git diff --stat 核对改动范围与工作区洁净度；"
-        "2) 逐个精读关键改动文件，检查边界条件、异常处理、类型/接口一致性与潜在回归点（仅在发现确凿小缺陷或漏测边界时顺手补齐）；"
-        "3) 分别运行构建/类型检查与核心测试项逐一核对完整输出；"
-        "4) 全部确认无误后输出精炼交付验收清单并停止。"
-    )
-
-
 def build_auto_verify_second_turn_prompt(
     *,
     touched_files: list[str] | None = None,

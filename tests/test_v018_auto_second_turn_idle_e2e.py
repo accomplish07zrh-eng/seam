@@ -120,7 +120,7 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
             except asyncio.CancelledError:
                 pass
 
-        # Verify: even if auto_enabled=False and api_calls=2 (< 15 short Part wrap-up), guard_two_turns fires Zone B bounded audit!
+        # Verify: when auto_enabled=False and api_calls=15 (>= 15 floor), guard_two_turns STILL sends lightweight closing confirmation!
         sup3 = WorkspaceSupervisor(cwd=tmp_path, seam_home=seam_home, initial_engine="claude")
         sup3.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
         sup3.store = SessionStore(cwd=tmp_path, engine="claude", seam_home=seam_home, lazy=False)
@@ -136,7 +136,7 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
                 ev3.set()
 
         sup3._send_cmd = _fake_send3  # type: ignore[method-assign]
-        sup3.proxy.telemetry.api_calls = 2
+        sup3.proxy.telemetry.api_calls = 15
         sup3.proxy.telemetry.in_flight = 0
         sup3.proxy.telemetry.last_response_has_tool_call = False
         sup3.proxy.telemetry.last_activity_ts = time.time() - 50.0
@@ -146,11 +146,11 @@ def test_v018_early_idle_one_turn_session_auto_dispatches_concrete_verification_
             await asyncio.wait_for(ev3.wait(), timeout=3.0)
             assert any(
                 c.get("type") == "submit_pty_prompt"
-                and "交付前分步质量审计" in c.get("text", "")
-                and "严禁新开需求或大重构" in c.get("text", "")
+                and "交付物与验收结果" in c.get("text", "")
+                and "无需再调用工具" in c.get("text", "")
                 for c in cmds3
             )
-            assert sup3._short_part_audit_attempts == 1
+            assert sup3._part_confirmed_complete is True
         finally:
             ticker3.cancel()
             try:
