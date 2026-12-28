@@ -34,9 +34,11 @@ from .handoff import (
     build_auto_close_second_turn_prompt,
     build_closing_handoff_prompt,
     build_invisible_rollover_instructions,
+    build_short_part_audit_prompt,
     build_visible_continuation_phrase,
     extract_or_synthesize_handoff,
     find_latest_native_jsonl,
+    has_task_complete_signal,
     is_synthetic_user_preamble,
     list_native_jsonls,
     parse_native_jsonl_summary,
@@ -78,6 +80,8 @@ _GEMINI_EFFORTS = ("low", "medium", "high", "xhigh")
 _IDLE_SETTLE_SECS = 3.5
 _EARLY_IDLE_VERIFY_SECS = 45.0
 _EARLY_IDLE_COUNTDOWN_SECS = 15.0
+_MIN_QUALIFIED_ASSISTANT_CALLS = 15
+_MAX_SHORT_PART_AUDIT_ATTEMPTS = 2
 _CLOSING_HANDOFF_WAIT_TIMEOUT = 75.0
 _SESSIONS_CACHE_TTL = 10.0
 _MAX_CLI_PROMPT_CHARS = 1800
@@ -160,8 +164,10 @@ class WorkspaceSupervisor:
         self._second_turn_saw_busy: bool = False
         self._closing_handoff_reason: str = ""
         self._closing_handoff_is_auto: bool = True
+        self._closing_allow_complete: bool = False
         self._closing_interrupt_in_progress: bool = False
         self._early_verify_turn_sent: bool = False
+        self._short_part_audit_attempts: int = 0
         self._part_confirmed_complete: bool = False
         self._confirmed_complete_turn_floor: int = 0
         self._last_user_input_ts: float = 0.0
@@ -438,17 +444,23 @@ class WorkspaceSupervisor:
                     return
 
             now = time.time()
+            allow_complete = bool(is_auto and not send_esc_first)
             self._second_turn_sent = True
             self._second_turn_baseline_calls = t.api_calls
             self._second_turn_sent_at = now
             self._second_turn_saw_busy = False
             self._closing_handoff_reason = reason
             self._closing_handoff_is_auto = is_auto
+            self._closing_allow_complete = allow_complete
             self._part_auto_user_turns += 1
             # Advance activity timestamp so the next 0.5s tick cannot mistake PTY as already settled
             t.last_activity_ts = now
 
-            nudge = build_closing_handoff_prompt(reason, pinned_goal=self._active_pinned_goal())
+            nudge = build_closing_handoff_prompt(
+                reason,
+                pinned_goal=self._active_pinned_goal(),
+                allow_complete_without_rollover=allow_complete,
+            )
             is_two_turn_save = self.guard_two_turns and self.part_user_turns < 2
             self.last_rollover_summary = {
                 "from_part": self.part_index,
@@ -548,6 +560,27 @@ class WorkspaceSupervisor:
                         timed_out = (now - self._second_turn_sent_at) >= _CLOSING_HANDOFF_WAIT_TIMEOUT
                         emergency_now = hit_no_extra and not self._hard_stop_triggered
                         if completed or timed_out or emergency_now:
+                            # Source prevention: if AI at soft-idle watermark confirms `<task_complete>true</task_complete>`,
+                            # stay cleanly in THIS Part (already >= 85 calls & >= 2 user turns) instead of spawning a 3-call Part N+1!
+                            if completed and self._closing_allow_complete and not emergency_now:
+                                self._jsonl_cache_key = None
+                                self._sync_native_jsonl_metadata()
+                                last_asst = self._last_jsonl_summary.last_assistant_text if self._last_jsonl_summary else ""
+                                if has_task_complete_signal(last_asst):
+                                    self._second_turn_sent = False
+                                    self._second_turn_baseline_calls = None
+                                    self._second_turn_saw_busy = False
+                                    self._closing_allow_complete = False
+                                    self._early_verify_turn_sent = True
+                                    self._part_confirmed_complete = True
+                                    self._confirmed_complete_turn_floor = max(self.part_user_turns, 2)
+                                    self.last_rollover_summary = None
+                                    self.notice = "本段已确认全部完成（免切废段），直接达标收口"
+                                    self._persist_active_part(status="active")
+                                    self._persist_session_settings()
+                                    await self._push_hud_state()
+                                    continue
+
                             if emergency_now:
                                 self._hard_stop_triggered = True
                             is_auto_roll = self._closing_handoff_is_auto
@@ -630,51 +663,99 @@ class WorkspaceSupervisor:
                                         reason, is_auto=True, send_esc_first=False
                                     )
 
-                    # 4. Early completion 2nd-turn lightweight closing confirmation (independent of auto_enabled!):
-                    #    If ANY 1-turn Part finishes early (< soft_calls) and sits idle for 45s+ WITH NO USER TYPING,
-                    #    show a calm 15s countdown (cancelled immediately by any keystroke), then send ONE lightweight
-                    #    receipt/closing confirmation forbidding any tool calls or code edits, and lock out zombie rollovers!
+                    # 4. Two-zone early-idle quality guard (independent of auto_enabled, 100% Codex/Claude/Gemini unified!):
+                    #    - Zone A (`api_calls >= 15`, `user_turns < 2`): assistant count ALREADY meets floor ->
+                    #      send ONE lightweight receipt confirmation forbidding tool calls/edits, and lock out zombie rollovers!
+                    #    - Zone B (`1 <= api_calls < 15`, e.g. rollover Part 2/3 finishing tail in 3~12 calls):
+                    #      assistant count is STILL < 15 -> send bounded step-by-step pre-delivery audit (max 2 attempts)
+                    #      so it reaches >= 15 real steps cleanly without scope creep or rollover!
                     if (
                         self.guard_two_turns
                         and not self._second_turn_sent
-                        and not self._early_verify_turn_sent
+                        and not self._part_confirmed_complete
                         and t.api_calls >= 1
                         and not hit_soft
                         and t.in_flight == 0
                         and not t.last_response_has_tool_call
                         and t.last_activity_ts > 0
                     ):
-                        api_idle = now - t.last_activity_ts
-                        input_idle = (
-                            (now - self._last_user_input_ts)
-                            if self._last_user_input_ts > 0
-                            else api_idle
+                        is_short_part = t.api_calls < _MIN_QUALIFIED_ASSISTANT_CALLS
+                        need_zone_a = (
+                            not is_short_part
+                            and not self._early_verify_turn_sent
+                            and self.part_user_turns < 2
                         )
-                        effective_idle = min(api_idle, input_idle)
-                        if effective_idle >= _EARLY_IDLE_VERIFY_SECS:
-                            self._sync_native_jsonl_metadata()
-                            if self.part_user_turns < 2:
-                                self._early_verify_turn_sent = True
-                                self._part_confirmed_complete = True
-                                self._confirmed_complete_turn_floor = max(self.part_user_turns, 1) + 1
-                                self._part_auto_user_turns += 1
-                                t.last_activity_ts = now
-                                touched = self._last_jsonl_summary.touched_files if self._last_jsonl_summary else []
-                                close_prompt = build_auto_close_second_turn_prompt(
-                                    touched_files=touched,
-                                    pinned_goal=self._active_pinned_goal(),
-                                )
-                                self.notice = "已自动发第2轮收口确认（不改代码/不触发换段）"
-                                await self._send_cmd({"type": "submit_pty_prompt", "text": close_prompt})
-                            elif self.notice.startswith("1轮已停机，"):
+                        # Zone B triggers on any 1-turn short Part OR a short rollover Part (Part >= 2) still below 15 calls
+                        need_zone_b = (
+                            is_short_part
+                            and self._short_part_audit_attempts < _MAX_SHORT_PART_AUDIT_ATTEMPTS
+                            and (
+                                self.part_user_turns < 2
+                                or self.part_index >= 2
+                                or self._short_part_audit_attempts > 0
+                            )
+                        )
+                        if need_zone_a or need_zone_b:
+                            api_idle = now - t.last_activity_ts
+                            input_idle = (
+                                (now - self._last_user_input_ts)
+                                if self._last_user_input_ts > 0
+                                else api_idle
+                            )
+                            effective_idle = min(api_idle, input_idle)
+                            if effective_idle >= _EARLY_IDLE_VERIFY_SECS:
+                                self._sync_native_jsonl_metadata()
+                                still_short = t.api_calls < _MIN_QUALIFIED_ASSISTANT_CALLS
+                                if (not still_short) and self.part_user_turns < 2 and not self._early_verify_turn_sent:
+                                    self._early_verify_turn_sent = True
+                                    self._part_confirmed_complete = True
+                                    self._confirmed_complete_turn_floor = max(self.part_user_turns, 1) + 1
+                                    self._part_auto_user_turns += 1
+                                    t.last_activity_ts = now
+                                    touched = self._last_jsonl_summary.touched_files if self._last_jsonl_summary else []
+                                    close_prompt = build_auto_close_second_turn_prompt(
+                                        touched_files=touched,
+                                        pinned_goal=self._active_pinned_goal(),
+                                    )
+                                    self.notice = "已自动发第2轮收口确认（不改代码/不触发换段）"
+                                    await self._send_cmd({"type": "submit_pty_prompt", "text": close_prompt})
+                                elif (
+                                    still_short
+                                    and self._short_part_audit_attempts < _MAX_SHORT_PART_AUDIT_ATTEMPTS
+                                    and (
+                                        self.part_user_turns < 2
+                                        or self.part_index >= 2
+                                        or self._short_part_audit_attempts > 0
+                                    )
+                                ):
+                                    self._short_part_audit_attempts += 1
+                                    self._early_verify_turn_sent = True
+                                    self._part_auto_user_turns += 1
+                                    t.last_activity_ts = now
+                                    touched = self._last_jsonl_summary.touched_files if self._last_jsonl_summary else []
+                                    audit_prompt = build_short_part_audit_prompt(
+                                        touched_files=touched,
+                                        pinned_goal=self._active_pinned_goal(),
+                                        current_calls=t.api_calls,
+                                        target_calls=_MIN_QUALIFIED_ASSISTANT_CALLS + 1,
+                                        attempt=self._short_part_audit_attempts,
+                                    )
+                                    self.notice = (
+                                        f"本段仅{t.api_calls}轮(<15)，已自动发分步交付审计以达标"
+                                        f"({self._short_part_audit_attempts}/{_MAX_SHORT_PART_AUDIT_ATTEMPTS})"
+                                    )
+                                    await self._send_cmd({"type": "submit_pty_prompt", "text": audit_prompt})
+                                elif self.notice.startswith(("1轮已停机，", "本段仅")):
+                                    self.notice = ""
+                            elif effective_idle >= max(0.0, _EARLY_IDLE_VERIFY_SECS - _EARLY_IDLE_COUNTDOWN_SECS):
+                                rem = max(1, int(round(_EARLY_IDLE_VERIFY_SECS - effective_idle)))
+                                if is_short_part:
+                                    self.notice = f"本段仅{t.api_calls}轮(<15)，{rem}s后补做分步审计达标（输入即取消）"
+                                else:
+                                    self.notice = f"1轮已停机，{rem}s后自动发收口确认（输入即取消）"
+                            elif self.notice.startswith(("1轮已停机，", "本段仅")):
                                 self.notice = ""
-                        elif (
-                            self.part_user_turns < 2
-                            and effective_idle >= max(0.0, _EARLY_IDLE_VERIFY_SECS - _EARLY_IDLE_COUNTDOWN_SECS)
-                        ):
-                            rem = max(1, int(round(_EARLY_IDLE_VERIFY_SECS - effective_idle)))
-                            self.notice = f"1轮已停机，{rem}s后自动发收口确认（输入即取消）"
-                        elif self.notice.startswith("1轮已停机，"):
+                        elif self.notice.startswith(("1轮已停机，", "本段仅")):
                             self.notice = ""
 
                 await self._push_hud_state()
@@ -916,7 +997,7 @@ class WorkspaceSupervisor:
                 )
         elif etype == "user_typing":
             self._last_user_input_ts = time.time()
-            if self.notice.startswith("1轮已停机，"):
+            if self.notice.startswith(("1轮已停机，", "本段仅")):
                 self.notice = ""
                 await self._push_hud_state()
         elif etype == "save_scrollback":
@@ -967,8 +1048,10 @@ class WorkspaceSupervisor:
         self._second_turn_saw_busy = False
         self._closing_handoff_reason = ""
         self._closing_handoff_is_auto = True
+        self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
         self._early_verify_turn_sent = False
+        self._short_part_audit_attempts = 0
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
         self._last_user_input_ts = 0.0
@@ -1286,8 +1369,10 @@ class WorkspaceSupervisor:
         self._second_turn_saw_busy = False
         self._closing_handoff_reason = ""
         self._closing_handoff_is_auto = True
+        self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
         self._early_verify_turn_sent = False
+        self._short_part_audit_attempts = 0
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
         self._last_user_input_ts = 0.0
@@ -1412,8 +1497,10 @@ class WorkspaceSupervisor:
         self._second_turn_saw_busy = False
         self._closing_handoff_reason = ""
         self._closing_handoff_is_auto = True
+        self._closing_allow_complete = False
         self._closing_interrupt_in_progress = False
         self._early_verify_turn_sent = False
+        self._short_part_audit_attempts = 0
         self._part_confirmed_complete = False
         self._confirmed_complete_turn_floor = 0
         self._last_user_input_ts = 0.0
@@ -1610,7 +1697,9 @@ class WorkspaceSupervisor:
             self._second_turn_baseline_calls = None
             self._second_turn_saw_busy = False
             self._hard_stop_triggered = False
+            self._closing_allow_complete = False
             self._early_verify_turn_sent = False
+            self._short_part_audit_attempts = 0
             self._part_confirmed_complete = False
             self._confirmed_complete_turn_floor = 0
             self.proxy.reset_part_telemetry()

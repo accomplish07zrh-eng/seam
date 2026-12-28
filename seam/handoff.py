@@ -13,6 +13,7 @@ from .config import summarize_shell_command
 from .redact import redact_secrets
 
 _PACKET_RE = re.compile(r"<handoff_packet\b[^>]*>[\s\S]*?</handoff_packet>", re.IGNORECASE)
+_TASK_COMPLETE_RE = re.compile(r"<task_complete>\s*(?:true|yes|1)\s*</task_complete>", re.IGNORECASE)
 _TAG_NAMES = ("goal", "anchors", "modified_files", "verified", "ruled_out", "next_actions")
 _SHORT_GENERIC_PROMPTS = {
     "继续", "接着做", "接着干", "好", "好的", "行", "可以", "没问题",
@@ -229,17 +230,42 @@ def build_visible_continuation_phrase(
     return "承接上段最新状态，核对当前工作区改动与脱敏轨迹后继续完成剩余任务并验证通过。"
 
 
-def build_closing_handoff_prompt(reason: str, *, pinned_goal: str | None = None) -> str:
+def has_task_complete_signal(text: str) -> bool:
+    """Return True when the closing AI explicitly signals the task is fully done (no rollover needed)."""
+    s = text or ""
+    return bool(_TASK_COMPLETE_RE.search(s)) and not bool(_PACKET_RE.search(s))
+
+
+def build_closing_handoff_prompt(
+    reason: str,
+    *,
+    pinned_goal: str | None = None,
+    allow_complete_without_rollover: bool = False,
+) -> str:
     """Single-line prompt sent inside Part N before rollover so the closing AI writes a REAL handoff card + `<opening_line>`.
 
-    Single-line formatting ensures 100% reliable bracketed-paste submission across Codex, Claude Code, and Gemini CLI,
-    while simultaneously satisfying Pirten's `user_turns >= 2` requirement if Part N previously had only 1 turn!
+    When `allow_complete_without_rollover=True` (soft watermark + already idle), the AI may alternatively declare
+    `<task_complete>true</task_complete>` if ALL work is already finished — preventing seam from spawning a
+    pointless 3-call Part N+1 that would fail the 15-call minimum!
     """
     goal_hint = (
         f"（围绕目标「{' '.join(pinned_goal.split())[:60]}」）"
         if pinned_goal and pinned_goal.strip()
         else ""
     )
+    if allow_complete_without_rollover:
+        return (
+            f"本段已到达软换段水位（{reason}）。请先基于当前内存中的真实进度{goal_hint}判断任务是否已全部交付验收完毕、无需再开下一段："
+            "若已全部完成无需续段，请不要调用工具或修改代码，直接只输出 <task_complete>true</task_complete> 并附一句简短收口确认即可（将直接留在当前段不再换段）；"
+            "若仍有未完成工作必须换段继续，请不要调用工具、不要修改文件、不要写 HANDOFF.md，立刻输出精炼具体的 <handoff_packet> XML（严禁套话与真实密钥/凭据），必须包含："
+            "<opening_line>模拟用户口吻写的1句极简自然接力开场白（<=120字，严禁出现“下一段AI”等元话术），写明当前分支/目录、已完成要点和立刻要做的下一步</opening_line>"
+            "<goal>真实总目标与验收标准</goal>"
+            "<anchors>关键路径/分支/worktree与核心结论</anchors>"
+            "<modified_files>已改文件路径与要点</modified_files>"
+            "<verified>已运行命令与真实结果/剩余失败</verified>"
+            "<ruled_out>已排除假设与禁碰约束</ruled_out>"
+            "<next_actions>下一段立刻执行的1~3个具体步骤</next_actions>。"
+        )
     return (
         f"本段已到达换段水位（{reason}），即将切入下一段刷新上下文。"
         f"请不要再调用工具、不要修改文件、不要在仓库里创建 HANDOFF.md，直接基于当前内存中的真实进度{goal_hint}，"
@@ -291,6 +317,54 @@ def build_auto_close_second_turn_prompt(
     return (
         f"已收到本阶段{scope}的交付物与验收结果，核对无误确认收口；"
         "无需再调用工具、修改代码或重复跑测试，简短回复确认即可。"
+    )
+
+
+def build_short_part_audit_prompt(
+    *,
+    touched_files: list[str] | None = None,
+    pinned_goal: str | None = None,
+    current_calls: int = 1,
+    target_calls: int = 16,
+    attempt: int = 1,
+) -> str:
+    """Single-line bounded step-by-step audit prompt ONLY for Parts that stop early with `< 15` assistant calls
+    (e.g. a rollover Part 2/3 that wrapped up the tail of Part 1 in 3~12 calls).
+
+    Strictly forbids scope creep / big refactors while asking for real, distinct step-by-step engineering checks
+    so the Part crosses the 15-call quality floor cleanly (landing around ~18-28 calls, nowhere near rollover!).
+    """
+    files_clean: list[str] = []
+    for f in (touched_files or []):
+        name = Path(str(f)).name if f else ""
+        if name and name not in files_clean:
+            files_clean.append(name)
+        if len(files_clean) >= 4:
+            break
+    goal_clean = " ".join(pinned_goal.split())[:52] if (pinned_goal and pinned_goal.strip()) else ""
+    if files_clean and goal_clean:
+        scope = f"围绕「{goal_clean}」（重点核对 {'、'.join(files_clean)}）"
+    elif files_clean:
+        scope = f"重点核对 {'、'.join(files_clean)} 等改动文件"
+    elif goal_clean:
+        scope = f"围绕「{goal_clean}」"
+    else:
+        scope = "针对当前工作区最新交付改动"
+
+    gap = max(3, target_calls - max(0, int(current_calls)))
+    low_steps = max(4, gap + 2)
+    high_steps = max(low_steps + 4, gap + 8)
+    if attempt >= 2:
+        return (
+            f"刚才收尾核查步骤偏简略，请{scope}再分步补充几项只读复核（每项独立调用工具、不要合并成单条大命令，控制在约 {low_steps}~{high_steps} 步内完成，严禁扩需求或大重构）："
+            "逐个检查改动相关的边界输入/错误处理/日志与残留临时文件，单独复核关键测试或构建输出，确认无隐患后给出简洁最终验收清单即可。"
+        )
+    return (
+        f"本阶段收尾步骤较短，请{scope}做一次有边界的交付前分步质量审计（每项独立执行不要合并成一条大命令，整体控制在约 {low_steps}~{high_steps} 步内完成，严禁新开需求或大重构）："
+        "1) 依次执行 git status、git log -n 5 与 git diff --stat 核对改动范围与工作区洁净度；"
+        "2) 逐个精读关键改动文件，检查边界条件、异常处理、类型/接口一致性与潜在回归点（仅在发现确凿小缺陷或漏测边界时顺手补齐）；"
+        "3) 分别运行构建/类型检查与核心测试项逐一核对完整输出；"
+        "4) 全部确认无误后输出精炼交付验收清单并停止。"
     )
 
 
