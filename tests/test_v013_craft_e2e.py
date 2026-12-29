@@ -39,7 +39,10 @@ def test_proxy_live_model_and_effort_sniffing_ignores_background_micro_calls():
         uport = await upstream.start()
         observed: list[tuple[str | None, str | None]] = []
         proxy = SeamLoopbackProxy(
-            SeamCredentials(upstream_url=f"http://127.0.0.1:{uport}", api_key="sk-sniff-key-111"),
+            SeamCredentials(
+                upstream_url=f"http://127.0.0.1:{uport}", api_key="sk-sniff-key-111",
+                claude_upstream_url=f"http://127.0.0.1:{uport}", claude_api_key="sk-sniff-key-111",
+            ),
             dlp_guard=True,
             on_model_observed=lambda m, e: observed.append((m, e)),
         )

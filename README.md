@@ -1,9 +1,9 @@
 # seam
 
-## Seam Desktop • Windows x64 预览版 0.2.1
+## Seam Desktop • Windows x64 预览版 0.2.2
 
 在仓库中运行 `seam desktop` 打开 NSH 工作室，原有 `seam` 命令仍使用字符界面。
-支持三引擎原生终端、双分屏、批量启动、后台运行和历史恢复。新建并行任务没有固定路数上限。每路独立设置自由或任务模式、自动续接上限和触发条件。
+支持三引擎原生终端、双分屏、批量启动、后台运行和历史恢复。工作室支持最多四排实时终端预览，逐排交错轮转。新建并行任务没有固定路数上限。每路独立设置自由或任务模式、自动续接上限和触发条件。
 [构建与使用说明](desktop/README.md)
 
 
@@ -18,7 +18,7 @@
   - Left ~78%: literal official Codex / Claude Code / Gemini CLI running inside Windows ConPTY + `@xterm/headless` with zero-flash double-buffered rollover (`seamless_swap`), width-safe ANSI scrollback clipping, and guaranteed TCP flush on exit.
   - Right ~22%: vitals & cache/call/context gauges, live **"接续实况"** feed with anytime `[🎯Goal]` ⇄ `[🌊自由]` toggle, collapsible `⚙ 调节` drawer, inline scrollable **Past Sessions** with 0ms optimistic delete + 8s `[↩ 撤销]` trash restore, and `F10` / `[复制]` mouse-capture pause for native drag-to-copy.
 - **100% Physical Config Isolation (Zero Cross-Contamination)**:
-  - Stores per-engine credentials strictly in `~/.seam/secrets.json` (never in Git); supports separate Codex/Claude key and Gemini key.
+  - Stores per-engine credentials strictly in `~/.seam/secrets.json` (never in Git); each of Codex, Claude Code and Gemini has its own endpoint and key. Configure them in the desktop API settings.
   - Isolates Codex in `~/.seam/codex_home` (`CODEX_HOME`), Claude Code in `~/.seam/claude_home` (`CLAUDE_CONFIG_DIR` + `PreCompact` hook), and Gemini CLI in `~/.seam/gemini_home` (`GEMINI_CLI_HOME`), stripping ambient `OPENAI_*` / `ANTHROPIC_*` / `CODEX_*` / `CLAUDE_*` / `GEMINI_*` / `GOOGLE_*` env vars so global `~/.codex`, `~/.claude`, and `~/.gemini` stay 100% untouched.
   - Dynamic proxy ports & models live strictly in per-process env/CLI args (never clobbered in shared `settings.json`), with atomic locked config writes and Windows Job Object process-tree cleanup.
 - **Live Loopback Transparent Proxy (HTTP/SSE + WebSocket + Anthropic↔Responses Auto-Bridge + Gemini `/v1beta`)**:
@@ -56,7 +56,8 @@ seam delete <id>
 seam clean
 
 # Configure isolated upstream & per-engine API keys (saved strictly to ~/.seam/secrets.json)
-seam config --upstream https://api.pirten.com --api-key <codex_claude_key>
+seam config --upstream https://api.pirten.com --api-key <codex_key>
+seam config --claude-upstream https://api.pirten.com --claude-api-key <claude_key>
 seam config --gemini-api-key <gemini_key> --gemini-model gemini-4-neon-high
 
 # Run as external AI subagent server

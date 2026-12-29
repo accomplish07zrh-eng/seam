@@ -146,6 +146,7 @@ class SeamLoopbackProxy:
         on_model_observed: ModelObservedCallback | None = None,
     ) -> None:
         self.creds = creds
+        self.engine: str | None = None  # Shared CLI launcher routes by protocol until a pane is selected.
         self.dlp_guard = dlp_guard
         self.on_telemetry = on_telemetry
         self.on_upstream_error = on_upstream_error
@@ -384,12 +385,27 @@ class SeamLoopbackProxy:
             except Exception:
                 pass
 
+    def _request_engine(self, path: str) -> str:
+        path = path.lower()
+        if "/messages" in path:
+            engine = "claude"
+        elif "/responses" in path:
+            engine = "codex"
+        elif self._is_gemini_path(path):
+            engine = "gemini"
+        else:
+            return self.engine or "codex"
+        if self.engine and engine != self.engine:
+            raise web.HTTPForbidden(text="当前终端不能使用其他引擎的连接")
+        return engine
+
     def _upstream_target_url(self, request: web.Request) -> str:
-        is_gemini = self._is_gemini_path(request.path)
-        raw_base = self.creds.effective_gemini_upstream() if is_gemini else self.creds.upstream_url
+        engine = self._request_engine(request.path)
+        is_gemini = engine == "gemini"
+        raw_base, _ = self.creds.connection(engine)
         base = raw_base.rstrip("/") + "/"
         rel = request.raw_path.lstrip("/")
-        target = urljoin(base, rel)
+        target = base + rel
         # Never forward `?key=...` query param on Gemini routes (Pirten explicitly requires header auth!)
         if is_gemini:
             if "pirten.com" in base.lower() and self.creds.gemini_model:
@@ -411,8 +427,9 @@ class SeamLoopbackProxy:
         has_auth = False
         has_x_api = False
         has_x_goog = False
-        is_gemini = self._is_gemini_path(request.path)
-        real_key = self.creds.effective_gemini_key() if is_gemini else self.creds.api_key
+        engine = self._request_engine(request.path)
+        is_gemini = engine == "gemini"
+        _, real_key = self.creds.connection(engine)
 
         for k, v in request.headers.items():
             kl = k.lower()
@@ -658,6 +675,9 @@ class SeamLoopbackProxy:
         return buf
 
     async def _handle_any(self, request: web.Request) -> web.StreamResponse:
+        engine = self._request_engine(request.path)
+        if not self.creds.connection(engine)[1]:
+            raise web.HTTPUnauthorized(text=f"请在 Seam 的 API 设置里配置 {engine} 密钥")
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await self._handle_websocket(request)
         return await self._handle_http(request)
@@ -751,7 +771,7 @@ class SeamLoopbackProxy:
             return True
         if not isinstance(payload, dict):
             return False
-        up = (self.creds.upstream_url or "").lower()
+        up = self.creds.effective_claude_upstream().lower()
         model = str(payload.get("model") or "").strip().lower()
         # Pirten currently serves gpt-* models exclusively via /v1/responses; bridge proactively on first call!
         return ("pirten.com" in up) and model.startswith("gpt-")
@@ -767,7 +787,7 @@ class SeamLoopbackProxy:
         assert self._client is not None
         req_model = str(anth_payload.get("model") or self.creds.claude_model or "gpt-6.3-astra").strip()
         # Avoid sending unsupported small model alias on Pirten responses-only gateway
-        if "pirten.com" in (self.creds.upstream_url or "").lower() and req_model == "gpt-6.2-sol":
+        if "pirten.com" in self.creds.effective_claude_upstream().lower() and req_model == "gpt-6.2-sol":
             req_model = self.creds.claude_model or "gpt-6.3-astra"
             anth_payload = {**anth_payload, "model": req_model}
 
@@ -785,15 +805,15 @@ class SeamLoopbackProxy:
                 resp_payload = scrubbed
 
         body_bytes = json.dumps(resp_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        target = urljoin(self.creds.upstream_url.rstrip("/") + "/", "v1/responses")
+        target = urljoin(self.creds.effective_claude_upstream() + "/", "v1/responses")
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept-Encoding": "identity",
             "Accept": "text/event-stream" if resp_payload.get("stream") else "application/json",
             "session_id": bridge_session_key,
         }
-        if self.creds.api_key:
-            headers["Authorization"] = f"Bearer {self.creds.api_key}"
+        if self.creds.claude_api_key:
+            headers["Authorization"] = f"Bearer {self.creds.claude_api_key}"
         ua = request.headers.get("User-Agent")
         if ua:
             headers["User-Agent"] = ua
@@ -892,7 +912,7 @@ class SeamLoopbackProxy:
         )
 
         # Fast local fallback for `/v1/messages/count_tokens` and Gemini `:countTokens` on Pirten
-        if is_count_tokens and (self._use_responses_bridge or "pirten.com" in (self.creds.upstream_url or "").lower()):
+        if is_count_tokens and (self._use_responses_bridge or "pirten.com" in self.creds.effective_claude_upstream().lower()):
             return web.json_response({"input_tokens": max(1, len(raw_body) // 4)}, status=200)
         if is_gemini_count_tokens and "pirten.com" in (self.creds.effective_gemini_upstream() or "").lower():
             return web.json_response({"totalTokens": max(1, len(raw_body) // 4)}, status=200)

@@ -195,7 +195,10 @@ def test_e2e_loopback_proxy_http_sse_ws_anthropic_and_live_dlp():
         redacts: list[list[str]] = []
 
         proxy = SeamLoopbackProxy(
-            SeamCredentials(upstream_url=f"http://127.0.0.1:{uport}", api_key="sk-real-pirten-key-999"),
+            SeamCredentials(
+                upstream_url=f"http://127.0.0.1:{uport}", api_key="sk-real-pirten-key-999",
+                claude_upstream_url=f"http://127.0.0.1:{uport}", claude_api_key="sk-real-pirten-key-999",
+            ),
             dlp_guard=True,
             on_upstream_error=lambda code, txt, reason: errors.append((code, txt, reason)),
             on_redact=lambda hits: redacts.append(hits),

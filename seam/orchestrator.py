@@ -251,6 +251,8 @@ class DualEngineOrchestrator:
         return {"resumed": False, "session_id": self.store.session_id, "engine": self.config.engine}
 
     async def _provision_engine(self, proxy_port: int) -> None:
+        if self.proxy:
+            self.proxy.engine = self.config.engine
         if self.config.engine == "codex":
             if self._use_proxy:
                 ch, extra_env = provision_codex_home(

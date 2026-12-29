@@ -3,6 +3,8 @@ import { Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effec
 import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, Window } from "nsh/desktop";
 import process from "process";
+import { Wall, type Tile } from "./Wall";
+import { Connections, type Connection } from "./Connections";
 
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
@@ -14,7 +16,7 @@ type Task = Settings & {
 };
 type History = { session_id: string; engine: string; title: string; cwd: string; updated_at: string;
                  latest_part_index: number; active_elsewhere: boolean };
-type Page = "new" | "studio" | "terminal" | "history" | "record";
+type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
   ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
@@ -65,6 +67,8 @@ function App() {
   const online=signal(false), error=signal(""), page=signal<Page>("new"), tasks=signal<Task[]>([]);
   const primary=signal(""), secondary=signal(""), filter=signal(""), sidebar=signal(true), inspector=signal(true);
   const memory=signal({ram:0,commit:0}), history=signal<History[]>([]), confirm=signal("");
+  const connections=signal<Connection[]>([]), savedEngine=signal("");
+  let previous:Page="new";
   const engine=signal("codex"), cwd=signal(env.SEAM_DESKTOP_CWD||""), name=signal("");
   const defaults=signal<Settings>({auto:true,limit:5,goal:"",goalEnabled:false,softCalls:85,softTokens:215000});
   const setup=signal(draftOf(defaults()));
@@ -76,6 +80,17 @@ function App() {
   const filtered=computed(()=>tasks().filter(t=>(title(t)+t.engine+t.cwd).toLowerCase().includes(filter().toLowerCase())));
   const screens=new Map<string,TerminalRef>(), sizes=new Map<string,{cols:number;rows:number}>();
   const connected=new Set<string>();
+  const overview=signal(true), paused=signal(false);
+  const outputs=new Map<string, Tile["output"]>();
+  const tiles=computed<Tile[]>(()=>filtered().map(t=>{
+    const detail=isAI(t)
+      ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
+      :engineInfo(t.engine)[1]+"    ·    "+(t.cwd.split(/[\\/]/).pop()||t.cwd);
+    return {id:t.id,title:title(t),engine:t.engine,state:states[t.state]||t.state,detail,
+      warning:["waiting","error","failed"].includes(t.state),
+      fallback:t.notice||(["queued","starting"].includes(t.state)?states[t.state]:"等待终端输出…"),
+      output:outputs.get(t.id)!};
+  }));
   let subscribed="";
   const joining=signal("");
   let ws: WebSocket|undefined, retry=0, closed=false, first=true, joinTimer=0;
@@ -97,6 +112,10 @@ function App() {
     setTimeout(()=>screens.get(id)?.focus(),60);
   }
   function go(next:Page) {
+    if(next==="settings"){
+      if(page()!=="settings") previous=page();
+      savedEngine.set("");send("connections");
+    }
     confirm.set(""); error.set(""); page.set(next);
     if(next==="history") send("history");
   }
@@ -107,14 +126,21 @@ function App() {
       if(!receivedDefaults) setup.set(draftOf(defaults()));
       receivedDefaults=true;
     } else if (m.type==="tasks") {
+      const ids=new Set(m.tasks.map((t:Task)=>t.id));
+      for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
+      for(const t of m.tasks) if(!outputs.has(t.id)) outputs.set(t.id,signal(""));
       tasks.set(m.tasks); memory.set(m.memory);
       if (first) { first=false; if(m.tasks.length) go("studio"); }
       if (secondary() && !tasks().some(t=>t.id===secondary())) secondary.set("");
       if (primary() && !m.tasks.some((t:Task)=>t.id===primary())) {
         primary.set(""); if (page()==="terminal" || page()==="record") go(m.tasks.length?"studio":"new");
       }
+    } else if (m.type==="connections") {
+      connections.set(m.rows);savedEngine.set(m.saved);
+    } else if (m.type==="preview") {
+      outputs.get(m.id)?.set(m.text);
     } else if (m.type==="created") {
-      name.set(""); setup.set(draftOf(defaults())); batch.set("1"); if(m.batch) go("studio"); else openTask(m.id);
+      name.set(""); setup.set(draftOf(defaults())); batch.set("1"); if(m.batch) {overview.set(true);filter.set("");go("studio");} else openTask(m.id);
     } else if (m.type==="history") history.set(m.rows);
     else if (m.type==="error") error.set(m.message);
     else if (m.type==="record" && m.id===primary()) record.set(m.text);
@@ -135,7 +161,9 @@ function App() {
       error.set("请从项目目录运行 seam desktop 连接后台"); return;
     }
     ws=new WebSocket("ws://127.0.0.1:"+env.SEAM_DESKTOP_PORT+"/desktop");
-    ws.onopen=()=>{send("hello",{key:env.SEAM_DESKTOP_KEY}); online.set(true); error.set(""); subscribe();};
+    ws.onopen=()=>{send("hello",{key:env.SEAM_DESKTOP_KEY}); online.set(true); error.set(""); subscribe();
+      if(page()==="settings") send("connections");
+    };
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
     ws.onclose=()=>{online.set(false); subscribed=""; connected.clear();
@@ -254,7 +282,10 @@ function App() {
       <View class="items-center px-5 py-3">
         <View class="w-full max-w-[768px] gap-[10px] p-[24px]" style={{...glass,...motion.style,borderRadius:38,backgroundColor:"#ffffff86"}}>
           <View class="flex-row items-center gap-2"><Text class="text-[#535353] text-[13px] font-medium">S E A M     /     T E R M I N A L</Text></View>
-          <Text class="text-[#111111] text-[30px] font-semibold">新建终端</Text>
+          <View class="flex-row justify-between items-center">
+            <Text class="text-[#111111] text-[30px] font-semibold">新建终端</Text>
+            <Button label="API 设置" run={()=>go("settings")}/>
+          </View>
 
           <View class="flex-row flex-wrap justify-between gap-3">
             <Each of={engines}>{row=>
@@ -355,9 +386,16 @@ function App() {
               </Each>
             </View>
           </Scroll>
+          <If when={page()!=="new"}><Button label="API 设置" run={()=>go("settings")}/></If>
           <Text class={sub}>Ctrl + Shift + T   新建</Text>
           <Text class={sub}>Ctrl + Shift + O   工作室</Text>
         </View>
+      </If>
+      <If when={page()==="settings"}>
+        <Connections rows={connections()} saved={savedEngine()} save={fields=>{
+          if(!online()){error.set("请等待后台重新连接");return;}
+          error.set("");savedEngine.set("");send("save_connection",fields);
+        }} back={()=>go((previous==="terminal" || previous==="record") && !current()?"studio":previous)}/>
       </If>
       <If when={page()==="new"}><NewTask/></If>
       <If when={page()==="terminal"}>
@@ -367,13 +405,22 @@ function App() {
         </If>
       </If>
       <If when={page()==="studio"}>
+        <If when={overview() && tasks().length>0}>
+          <Wall items={tiles()} online={online()} watch={ids=>send("watch",{ids})} open={openTask}
+            paused={paused()} toggle={()=>paused.update(v=>!v)} cards={()=>overview.set(false)}/>
+        </If>
+        <If when={!overview() || !tasks().length}>
         <Scroll class="flex-1"><View class="gap-5 p-5">
-          <Text class="text-[#111111] text-[26px] font-semibold">工作室</Text>
+          <View class="flex-row items-center justify-between">
+            <Text class="text-[#111111] text-[26px] font-semibold">工作室</Text>
+            <If when={tasks().length>0}><Button hot label="并行总览" run={()=>overview.set(true)}/></If>
+          </View>
           <Text class={sub}>{tasks().length?"共 "+tasks().length+" 路    /    工作中 "+tasks().filter(t=>t.state==="running").length+"    /    排队 "+tasks().filter(t=>t.state==="queued").length:"还没有任务。点击右上角「新建」打开终端。"}</Text>
           <View class="flex-row flex-wrap gap-3">
             <Each of={filtered()} key={t=>t.id}>{(t,i)=><Card task={t()} index={i()}/>}</Each>
           </View>
         </View></Scroll>
+        </If>
       </If>
       <If when={page()==="history"}>
         <View class="flex-1 gap-4 p-5">

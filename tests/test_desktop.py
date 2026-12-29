@@ -119,6 +119,35 @@ def test_17_real_terminals_disconnect_reconnect(tmp_path, monkeypatch):
                     tasks = ready["tasks"]
                     assert len({t["pid"] for t in tasks}) == 17
                     ids = [t["id"] for t in tasks]
+                    # A separate wall must receive live, redacted output without attaching or resizing.
+                    async with client.ws_connect(url) as wall:
+                        await wall.send_json({"key":info["key"]})
+                        await wall.send_json(dict(type="watch",ids=ids))
+                        await wall.send_json(dict(type="input",id=ids[0],text="echo BLOCKED_INPUT\r"))
+                        await wall.send_json(dict(type="resize",id=ids[0],cols=17,rows=5))
+                        await ws.send_json(dict(type="view",ids=ids))
+                        for tid in ids:
+                            await ws.send_json(dict(type="input",id=tid,text="echo preview_"+tid+"\r"))
+                        seen = set()
+                        while len(seen) < len(ids):
+                            msg = await until(wall, lambda m: m["type"] == "preview" and "preview_" in m["text"])
+                            assert "preview_"+msg["id"] in msg["text"]
+                            assert "BLOCKED_INPUT" not in msg["text"]
+                            seen.add(msg["id"])
+                        await wall.send_json(dict(type="watch",ids=[ids[0]]))
+                        token = "sk-test-" + "X" * 25
+                        await ws.send_json(dict(type="input",id=ids[0],text="echo changed "+token+"\r"))
+                        updated = await until(wall, lambda m: m["type"]=="preview" and "changed" in m["text"])
+                        assert token not in updated["text"]
+                        assert updated["id"] == ids[0]
+                        async with client.ws_connect(url) as mirror:
+                            await mirror.send_json({"key":info["key"]})
+                            await mirror.send_json(dict(type="watch",ids=[ids[0]]))
+                            cached = await until(mirror, lambda m: m["type"]=="preview")
+                            assert "changed" in cached["text"]
+                            await wall.send_json(dict(type="watch",ids=[]))
+                            await ws.send_json(dict(type="input",id=ids[0],text="echo still_live\r"))
+                            await until(mirror, lambda m: m["type"]=="preview" and "still_live" in m["text"])
                     await ws.send_json(dict(type="view", ids=[ids[0],ids[-1]]))
                     for tid in (ids[0],ids[-1]):
                         await ws.send_json(dict(type="input", id=tid, text="echo marker_"+tid+"\r"))

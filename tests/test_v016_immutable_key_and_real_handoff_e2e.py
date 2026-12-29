@@ -37,8 +37,8 @@ def test_claude_bridge_session_key_immutable_across_toolsearch_and_resets_only_o
         uport = await upstream.start()
         proxy = SeamLoopbackProxy(
             SeamCredentials(
-                upstream_url=f"http://127.0.0.1:{uport}",
-                api_key="sk-pirten-v016",
+                upstream_url="http://127.0.0.1:1", api_key="different-codex-key",
+                claude_upstream_url=f"http://127.0.0.1:{uport}", claude_api_key="sk-pirten-v016",
                 claude_model="gpt-6.3-astra",
                 claude_effort="max",
             ),

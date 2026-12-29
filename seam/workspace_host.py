@@ -330,7 +330,7 @@ class WorkspaceSupervisor:
         self._job_guard = WindowsProcessJobGuard()
         self._host_proc = subprocess.Popen(
             [*host_cmd, "--ipc", f"127.0.0.1:{ipc_port}"],
-            cwd=str(self.cwd),
+            cwd=str(self.cwd), env=build_isolated_env({}),
         )
         self._job_guard.assign_pid(self._host_proc.pid)
 
@@ -1077,6 +1077,7 @@ class WorkspaceSupervisor:
         }
 
     async def _push_dual_native_launcher(self) -> None:
+        self.proxy.engine = None
         codex_home = self.seam_home / "codex_home"
         self._dual_codex_pre_jsonls = {
             str(p.resolve()).lower() for p in list_native_jsonls("codex", codex_home)
@@ -1167,6 +1168,7 @@ class WorkspaceSupervisor:
     async def _adopt_running_engine(self, engine: EngineName) -> None:
         assert self.proxy is not None
         self.engine = engine
+        self.proxy.engine = engine
         self.session_model = self._default_model_for(engine)
         self.session_effort = self._default_effort_for(engine)
         self._launched_model = self.session_model
@@ -1520,6 +1522,7 @@ class WorkspaceSupervisor:
             self.store.cleanup_if_empty()
 
         self.engine = engine
+        self.proxy.engine = engine
         self.session_model = self._default_model_for(engine)
         self.session_effort = self._default_effort_for(engine)
         self._launched_model = self.session_model

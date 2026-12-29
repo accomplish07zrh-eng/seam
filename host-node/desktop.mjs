@@ -5,6 +5,27 @@ import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
 
 const sessions = new Map();
+let watched = new Set();
+
+// The wall reads the already-rendered screen. It never attaches to or resizes a PTY.
+function preview(slot) {
+  if (!watched.has(slot.id) || slot.previewTimer || !slot.live) return;
+  slot.previewTimer = setTimeout(() => {
+    slot.previewTimer = null;
+    if (!watched.has(slot.id) || sessions.get(slot.id) !== slot || !slot.live) return;
+    const buffer = slot.live.screen.buffer.active;
+    const lines = [];
+    for (let i = buffer.length - 1; i >= buffer.baseY && lines.length < 10; --i) {
+      const text = buffer.getLine(i)?.translateToString(true).trim();
+      if (text && !/^[─━═╭╮╰╯│ ]+$/.test(text)) lines.unshift(text);
+    }
+    const text = lines.join("\n");
+    if (slot.lastPreview !== text) {
+      slot.lastPreview = text;
+      send(slot.id, "preview", { text });
+    }
+  }, 150);
+}
 const send = (id, type, fields = {}) => process.stdout.write(JSON.stringify({ id, type, ...fields }) + "\n");
 
 function dispose(term) {
@@ -17,6 +38,8 @@ function dispose(term) {
 function destroy(slot) {
   dispose(slot.pending);
   dispose(slot.live);
+  watched.delete(slot.id);
+  clearTimeout(slot.previewTimer);
   sessions.delete(slot.id);
 }
 
@@ -52,6 +75,7 @@ function activate(slot, next) {
   slot.ready = false;
   send(slot.id, "started", { part: next.part, pid: next.proc.pid });
   snapshot(slot);
+  preview(slot);
 }
 
 function spawn(slot, cmd) {
@@ -72,8 +96,9 @@ function spawn(slot, cmd) {
     screen.write(data, () => {
       if (slot.pending === t) {
         if (!t.timer) t.timer = setTimeout(() => activate(slot, t), 120);
-      } else if (!t.closed && slot.live === t && slot.attached && slot.ready) {
-        send(slot.id, "data", { data });
+      } else if (!t.closed && slot.live === t) {
+        preview(slot);
+        if (slot.attached && slot.ready) send(slot.id, "data", { data });
       }
     });
   });
@@ -98,6 +123,18 @@ function spawn(slot, cmd) {
 }
 
 function handle(cmd) {
+  if (cmd.type === "watch") {
+    const next = new Set(cmd.ids);
+    for (const id of watched) {
+      if (!next.has(id) && sessions.has(id)) sessions.get(id).lastPreview = undefined;
+    }
+    const previous = watched;
+    watched = next;
+    for (const id of watched) {
+      if (!previous.has(id) && sessions.has(id)) preview(sessions.get(id));
+    }
+    return;
+  }
   const id = cmd.id;
   let slot = sessions.get(id);
   if (!slot && cmd.type === "spawn_pty") {

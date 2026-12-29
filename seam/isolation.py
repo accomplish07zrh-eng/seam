@@ -106,15 +106,30 @@ class SeamCredentials:
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
 
+    claude_upstream_url: str = ""
+    claude_api_key: str = ""
+
+    def connection(self, engine: str) -> tuple[str, str]:
+        if engine == "codex":
+            return self.upstream_url.rstrip("/"), self.api_key
+        if engine == "claude":
+            return self.effective_claude_upstream(), self.claude_api_key
+        if engine == "gemini":
+            return self.effective_gemini_upstream(), self.gemini_api_key
+        raise ValueError("未知引擎")
+
+    def effective_claude_upstream(self) -> str:
+        return (self.claude_upstream_url or DEFAULT_UPSTREAM_URL).rstrip("/")
+
     def effective_gemini_upstream(self) -> str:
-        return (self.gemini_upstream_url or self.upstream_url or DEFAULT_UPSTREAM_URL).rstrip("/")
+        return (self.gemini_upstream_url or DEFAULT_UPSTREAM_URL).rstrip("/")
 
     def effective_gemini_key(self) -> str:
-        return self.gemini_api_key or self.api_key
+        return self.gemini_api_key
 
     def all_secret_keys(self) -> list[str]:
         keys: list[str] = []
-        for k in (self.api_key, self.gemini_api_key):
+        for k in (self.api_key, self.claude_api_key, self.gemini_api_key):
             if k and k not in keys:
                 keys.append(k)
         return keys
@@ -123,12 +138,14 @@ class SeamCredentials:
         return {
             "upstream_url": self.upstream_url.rstrip("/"),
             "api_key": self.api_key,
+            "claude_upstream_url": self.effective_claude_upstream(),
+            "claude_api_key": self.claude_api_key,
             "codex_model": self.codex_model,
             "codex_effort": self.codex_effort,
             "claude_model": self.claude_model,
             "claude_effort": self.claude_effort,
             "claude_small_model": self.claude_small_model,
-            "gemini_upstream_url": self.gemini_upstream_url.rstrip("/"),
+            "gemini_upstream_url": self.effective_gemini_upstream(),
             "gemini_api_key": self.gemini_api_key,
             "gemini_model": self.gemini_model,
         }
@@ -138,6 +155,9 @@ class SeamCredentials:
             "upstream_url": self.upstream_url.rstrip("/"),
             "api_key_masked": _mask_secret(self.api_key),
             "api_key_configured": bool(self.api_key),
+            "claude_upstream_url": self.effective_claude_upstream(),
+            "claude_api_key_masked": _mask_secret(self.claude_api_key),
+            "claude_api_key_configured": bool(self.claude_api_key),
             "codex_model": self.codex_model,
             "codex_effort": self.codex_effort,
             "claude_model": self.claude_model,
@@ -163,27 +183,31 @@ def secrets_path(seam_home: Path | None = None) -> Path:
 
 def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
     p = secrets_path(seam_home)
-    if not p.exists():
-        return SeamCredentials(
-            upstream_url=os.environ.get("SEAM_UPSTREAM_URL", DEFAULT_UPSTREAM_URL).rstrip("/"),
-            api_key=os.environ.get("SEAM_API_KEY", ""),
-            gemini_upstream_url=os.environ.get("SEAM_GEMINI_UPSTREAM_URL", "").rstrip("/"),
-            gemini_api_key=os.environ.get("SEAM_GEMINI_API_KEY", ""),
-        )
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        raw = {}
+        raw = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        if not isinstance(raw, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError("无法读取 Seam 密钥配置，请检查 secrets.json") from None
+    base = str(raw.get("upstream_url") or os.environ.get("SEAM_UPSTREAM_URL") or DEFAULT_UPSTREAM_URL).rstrip("/")
+    # Empty explicit slots remain cleared, even if an environment variable exists.
+    def key(name: str) -> str:
+        return str(raw.get(name, os.environ.get("SEAM_" + name.upper())) or "")
+
     return SeamCredentials(
-        upstream_url=str(raw.get("upstream_url") or DEFAULT_UPSTREAM_URL).rstrip("/"),
-        api_key=str(raw.get("api_key") or os.environ.get("SEAM_API_KEY", "")),
+        upstream_url=base,
+        api_key=key("api_key"),
+        claude_upstream_url=str(raw.get("claude_upstream_url") or os.environ.get("SEAM_CLAUDE_UPSTREAM_URL")
+                                or DEFAULT_UPSTREAM_URL).rstrip("/"),
+        claude_api_key=key("claude_api_key"),
         codex_model=str(raw.get("codex_model") or DEFAULT_CODEX_MODEL),
         codex_effort=str(raw.get("codex_effort") or DEFAULT_CODEX_EFFORT),
         claude_model=str(raw.get("claude_model") or DEFAULT_CLAUDE_MODEL),
         claude_effort=str(raw.get("claude_effort") or DEFAULT_CLAUDE_EFFORT),
         claude_small_model=str(raw.get("claude_small_model") or DEFAULT_CLAUDE_SMALL_MODEL),
-        gemini_upstream_url=str(raw.get("gemini_upstream_url") or os.environ.get("SEAM_GEMINI_UPSTREAM_URL", "")).rstrip("/"),
-        gemini_api_key=str(raw.get("gemini_api_key") or os.environ.get("SEAM_GEMINI_API_KEY", "")),
+        gemini_upstream_url=str(raw.get("gemini_upstream_url") or os.environ.get("SEAM_GEMINI_UPSTREAM_URL")
+                                or (base if key("gemini_api_key") else DEFAULT_UPSTREAM_URL)).rstrip("/"),
+        gemini_api_key=key("gemini_api_key"),
         gemini_model=str(raw.get("gemini_model") or DEFAULT_GEMINI_MODEL),
     )
 
@@ -337,7 +361,7 @@ def provision_claude_home(
     # Keep small/haiku alias aligned with main model on Pirten so background probes never trigger unsupported-model 400 or sidebar drift
     small_model = (
         model
-        if "pirten.com" in (creds.upstream_url or "").lower()
+        if "pirten.com" in creds.effective_claude_upstream().lower()
         else (creds.claude_small_model or model)
     )
 
@@ -500,12 +524,15 @@ def provision_gemini_home(
     return gemini_home, child_env
 
 
+SEAM_SECRET_ENV = {"SEAM_DESKTOP_KEY", "SEAM_API_KEY", "SEAM_CLAUDE_API_KEY", "SEAM_GEMINI_API_KEY"}
+
+
 def build_isolated_env(extra_env: dict[str, str]) -> dict[str, str]:
     """Merge isolated engine env on top of OS environment, stripping ALL ambient Codex/Claude/Gemini API vars."""
     env: dict[str, str] = {}
     strip_prefixes = ("OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_", "GEMINI_", "GOOGLE_GEMINI_", "GOOGLE_API_KEY", "GOOGLE_VERTEX_")
     for k, v in os.environ.items():
-        if k.upper().startswith(strip_prefixes):
+        if k.upper() in SEAM_SECRET_ENV or k.upper().startswith(strip_prefixes):
             continue
         env[k] = v
     # Guarantee rich TrueColor terminal detection & direct loopback access bypassing external HTTP_PROXY

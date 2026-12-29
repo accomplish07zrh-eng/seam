@@ -41,6 +41,8 @@ def test_p0_claude_and_gemini_micro_calls_never_corrupt_context_or_api_calls():
             SeamCredentials(
                 upstream_url=f"http://127.0.0.1:{uport}",
                 api_key="sk-main-111",
+                claude_upstream_url=f"http://127.0.0.1:{uport}", claude_api_key="sk-main-111",
+                gemini_upstream_url=f"http://127.0.0.1:{uport}",
                 gemini_api_key="sk-gem-222",
                 gemini_model="gemini-4-neon",
             ),

@@ -12,11 +12,16 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
 from .config import discover_claude_binary, discover_codex_binary, discover_gemini_binary
-from .isolation import _file_lock, WindowsProcessJobGuard, atomic_write_text, build_isolated_env
+from .isolation import (
+    SEAM_SECRET_ENV, _file_lock, WindowsProcessJobGuard, atomic_write_text, build_isolated_env,
+    load_credentials, secrets_path,
+)
+from .redact import redact_text
 from .store import list_all_sessions
 from .workspace_host import WorkspaceSupervisor
 
@@ -60,6 +65,73 @@ def shell_spec(engine, cwd):
     if not program:
         raise ValueError(f"未找到 {name}")
     return dict(program=program, args=args, cwd=str(cwd), env=build_isolated_env({}), part_index=1)
+
+
+def connection_url(value):
+    value = value.strip().rstrip("/")
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("请检查接口地址和端口") from None
+    if not host or port == 0 or parsed.username is not None or parsed.query or parsed.fragment or (
+        "\\" in value or any(c.isspace() or ord(c) < 32 for c in value)
+    ):
+        raise ValueError("请填写接口根地址，不含账号、密钥或查询参数")
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")):
+        raise ValueError("请使用 HTTPS 或本机 HTTP 地址")
+    return value
+
+
+def connections(home):
+    creds = load_credentials(home)
+    rows = []
+    for engine in AI:
+        url, key = creds.connection(engine)
+        try:
+            url = connection_url(url)
+        except ValueError:
+            url = ""
+        if any(secret in url for secret in creds.all_secret_keys()):
+            url = ""
+        rows.append(dict(engine=engine, url=url, configured=bool(key)))
+    return rows
+
+
+def save_connection(home, msg):
+    engine = msg["engine"]
+    if engine not in AI:
+        raise ValueError("未知引擎")
+    prefix = "" if engine == "codex" else engine + "_"
+    key = msg.get("key", "")
+    if not isinstance(key, str) or not isinstance(msg.get("url", ""), str):
+        raise ValueError("接口配置格式错误")
+    key = key.strip()
+    if key and (not key.isascii() or not key.isprintable() or " " in key):
+        raise ValueError("请检查密钥，不能包含空格或换行")
+    path = secrets_path(home)
+    with _file_lock(home / "secrets.lock"):
+        current = load_credentials(home)
+        old_url, old_key = current.connection(engine)
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if msg.get("clear") is True:
+            raw[prefix+"api_key"] = ""
+        else:
+            url = connection_url(msg["url"])
+            if not key and (not old_key or old_url != url):
+                raise ValueError("首次设置或更换接口地址时，请同时填写该引擎的密钥")
+            if any(k and k in url for k in [key, *current.all_secret_keys()]):
+                raise ValueError("请将密钥填入单独的密钥框")
+            if engine == "codex" and not raw.get("gemini_upstream_url") and current.gemini_api_key:
+                # Older installations inherited this URL. Pin it before editing Codex.
+                raw["gemini_upstream_url"] = current.effective_gemini_upstream()
+            raw[prefix+"upstream_url"] = url
+            if key:
+                raw[prefix+"api_key"] = key
+        atomic_write_text(path, json.dumps(raw, ensure_ascii=False, indent=2))
+        with contextlib.suppress(OSError):
+            path.chmod(0o600)
 
 
 def desktop_defaults(home):
@@ -232,7 +304,9 @@ class DesktopSupervisor(WorkspaceSupervisor):
         if self.task["state"] not in ("starting", "failed", "queued"):
             self.task["state"] = stage
         notice = self.notice
-        if exhausted and stage == "idle":
+        if not self.creds.connection(self.engine)[1]:
+            notice = "尚未配置此引擎的密钥，请打开 API 设置，保存后重新打开任务。"
+        elif exhausted and stage == "idle":
             notice = "已达连续续接上限，可调高上限或手动提交新指令。"
         elif awaiting:
             notice = "自动交接等待中 · " + self._pending_requirement() + "。接近上限，请检查任务。"
@@ -251,6 +325,8 @@ class Broker:
         self.tasks = {}
         self.supervisors = {}
         self.clients = {}
+        self.watchers = {}
+        self.previews = {}
         self.node = None
         self.guard = WindowsProcessJobGuard()
         self.binaries = None
@@ -270,7 +346,7 @@ class Broker:
         self.jobs = [asyncio.create_task(f()) for f in (self.read_host, self.publish, self.worker)]
 
     async def send(self, task_id, **payload):
-        if task_id not in self.tasks and payload["type"] != "stop":
+        if task_id not in self.tasks and payload["type"] not in ("stop", "watch"):
             return
         if payload["type"] == "spawn_pty":
             payload["env"] = clean_env(payload["env"])
@@ -299,8 +375,20 @@ class Broker:
                     task.update(state="failed", notice=msg["message"])
                 elif kind == "started":
                     task.update(state="idle", part=msg["part"], pid=msg["pid"])
-                elif kind in ("snapshot", "data"):
-                    for ws, active in list(self.clients.items()):
+                elif kind in ("snapshot", "data", "preview"):
+                    audience = self.clients
+                    if kind == "preview":
+                        audience = self.watchers
+                        if not any(tid in ids for ids in audience.values()):
+                            continue
+                        sup = self.supervisors.get(tid)
+                        if sup:
+                            for key in sup.creds.all_secret_keys():
+                                msg["text"] = msg["text"].replace(key, "[REDACTED]")
+                        msg["text"] = redact_text(msg["text"])
+                        self.previews[tid] = msg
+                        line = json.dumps(msg, ensure_ascii=False).encode()
+                    for ws, active in list(audience.items()):
                         if tid in active and not ws.closed:
                             try:
                                 await asyncio.wait_for(ws.send_str(line.decode()), 2)
@@ -375,6 +463,9 @@ class Broker:
     async def stop(self, tid):
         if self.tasks.pop(tid, None) is None:
             return
+        self.previews.pop(tid, None)
+        for ids in self.watchers.values():
+            ids.discard(tid)
         if self.node.returncode is None:
             await self.send(tid, type="stop")
         sup = self.supervisors.pop(tid, None)
@@ -424,6 +515,23 @@ class Broker:
         self.queue.put_nowait(tid)
         return tid
 
+    async def watch(self, ws, ids):
+        # Preview access never grants input/resize access. Share one screen reader across windows.
+        before = self.watchers.pop(ws, set())
+        active = {tid for tid in ids if tid in self.tasks}
+        if active:
+            self.watchers[ws] = active
+        if active == before:
+            return
+        union = set().union(*self.watchers.values())
+        for tid in self.previews.keys() - union:
+            del self.previews[tid]
+        if self.node.returncode is None:
+            await self.send("", type="watch", ids=sorted(union))
+        for tid in active - before:
+            if tid in self.previews and not ws.closed:
+                await ws.send_json(self.previews[tid])
+
     async def subscribe(self, ws, ids):
         old = self.clients[ws]
         self.clients[ws] = {i for i in ids if i in self.tasks}
@@ -435,6 +543,12 @@ class Broker:
 
     async def dispatch(self, ws, msg):
         op = msg["type"]
+        if op in ("connections", "save_connection"):
+            if op == "save_connection":
+                await asyncio.to_thread(save_connection, self.home, msg)
+            await ws.send_json(dict(type="connections", rows=connections(self.home),
+                                    saved=msg["engine"] if op == "save_connection" else ""))
+            return
         if op == "new":
             count = int(msg.get("count", 1))
             if count < 1 or (msg.get("sid") and count != 1):
@@ -451,6 +565,9 @@ class Broker:
                     if i % 32 == 31:
                         await asyncio.sleep(.05)
                 await ws.send_json(dict(type="created", batch=True))
+            return
+        if op == "watch":
+            await self.watch(ws, msg["ids"])
             return
         if op == "view":
             await self.subscribe(ws, msg["ids"])
@@ -522,6 +639,7 @@ class Broker:
             pass
         finally:
             if ws in self.clients:
+                await self.watch(ws, [])
                 await self.subscribe(ws, [])
                 del self.clients[ws]
         return ws
@@ -529,11 +647,10 @@ class Broker:
 
 def clean_env(env=None):
     return {k: v for k, v in (env or os.environ).items()
-            if k.upper() not in {"SEAM_DESKTOP_KEY", "SEAM_API_KEY", "SEAM_GEMINI_API_KEY"}}
+            if k.upper() not in SEAM_SECRET_ENV}
 
 
 def git_diff(cwd):
-    from .redact import redact_text
     result = subprocess.run(["git", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
                              "--stat", "--patch", "HEAD", "--"], cwd=cwd, capture_output=True,
                             timeout=10, creationflags=NO_WINDOW)

@@ -105,6 +105,10 @@ def _cmd_config(seam_home: Path, args: list[str]) -> int:
             creds.upstream_url = next(it).rstrip("/")
         elif tok == "--api-key":
             creds.api_key = next(it).strip()
+        elif tok == "--claude-upstream":
+            creds.claude_upstream_url = next(it).rstrip("/")
+        elif tok == "--claude-api-key":
+            creds.claude_api_key = next(it).strip()
         elif tok == "--codex-model":
             creds.codex_model = next(it).strip()
         elif tok == "--claude-model":
