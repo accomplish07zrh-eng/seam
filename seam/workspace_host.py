@@ -121,7 +121,7 @@ class WorkspaceSupervisor:
         self.initial_goal_enabled = bool(initial_goal_enabled or (initial_pinned_goal and initial_pinned_goal.strip()))
         self.initial_pinned_goal = (initial_pinned_goal or "").strip()
 
-        prefs = self._load_prefs()
+        prefs = self.load_prefs(self.seam_home)
         self.dlp_guard = bool(prefs.get("dlp_guard", True)) if dlp_guard else False
         self.auto_enabled = bool(prefs.get("auto_enabled", True))
         self.guard_two_turns = bool(prefs.get("guard_two_turns", True))
@@ -254,8 +254,9 @@ class WorkspaceSupervisor:
     def _prefs_path(self) -> Path:
         return self.seam_home / "prefs.json"
 
-    def _load_prefs(self) -> dict[str, Any]:
-        p = self._prefs_path()
+    @staticmethod
+    def load_prefs(home: Path) -> dict[str, Any]:
+        p = home / "prefs.json"
         if not p.is_file():
             return {}
         try:
@@ -297,7 +298,11 @@ class WorkspaceSupervisor:
             return self.pinned_goal.strip()
         return None
 
-    def _persist_session_settings(self) -> None:
+    def _restore_session_settings(self, st: dict[str, Any]) -> None:
+        self.goal_enabled = bool(st.get("goal_enabled", False))
+        self.pinned_goal = str(st.get("pinned_goal") or "")
+
+    def _persist_session_settings(self, **extra: Any) -> None:
         if self.store is None or not self.store._materialized:
             return
         self.store.update_metadata(
@@ -306,6 +311,7 @@ class WorkspaceSupervisor:
             goal_enabled=self.goal_enabled,
             pinned_goal=self.pinned_goal,
             last_rollover_summary=self.last_rollover_summary,
+            **extra,
         )
 
     async def run(self) -> int:
@@ -1578,8 +1584,7 @@ class WorkspaceSupervisor:
                     self.session_model = str(st["model"])
                 if st.get("effort"):
                     self.session_effort = str(st["effort"])
-                self.goal_enabled = bool(st.get("goal_enabled", False))
-                self.pinned_goal = str(st.get("pinned_goal") or "")
+                self._restore_session_settings(st)
                 if isinstance(st.get("last_rollover_summary"), dict):
                     self.last_rollover_summary = st["last_rollover_summary"]
                 restored_scrollback = self.store.read_scrollback_lines()
@@ -1784,12 +1789,8 @@ class WorkspaceSupervisor:
             if self._part_confirmed_complete and user_count > self._confirmed_complete_turn_floor:
                 self._part_confirmed_complete = False
             # Real human prompt resets consecutive auto-rollover counter & error circuit breaker!
-            if user_count > self._part_auto_user_turns and self.auto_used > 0:
-                self.auto_used = 0
-                self._consecutive_error_recoveries = 0
-                self.notice = "检测到真人新指令，连续自动续接计数已清零"
-            elif user_count > self._part_auto_user_turns:
-                self._consecutive_error_recoveries = 0
+            if user_count > self._part_auto_user_turns:
+                self._on_user_turn()
         if self.store is not None and (
             self.session_title in ("", "新会话") or is_synthetic_user_preamble(self.session_title)
         ):
@@ -1797,6 +1798,13 @@ class WorkspaceSupervisor:
                 self.session_title = self.store.set_title(summary.first_user_prompt, only_if_default=False)
                 self._invalidate_sessions_cache()
         return summary.session_id or self.native_thread_id or None, summary.entries
+
+    def _on_user_turn(self) -> None:
+        self._consecutive_error_recoveries = 0
+        if self.auto_used > 0:
+            self.auto_used = 0
+            self.notice = "检测到真人新指令，连续自动续接计数已清零"
+            self._persist_session_settings()
 
     async def _rollover_native_part(
         self,

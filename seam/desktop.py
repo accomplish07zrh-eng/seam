@@ -24,7 +24,7 @@ FROZEN = getattr(sys, "frozen", False)
 ROOT = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parents[1]
 HOST = ROOT / "host-node" / "desktop.mjs"
 AI = ("codex", "claude", "gemini")
-ACTIONS = {"new_part", "toggle_auto", "cycle_model", "cycle_effort", "set_goal"}
+ACTIONS = {"configure", "new_part", "toggle_auto", "cycle_model", "cycle_effort", "set_goal"}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -62,8 +62,72 @@ def shell_spec(engine, cwd):
     return dict(program=program, args=args, cwd=str(cwd), env=build_isolated_env({}), part_index=1)
 
 
+def desktop_defaults(home):
+    prefs = WorkspaceSupervisor.load_prefs(home)
+    limit = max(-1, int(prefs.get("max_auto_rollovers", 5)))
+    levels = WorkspaceSupervisor._thresholds_from_soft(
+        int(prefs.get("soft_calls", 85)), int(prefs.get("soft_tokens", 215_000)))
+    return dict(auto=bool(prefs.get("auto_enabled", True)) and limit != 0, limit=limit,
+                softCalls=levels.soft_calls, softTokens=levels.soft_tokens)
+
+
+def validate_settings(fields):
+    if not isinstance(fields, dict):
+        raise ValueError("无效的续接设置")
+    for key, value in fields.items():
+        if key in ("auto", "goalEnabled"):
+            valid = isinstance(value, bool)
+        elif key == "goal":
+            valid = isinstance(value, str)
+        elif key == "limit":
+            valid = type(value) is int and value >= -1
+        elif key == "softCalls":
+            valid = type(value) is int and 25 <= value <= 92
+        elif key == "softTokens":
+            valid = type(value) is int and 100_000 <= value <= 235_000
+        else:
+            valid = False
+        if not valid:
+            raise ValueError("请检查续接设置中的数值")
+
+
 class DesktopSupervisor(WorkspaceSupervisor):
     """Same isolated providers, telemetry and handoff as the CLI, without its TUI."""
+
+    def settings(self):
+        return dict(auto=self.auto_enabled, limit=self.max_auto_rollovers,
+                    softCalls=self.thresholds.soft_calls, softTokens=self.thresholds.soft_tokens)
+
+    def configure(self, fields):
+        validate_settings(fields)
+        limit = fields.get("limit", self.max_auto_rollovers)
+        enabled = fields.get("auto", self.auto_enabled)
+        if limit == 0:
+            if fields.get("auto") and "limit" not in fields:
+                limit = 5
+            else:
+                enabled = False
+        self.max_auto_rollovers = limit
+        self.auto_enabled = enabled
+        self.thresholds = self._thresholds_from_soft(
+            fields.get("softCalls", self.thresholds.soft_calls),
+            fields.get("softTokens", self.thresholds.soft_tokens))
+        self.goal_enabled = fields.get("goalEnabled", self.goal_enabled)
+        self.pinned_goal = fields.get("goal", self.pinned_goal).strip()
+        if not enabled:
+            self._cooldown_resume_at = 0
+        if self._pending_safe_stop and self._pending_safe_stop[1]:
+            self._pending_safe_stop = None  # Re-evaluate after the next tick with the new limits.
+        if self.notice.startswith(("已达连续", "冷却中(", "自动续接")):
+            self.notice = ""
+
+    def _restore_session_settings(self, st):
+        super()._restore_session_settings(st)
+        self.auto_used = int(st.get("desktop_auto_used", 0))
+        self.configure(st.get("desktop_settings", {}))
+
+    def _persist_session_settings(self):
+        super()._persist_session_settings(desktop_settings=self.settings(), desktop_auto_used=self.auto_used)
 
     async def start(self, task, send, resume):
         self._host_missing = True
@@ -72,6 +136,11 @@ class DesktopSupervisor(WorkspaceSupervisor):
         self.task = task
         self.send = send
         self.guard_two_turns = False  # Never use a synthetic receipt as the second user turn.
+        if not resume:
+            fields = task.pop("settings", {})
+            self.configure(fields)
+            self.initial_goal_enabled = self.goal_enabled
+            self.initial_pinned_goal = self.pinned_goal
         await self._start_proxy()
         await self._launch_engine_workspace(self.engine, resume_session_id=resume)
         if self.store is None or not task.get("sid") or self._host_missing:
@@ -80,6 +149,10 @@ class DesktopSupervisor(WorkspaceSupervisor):
             self.manual = int(self.store.load_state().get("desktop_manual", {}).get(str(self.part_index), 0))
         if task["label"] and not resume:
             self.session_title = self.store.set_title(task["label"])
+        if not resume and not self.store._materialized:
+            self.store.update_metadata(title=self.session_title)
+        self._persist_session_settings()
+        await self._push_hud_state()
         self._hud_task = asyncio.create_task(self._hud_ticker())
 
     def _sync_native_jsonl_metadata(self):
@@ -88,16 +161,18 @@ class DesktopSupervisor(WorkspaceSupervisor):
             self.proxy and self.proxy.telemetry.observed_thread_id
         ):
             return None, []
-        before = self.part_user_turns
-        result = super()._sync_native_jsonl_metadata()
-        if self.entered and self.part_user_turns > before and self.part_user_turns > self._part_auto_user_turns:
-            self.manual += 1
-            self.entered = False
-            if self.store:
-                counts = self.store.load_state().get("desktop_manual", {})
-                counts[str(self.part_index)] = self.manual
-                self.store.update_metadata(desktop_manual=counts)
-        return result
+        return super()._sync_native_jsonl_metadata()
+
+    def _on_user_turn(self):
+        if not self.entered:
+            return
+        self.manual += 1
+        self.entered = False
+        super()._on_user_turn()
+        if self.store:
+            counts = self.store.load_state().get("desktop_manual", {})
+            counts[str(self.part_index)] = self.manual
+            self.store.update_metadata(desktop_manual=counts)
 
     def _pending_requirement(self):
         s = self._last_jsonl_summary
@@ -114,7 +189,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
         return not self._pending_requirement()
 
     def _on_proxy_error(self, status_code, body_text, limit_reason):
-        if limit_reason and (not self.auto_enabled or self._pending_requirement()):
+        if limit_reason and (not self.auto_enabled or not self._has_auto_budget() or self._pending_requirement()):
             self.notice = "上游已停止本段，请检查进度和交接条件"
             self._schedule_hud_push()
             return
@@ -150,21 +225,23 @@ class DesktopSupervisor(WorkspaceSupervisor):
             stage = "cooldown"
         elif t.last_status_code >= 400:
             stage = "error"
-        awaiting = self.auto_enabled and not self._auto_ready() and stage != "rolling"
+        exhausted = self.auto_enabled and not self._has_auto_budget()
+        awaiting = self.auto_enabled and not exhausted and not self._auto_ready() and stage != "rolling"
         if awaiting and stage == "idle":
             stage = "waiting"
         if self.task["state"] not in ("starting", "failed", "queued"):
             self.task["state"] = stage
         notice = self.notice
-        if awaiting:
+        if exhausted and stage == "idle":
+            notice = "已达连续续接上限，可调高上限或手动提交新指令。"
+        elif awaiting:
             notice = "自动交接等待中 · " + self._pending_requirement() + "。接近上限，请检查任务。"
         self.task.update(title=self.session_title, model=self.session_model, effort=self.session_effort,
-                         auto=self.auto_enabled, part=self.part_index, calls=t.api_calls,
-                         tokens=t.last_input_tokens, notice=notice, goal=self.pinned_goal if self.goal_enabled else "",
+                         **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
+                         tokens=t.last_input_tokens, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
                          manual=self.manual, users=self.part_user_turns, automatic=self._part_auto_user_turns,
                          replies=s.assistant_replies if s else 0, tools=s.tool_calls if s else 0,
-                         files=s.touched_files if s else [], limit=self.max_auto_rollovers,
-                         softCalls=self.thresholds.soft_calls, softTokens=self.thresholds.soft_tokens)
+                         files=s.touched_files if s else [])
 
 
 class Broker:
@@ -338,10 +415,12 @@ class Broker:
             raise ValueError("工作目录不存在，请输入完整路径")
         if engine not in (*AI, "cmd", "powershell", "wsl", "shell"):
             raise ValueError("未知引擎")
+        settings = msg.get("settings", {}) if not sid and engine in AI else {}
+        validate_settings(settings)
         tid = secrets.token_hex(10)
         self.tasks[tid] = dict(id=tid, engine=engine, cwd=str(cwd.resolve()), sid=sid,
                                title=msg.get("title") or (row["title"] if sid else cwd.name or engine),
-                               label=msg.get("title", ""), state="queued", part=1, goal=msg.get("goal", ""))
+                               label=msg.get("title", ""), state="queued", part=1, goal=msg.get("goal", ""), settings=settings)
         self.queue.put_nowait(tid)
         return tid
 
@@ -403,8 +482,11 @@ class Broker:
                 raise ValueError("请等待当前终端就绪")
             if msg["name"] == "new_part" and not sup.proxy.telemetry.api_calls:
                 raise ValueError("当前还没有可交接的请求")
-            if msg["name"] == "toggle_auto":
-                sup.auto_enabled = not sup.auto_enabled
+            if msg["name"] in ("configure", "toggle_auto"):
+                if sup._second_turn_sent or sup._rolling_lock.locked() or sup._closing_interrupt_in_progress:
+                    raise ValueError("正在交接，请在本次交接完成后修改设置")
+                sup.configure(msg["arg"] if msg["name"] == "configure" else {"auto": not sup.auto_enabled})
+                sup._persist_session_settings()
             elif msg["name"] != "new_part" or not (sup._second_turn_sent or sup._rolling_lock.locked()
                                                     or sup._closing_interrupt_in_progress or sup._pending_safe_stop):
                 await sup._handle_action(msg["name"], msg.get("arg", ""))
@@ -428,6 +510,7 @@ class Broker:
             if not isinstance(hello, dict) or not secrets.compare_digest(hello.get("key", ""), self.key):
                 await ws.close(code=1008)
                 return ws
+            await ws.send_json(dict(type="defaults", settings=desktop_defaults(self.home)))
             self.clients[ws] = set()
             async for frame in ws:
                 if frame.type == web.WSMsgType.TEXT:

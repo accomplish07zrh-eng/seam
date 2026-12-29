@@ -187,3 +187,101 @@ def test_portable_gemini_resolves_node_before_changing_cwd(tmp_path, monkeypatch
     monkeypatch.setattr("seam.config._probe_version", lambda *args, **kw: "1.0")
     binary = discover_gemini_binary(tmp_path)
     assert binary.executable == str(tmp_path / "node.exe")
+
+def test_desktop_independent_settings_rollover_and_resume(tmp_path):
+    async def run():
+        broker = Broker(tmp_path)
+        fake = BinaryInfo("codex", "fake", "0", "mock")
+        prefs = tmp_path / "prefs.json"
+        prefs.write_text('{"max_auto_rollovers": 9, "soft_calls": 88}')
+        initial = prefs.read_bytes()
+        sent = []
+
+        async def capture(tid, **msg):
+            sent.append(msg)
+
+        class Client:
+            closed = False
+            async def send_json(self, row):
+                assert row == dict(type="created", batch=True)
+
+        async def boot(tid):
+            t = broker.tasks[tid]
+            sup = DesktopSupervisor(cwd=tmp_path, seam_home=tmp_path, initial_engine="codex", binaries=(fake,)*3)
+            broker.supervisors[tid] = sup
+            await sup.start(t, capture, t.get("sid"))
+            t.update(state="idle")
+            return sup
+
+        async def configure(tid, **fields):
+            await broker.dispatch(None, dict(type="action", id=tid, name="configure", arg=fields))
+
+        await broker.dispatch(Client(), dict(type="new", engine="codex", cwd=str(tmp_path), count=2,
+            settings=dict(limit=1, auto=True, goalEnabled=True, goal="ship it", softCalls=80, softTokens=198000)))
+        a, b = broker.tasks
+        first, second = await boot(a), await boot(b)
+        try:
+            assert first._active_pinned_goal() == second._active_pinned_goal() == "ship it"
+            assert first.thresholds.soft_calls == 80
+            assert first.thresholds.soft_tokens == 198000
+            assert "ship it" in str(sent[0]["args"])
+            first.proxy.telemetry.api_calls = 80
+            await first._rollover_native_part(reason="calls=80", is_auto=True)
+            assert first.auto_used == 1 and not first._has_auto_budget()
+            assert broker.tasks[a]["used"] == 1
+            broker.tasks[a]["state"] = "idle"
+            first.native_thread_id = "original"
+            first.proxy.telemetry.api_calls = 33
+            first.manual = 2
+            from types import SimpleNamespace
+            first._last_jsonl_summary = SimpleNamespace(assistant_replies=6, tool_calls=10, touched_files=[])
+            first._on_proxy_error(400, "", "context")
+            assert "上游已停止" in first.notice
+            first._last_jsonl_summary = None
+            await configure(a, goalEnabled=False, auto=False, softCalls=75)
+            assert first._active_pinned_goal() is None and first.pinned_goal == "ship it"
+            assert not broker.tasks[a]["goalEnabled"] and broker.tasks[a]["goal"] == "ship it"
+            assert second.goal_enabled and second.auto_enabled and second.auto_used == 0
+            assert second.thresholds.soft_calls == 80
+            sid = first.store.session_id
+            await first.close()
+            broker.tasks.pop(a)
+            broker.supervisors.pop(a)
+            resumed_id = broker.add(dict(sid=sid))
+            restored = await boot(resumed_id)
+            assert restored.native_thread_id == "original"
+            assert not restored.auto_enabled and restored.auto_used == 1
+            assert not restored._has_auto_budget()
+            assert not restored.goal_enabled and restored.pinned_goal == "ship it"
+            assert restored.thresholds.soft_calls == 75
+            assert "ship it" not in str(sent[-1]["args"])
+            await configure(resumed_id, goalEnabled=True, auto=True, limit=-1)
+            assert restored._active_pinned_goal() == "ship it" and restored._has_auto_budget()
+            await configure(resumed_id, limit=1000)
+            assert restored.max_auto_rollovers == 1000 and restored.auto_used == 1
+            await configure(resumed_id, limit=0)
+            assert not restored.auto_enabled
+            await broker.dispatch(None, dict(type="action", id=resumed_id, name="toggle_auto"))
+            assert restored.auto_enabled and restored.max_auto_rollovers > 0
+            restored._on_user_turn()
+            assert restored.auto_used == 1
+            restored.entered = True
+            restored._on_user_turn()
+            assert restored.auto_used == 0 and restored.store.load_state()["desktop_auto_used"] == 0
+            assert prefs.read_bytes() == initial
+        finally:
+            for sup in broker.supervisors.values():
+                await sup.close()
+
+    asyncio.run(run())
+
+
+def test_desktop_defaults_and_invalid_settings(tmp_path):
+    from seam.desktop import desktop_defaults, validate_settings
+    assert desktop_defaults(tmp_path) == dict(auto=True, limit=5, softCalls=85, softTokens=215000)
+    (tmp_path / "prefs.json").write_text('{"max_auto_rollovers":0,"soft_calls":99,"soft_tokens":50000}')
+    assert desktop_defaults(tmp_path) == dict(auto=False, limit=0, softCalls=92, softTokens=100000)
+    for fields in [None, {"limit": -2}, {"limit": True}, {"limit": 3.5}, {"auto": "yes"}, {"softCalls": 93},
+                   {"softTokens": 250000}, {"goal": False}, {"used": 4}, {"manual": 2}]:
+        with pytest.raises(ValueError):
+            validate_settings(fields)

@@ -1,34 +1,36 @@
 import { Backdrop, Button, Badge, Choice, glass, Mark, Nav, spring } from "./Flow";
-import { Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, View } from "nsh";
+import { Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, Window } from "nsh/desktop";
 import process from "process";
 
-type Task = {
+import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
+
+type Task = Settings & {
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
-  state: string; notice?: string; pid?: number; part: number; goal: string; auto: boolean;
+  state: string; notice?: string; pid?: number; part: number; used: number;
   calls: number; tokens: number; replies: number; tools: number; automatic: number;
-  manual: number; users: number; model: string; effort: string; limit: number; softCalls: number; softTokens: number;
+  manual: number; users: number; model: string; effort: string;
 };
 type History = { session_id: string; engine: string; title: string; cwd: string; updated_at: string;
                  latest_part_index: number; active_elsewhere: boolean };
 type Page = "new" | "studio" | "terminal" | "history" | "record";
 const engines = [
-  ["codex", "Codex", "C", "#b8ebd7"], ["claude", "Claude Code", "✻", "#ffb492"],
-  ["gemini", "Gemini CLI", "✦", "#a6c4fa"], ["powershell", "PowerShell", ">_", "#c5c8ff"],
-  ["cmd", "CMD", "▸", "#d5d8de"], ["wsl", "WSL", "$", "#f1d09c"],
+  ["codex", "Codex"], ["claude", "Claude Code"],
+  ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
+  ["cmd", "CMD"], ["wsl", "WSL"],
 ];
 const states: Record<string,string> = { waiting: "待处理", running: "工作中", idle: "就绪", rolling: "正在交接",
   starting: "启动中", queued: "排队中", failed: "启动失败", error: "请求异常", cooldown: "等待重试" };
-const engineInfo = (e: string) => engines.find(r => r[0] === e) || [e,e,"·","#d9dce2"];
+const engineInfo = (e: string) => engines.find(r => r[0] === e) || [e,e];
 const isAI = (t: Task) => ["codex", "claude", "gemini"].includes(t.engine);
 const title = (t: Task) => t.label || (t.title === "新会话" ? t.cwd.split(/[\\/]/).pop() : t.title) || t.engine;
 const color = (t: Task) => ["error","failed"].includes(t.state) ? "#bf4039" :
-  t.state === "running" ? "#008052" : t.state === "idle" ? "#526483" : "#91551a";
+  t.state === "running" ? "#111111" : t.state === "idle" ? "#535353" : "#535353";
 const pct = (t: Task) => Math.min(100, Math.round((t.tokens || 0) / 2500));
 const panel = "rounded-[26px] border border-[#ffffffbb] bg-[#ffffff99]";
-const sub = "text-[12px] text-[#50607b]";
-const input = "h-[46px] rounded-[18px] px-4 text-[14px] text-[#1c2843] bg-[#ffffffba] border border-[#ffffffac]";
+const sub = "text-[12px] text-[#535353]";
+const input = "h-[46px] rounded-[18px] px-4 text-[14px] text-[#111111] bg-[#ffffffba] border border-[#ffffffac]";
 
 function Gauge(p: { value: number }) {
   const y=new AnimatedValue(85);
@@ -36,28 +38,15 @@ function Gauge(p: { value: number }) {
   return <View class="items-center justify-center w-[88px] h-[88px]">
     <Canvas class="absolute w-[88px] h-[88px]" draw={c=>{
       const v=p.value;
-      c.beginPath(); c.arc(44,44,41,0,Math.PI*2); c.fillStyle="#e8f1ff"; c.fill();
+      c.beginPath(); c.arc(44,44,41,0,Math.PI*2); c.fillStyle="#ededed"; c.fill();
       c.strokeStyle="#ffffff"; c.lineWidth=1; c.stroke(); c.clip();
-      c.fillStyle=v>85?"#ffd696":"#92c8ff";
+      c.fillStyle=v>85?"#ffd696":"#c1c1c1";
       c.beginPath(); c.moveTo(0,y); c.bezierCurveTo(35,Animated.add(y,-11),55,Animated.add(y,12),88,y);
       c.lineTo(88,89); c.lineTo(0,89); c.closePath(); c.fill();
       c.beginPath(); c.arc(44,44,40,-Math.PI/2,Math.PI*(v/50-.5)); c.lineWidth=2;
-      c.strokeStyle=v>85?"#ee9843":"#3476fc"; c.stroke();
+      c.strokeStyle=v>85?"#ee9843":"#202020"; c.stroke();
     }}/>
-    <Text class="text-[20px] font-semibold text-[#17233c]">{p.value+"%"}</Text>
-  </View>;
-}
-
-function Toggle(p:{active:boolean;run:()=>void}) {
-  const knob=createMotion({});
-  const stretch=createMotion({});
-  effect(()=>{
-    void knob.play({keyframes:{translateX:[p.active?20:0]},spring});
-    void stretch.play({duration:360,keyframes:{scaleX:[1,1.32,.86,1],scaleY:[1,.93,1.09,1]}});
-  });
-  return <View onPress={p.run} role="button" accessibilityLabel="自动交接"
-    class="rounded-full w-[46px] h-[26px] p-[3px]" style={{backgroundColor:p.active?"#1b74fe":"#b0bdcf"}}>
-    <View style={knob.style}><View class="w-[20px] h-[20px] rounded-full bg-[#ffffff]" style={stretch.style}/></View>
+    <Text class="text-[20px] font-semibold text-[#111111]">{p.value+"%"}</Text>
   </View>;
 }
 
@@ -65,7 +54,7 @@ function Join() {
   const a=createMotion({enter:{duration:520,keyframes:{translateX:[-17,2,0],scaleX:[1,1.5,1]}}});
   const b=createMotion({enter:{duration:520,keyframes:{translateX:[17,-2,0],scaleX:[1,1.5,1]}}});
   return <View class="flex-row items-center justify-center">
-    <View class="w-2 h-2 rounded-full bg-[#519aff]" style={a.style}/>
+    <View class="w-2 h-2 rounded-full bg-[#c1c1c1]" style={a.style}/>
     <View class="w-2 h-2 rounded-full bg-white" style={b.style}/>
   </View>;
 }
@@ -76,7 +65,10 @@ function App() {
   const online=signal(false), error=signal(""), page=signal<Page>("new"), tasks=signal<Task[]>([]);
   const primary=signal(""), secondary=signal(""), filter=signal(""), sidebar=signal(true), inspector=signal(true);
   const memory=signal({ram:0,commit:0}), history=signal<History[]>([]), confirm=signal("");
-  const engine=signal("codex"), cwd=signal(env.SEAM_DESKTOP_CWD||""), name=signal(""), goal=signal("");
+  const engine=signal("codex"), cwd=signal(env.SEAM_DESKTOP_CWD||""), name=signal("");
+  const defaults=signal<Settings>({auto:true,limit:5,goal:"",goalEnabled:false,softCalls:85,softTokens:215000});
+  const setup=signal(draftOf(defaults()));
+  let receivedDefaults=false;
   const record=signal(""), recordTitle=signal(""), search=signal("");
   const batch=signal("1");
   const current=computed(()=>tasks().find(t=>t.id===primary()));
@@ -110,7 +102,11 @@ function App() {
   }
   function message(raw:string) {
     const m=JSON.parse(raw);
-    if (m.type==="tasks") {
+    if (m.type==="defaults") {
+      defaults.set({...defaults(),...m.settings});
+      if(!receivedDefaults) setup.set(draftOf(defaults()));
+      receivedDefaults=true;
+    } else if (m.type==="tasks") {
       tasks.set(m.tasks); memory.set(m.memory);
       if (first) { first=false; if(m.tasks.length) go("studio"); }
       if (secondary() && !tasks().some(t=>t.id===secondary())) secondary.set("");
@@ -118,7 +114,7 @@ function App() {
         primary.set(""); if (page()==="terminal" || page()==="record") go(m.tasks.length?"studio":"new");
       }
     } else if (m.type==="created") {
-      name.set(""); goal.set(""); batch.set("1"); if(m.batch) go("studio"); else openTask(m.id);
+      name.set(""); setup.set(draftOf(defaults())); batch.set("1"); if(m.batch) go("studio"); else openTask(m.id);
     } else if (m.type==="history") history.set(m.rows);
     else if (m.type==="error") error.set(m.message);
     else if (m.type==="record" && m.id===primary()) record.set(m.text);
@@ -163,20 +159,20 @@ function App() {
     const id=p.id;
     const task=computed(()=>tasks().find(t=>t.id===id));
     cleanup(()=>{screens.delete(id);sizes.delete(id);connected.delete(id);});
-    return <View class="flex-1 min-w-0 rounded-[28px] bg-[#111316] overflow-hidden">
-      <View class="flex-row h-[48px] items-center px-4 gap-3 bg-[#20252e]">
-        <Text class="text-[13px] text-[#b1ccff]">{task()?engineInfo(task()!.engine)[1]:"…"}</Text>
-        <Text style={{numberOfLines:1}} class="flex-1 text-[12px] text-[#a0a9b6]">{task()?.cwd||""}</Text>
+    return <View class="flex-1 min-w-0 rounded-[28px] bg-[#111111] overflow-hidden">
+      <View class="flex-row h-[48px] items-center px-4 gap-3 bg-[#202020]">
+        <Text class="text-[13px] text-[#ededed]">{task()?engineInfo(task()!.engine)[1]:"…"}</Text>
+        <Text style={{numberOfLines:1}} class="flex-1 text-[12px] text-[#c1c1c1]">{task()?.cwd||""}</Text>
         <If when={joining()===id}><Join/></If>
-        <If when={(task()?.part||0)>1}><Text class="text-[12px] text-[#b1ccff]">{"第 "+task()!.part+" 段"}</Text></If>
+        <If when={(task()?.part||0)>1}><Text class="text-[12px] text-[#ededed]">{"第 "+task()!.part+" 段"}</Text></If>
         <If when={secondary()!==""}><Button label="独显" run={()=>openTask(id)}/></If>
       </View>
-      <If when={task()?.state==="queued" || task()?.state==="starting"}><View class="px-4 py-2"><Text class="text-[13px] text-[#b5d4ff]">{task()?.state==="queued"?"正在排队":"正在连接原生终端…"}</Text></View></If>
+      <If when={task()?.state==="queued" || task()?.state==="starting"}><View class="px-4 py-2"><Text class="text-[13px] text-[#ededed]">{task()?.state==="queued"?"正在排队":"正在连接原生终端…"}</Text></View></If>
       <If when={task()?.notice}><Text class="text-[#f0cc9a] px-4 py-2 text-[12px]">{task()?.notice}</Text></If>
       <View class="flex-1 p-[12px]">
         <Terminal ref={r=>{screens.set(id,r);setTimeout(()=>{if(screens.get(id)===r) subscribe();},0);}}
           accessibilityLabel={"终端 "+id} class="flex-1" fontFamily="Consolas" fontSize={14} lineHeight={21}
-          palette={{background:"#111316",foreground:"#e4e7ec"}} scrollback={4300}
+          palette={{background:"#111111",foreground:"#ededed"}} scrollback={4300}
           onData={({data})=>{
             // xterm/headless is the canonical responder to device-status queries.
             if (connected.has(id) && !/^\x1b\[(?:\??\d+;\d+R|[?>][\d;]*c|0n)$/.test(data))
@@ -189,34 +185,45 @@ function App() {
 
   function Inspector(p:{task:Task}) {
     const t=()=>p.task;
-    const armed=signal(false), edit=signal(false), draft=signal("");
-    const activeID=computed(()=>p.task?.id);
-    effect(()=>{activeID();armed.set(false);edit.set(false);});
+    const armed=signal(false);
+    const draft=signal(draftOf(t()));
+    const saved=computed(()=>JSON.stringify([t()?.id,t()?.auto,t()?.limit,t()?.goalEnabled,t()?.goal,t()?.softCalls,t()?.softTokens]));
+    effect(()=>{saved(); untracked(()=>{if(t()) {armed.set(false);draft.set(draftOf(t()));}});});
+    const dirty=computed(()=>!!t() && JSON.stringify(draft())!==JSON.stringify(draftOf(t())));
     const motion=createMotion({enter:{keyframes:{translateX:[25,0],opacity:[.4,1]},spring}});
     return <Scroll class="w-[254px]" style={{...glass,...motion.style}}>
       <View class="gap-4 p-4">
         <Text class={sub}>当前任务</Text>
-        <Text style={{numberOfLines:2}} class="text-[17px] text-[#17233c] font-semibold">{title(t())}</Text>
+        <Text style={{numberOfLines:2}} class="text-[17px] text-[#111111] font-semibold">{title(t())}</Text>
         <Text style={{fontSize:13,color:color(t())}}>{"●  "+states[t().state]}</Text>
         <If when={isAI(t())}>
           <View class="flex-row items-center gap-3">
             <Gauge value={pct(t())}/>
             <View class="gap-2">
               <Text class={sub}>当前上下文</Text>
-              <Text class="text-[15px] text-[#17233c]">{Math.round((t().tokens||0)/1000)+"K / 250K"}</Text>
+              <Text class="text-[15px] text-[#111111]">{Math.round((t().tokens||0)/1000)+"K / 250K"}</Text>
               <Text class={sub}>{(t().calls||0)+" / 100 次请求"}</Text>
             </View>
           </View>
           <View class={panel+" gap-2 p-3"}>
             <Text class={sub}>{"回复 + 工具     "+((t().replies||0)+(t().tools||0))+" / 16"}</Text>
             <Text class={sub}>{"手动提交         "+(t().manual||0)+" / 2"}</Text>
-            <Text class="text-[11px] text-[#536e96]">{"本机估计   ·   自动发送 "+(t().automatic||0)+" 条"}</Text>
+            <Text class="text-[11px] text-[#535353]">{"本机估计   ·   自动发送 "+(t().automatic||0)+" 条"}</Text>
           </View>
-          <View class="flex-row items-center justify-between">
-            <Text class="text-[14px] text-[#17233c]">自动交接</Text>
-            <Toggle active={!!t().auto} run={()=>action("toggle_auto")}/>
-          </View>
-          <Text class={sub}>{"连续上限 "+(t().limit<0?"∞":t().limit??"…")+" 段    ·    "+(t().softCalls||0)+" 次 / "+(t().softTokens||0)/1000+"K"}</Text>
+          <If when={t().used!==undefined}>
+            <Continuation value={draft()} change={v=>draft.set(v)} live={t()}/>
+            <If when={dirty()}>
+              <View class="flex-row gap-2">
+                <Button hot label="应用设置" run={()=>{
+                  const arg=parseDraft(draft());
+                  if(typeof arg==="string"){error.set(arg);return;}
+                  error.set("");
+                  send("action",{id:t().id,name:"configure",arg});
+                }}/>
+                <Button label="撤销" run={()=>{error.set("");draft.set(draftOf(t()));}}/>
+              </View>
+            </If>
+          </If>
           <Button label={armed()?"确认手动换段":"请求交接"} run={()=>{
             if(!armed()) {armed.set(true);return;}
             armed.set(false);action("new_part");
@@ -228,12 +235,6 @@ function App() {
           <Text class={sub}>下段配置</Text>
           <Button label={t().model||"默认模型"} run={()=>action("cycle_model")}/>
           <Button label={"思考强度  "+(t().effort||"默认")} run={()=>action("cycle_effort")}/>
-          <Button label="任务目标" run={()=>{draft.set(t().goal);edit.update(v=>!v);}}/>
-          <If when={edit()}>
-            <Input class={input} value={draft()} onChange={e=>draft.set(e.value)}/>
-            <Button label="保存目标" run={()=>{action("set_goal",draft()||"off");edit.set(false);}}/>
-          </If>
-          <If when={t().goal}><Text class={sub}>{t().goal}</Text></If>
           <Each of={Array.from({length:Math.max(0,t().part-1)},(_,i)=>t().part-1-i)}>{part=>
             <View class="flex-row gap-2">
               <Button label={"第 "+part()+" 段"} run={()=>read(part())}/>
@@ -251,21 +252,21 @@ function App() {
     const motion=createMotion({enter:"fadeInUp",duration:270});
     return <Scroll class="flex-1">
       <View class="items-center px-5 py-3">
-        <View class="w-full max-w-[768px] gap-[14px] p-[28px]" style={{...glass,...motion.style,borderRadius:38,backgroundColor:"#ffffff50"}}>
-          <View class="flex-row items-center gap-2"><Text class="text-[#526994] text-[13px] font-medium">S E A M     /     T E R M I N A L</Text></View>
-          <Text class="text-[#17233c] text-[30px] font-semibold">从一个终端开始</Text>
-          <Text class={sub}>选择引擎和工作目录，关闭窗口后任务继续运行。</Text>
+        <View class="w-full max-w-[768px] gap-[10px] p-[24px]" style={{...glass,...motion.style,borderRadius:38,backgroundColor:"#ffffff86"}}>
+          <View class="flex-row items-center gap-2"><Text class="text-[#535353] text-[13px] font-medium">S E A M     /     T E R M I N A L</Text></View>
+          <Text class="text-[#111111] text-[30px] font-semibold">新建终端</Text>
+
           <View class="flex-row flex-wrap justify-between gap-3">
             <Each of={engines}>{row=>
               <Choice name={row()[0]} label={row()[1]} active={engine()===row()[0]} run={()=>engine.set(row()[0])}/>}
             </Each>
           </View>
-          <Text class={sub}>工作目录</Text>
-          <Input accessibilityLabel="工作目录" class={input} value={cwd()} onChange={e=>cwd.set(e.value)}/>
+
+          <Input accessibilityLabel="工作目录" placeholder="工作目录" class={input} value={cwd()} onChange={e=>cwd.set(e.value)}/>
           <Input accessibilityLabel="任务名称" class={input} placeholder="任务名称（可选）" value={name()} onChange={e=>name.set(e.value)}/>
           <If when={engines.slice(0,3).some(e=>e[0]===engine())}>
-            <Input class={input} placeholder="跨段目标（可选，打开终端后再输入首条指令）" value={goal()} onChange={e=>goal.set(e.value)}/>
-            <Text class="text-[12px] text-[#565f76]">沿用 Seam 的本地执行权限，请选择你信任的项目目录。</Text>
+            <Continuation value={setup()} change={v=>setup.set(v)}/>
+            <Text class={sub}>打开后在终端输入首条指令。沿用本地执行权限，请选择可信目录。</Text>
           </If>
           <View class="flex-row gap-2">
             <Button hot label={"打开 "+engineInfo(engine())[1]} run={()=>{
@@ -273,13 +274,16 @@ function App() {
               const n=Number(batch());
               if (!Number.isSafeInteger(n)||n<1) {error.set("并行数请输入正整数");return;}
               error.set("");
-              send("new",{engine:engine(),cwd:cwd().trim(),title:name().trim(),goal:goal().trim(),count:n});
+              const settings=engines.slice(0,3).some(e=>e[0]===engine())?parseDraft(setup()):{};
+              if(typeof settings==="string"){error.set(settings);return;}
+              if(!receivedDefaults && "limit" in settings){error.set("请先关闭旧版窗口，待旧后台退出后重新打开");return;}
+              send("new",{engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,count:n});
             }}/>
             <Button label="恢复历史任务" run={()=>go("history")}/>
             <View class="flex-1"/>
             <View class="flex-row items-center gap-2">
               <Text class={sub}>并行</Text>
-              <Input accessibilityLabel="并行数" class="w-[64px] h-[36px] px-3 rounded-full text-[#263d60] bg-[#ffffff99]" value={batch()} onChange={e=>batch.set(e.value)}/>
+              <Input accessibilityLabel="并行数" class="w-[64px] h-[36px] px-3 rounded-full text-[#202020] bg-[#ffffff99]" value={batch()} onChange={e=>batch.set(e.value)}/>
               <Text class={sub}>路</Text>
             </View>
           </View>
@@ -298,22 +302,23 @@ function App() {
           <View class="flex-row gap-2 items-center"><Badge size={32} name={t().engine}/><Text class={sub}>{engineInfo(t().engine)[1]}</Text></View>
           <Text style={{fontSize:12,color:color(t())}}>{"●  "+states[t().state]}</Text>
         </View>
-        <Text style={{numberOfLines:1}} class="text-[16px] font-medium text-[#17233c]">{title(t())}</Text>
+        <Text style={{numberOfLines:1}} class="text-[16px] font-medium text-[#111111]">{title(t())}</Text>
         <Text style={{numberOfLines:1}} class={sub}>{t().cwd}</Text>
-        <View class="h-1 rounded-full bg-[#dbe2f1] overflow-hidden">
-          <View class="h-1 rounded-full" style={{width:((isAI(t())?pct(t()):100)+"%") as `${number}%`,backgroundColor:isAI(t())?"#2977ff":"#d3e3f7"}}/>
+        <View class="h-1 rounded-full bg-[#dfdfdf] overflow-hidden">
+          <View class="h-1 rounded-full" style={{width:((isAI(t())?pct(t()):100)+"%") as `${number}%`,backgroundColor:isAI(t())?"#202020":"#dfdfdf"}}/>
         </View>
         <Text class={sub}>{isAI(t())?"第 "+t().part+" 段    ·    上下文 "+pct(t())+"%":"PID   "+(t().pid||"…")}</Text>
+        <If when={t().used!==undefined}><Text class={sub}>{(t().goalEnabled?"任务模式":"自由模式")+"    ·    "+(t().auto?"续接 "+t().used+" / "+(t().limit<0?"∞":t().limit):"续接关闭")}</Text></If>
       </View>
     </View>;
   }
 
-  return <View class="flex-1 bg-[#e1ebff]"><Backdrop/>
+  return <View class="flex-1 bg-[#dfdfdf]"><Backdrop/>
     <View class="flex-row items-center h-[78px] px-5 gap-3">
       <View class="flex-row items-center gap-2 w-[196px]" role="button" onPress={()=>sidebar.update(v=>!v)}>
-        <Mark/><Text class="text-[23px] text-[#17233c] font-semibold">Seam</Text>
+        <Mark/><Text class="text-[23px] text-[#111111] font-semibold">Seam</Text>
         <View class="ml-3 w-8 h-8 rounded-full items-center justify-center bg-[#ffffff80]">
-          <Text class="text-[#475f86] text-[17px]">{sidebar()?"◧":"◨"}</Text>
+          <Text class="text-[#535353] text-[17px]">{sidebar()?"◧":"◨"}</Text>
         </View>
       </View>
       <Nav index={["studio","history","terminal"].indexOf(page())} terminal={!!current()}
@@ -338,12 +343,12 @@ function App() {
               <Each of={filtered()} key={t=>t.id}>{t=>
                 <View class="flex-row items-center px-2 py-3 rounded-[20px] gap-2" style={{backgroundColor:t().id===primary()?"#ffffffdd":"#ffffff40"}}>
                   <View class="flex-1 flex-row items-center gap-2" onPress={()=>openTask(t().id)} role="button"><Badge name={t().engine} size={28}/><View class="flex-1 gap-1">
-                    <Text style={{numberOfLines:1}} class="text-[#17233c] text-[13px]">{title(t())}</Text>
+                    <Text style={{numberOfLines:1}} class="text-[#111111] text-[13px]">{title(t())}</Text>
                     <Text style={{numberOfLines:1,fontSize:11,color:color(t())}}>{engineInfo(t().engine)[1]+"   ·   "+states[t().state]}</Text>
                   </View></View>
                   <If when={page()==="terminal" && t().id!==primary()}>
                     <View onPress={()=>secondary.set(secondary()===t().id?"":t().id)} role="button" accessibilityLabel="分屏">
-                      <Text class="p-1 text-[15px] text-[#2862cb]">{secondary()===t().id?"×":"◫"}</Text>
+                      <Text class="p-1 text-[15px] text-[#202020]">{secondary()===t().id?"×":"◫"}</Text>
                     </View>
                   </If>
                 </View>}
@@ -363,7 +368,7 @@ function App() {
       </If>
       <If when={page()==="studio"}>
         <Scroll class="flex-1"><View class="gap-5 p-5">
-          <Text class="text-[#17233c] text-[26px] font-semibold">工作室</Text>
+          <Text class="text-[#111111] text-[26px] font-semibold">工作室</Text>
           <Text class={sub}>{tasks().length?"共 "+tasks().length+" 路    /    工作中 "+tasks().filter(t=>t.state==="running").length+"    /    排队 "+tasks().filter(t=>t.state==="queued").length:"还没有任务。点击右上角「新建」打开终端。"}</Text>
           <View class="flex-row flex-wrap gap-3">
             <Each of={filtered()} key={t=>t.id}>{(t,i)=><Card task={t()} index={i()}/>}</Each>
@@ -372,13 +377,13 @@ function App() {
       </If>
       <If when={page()==="history"}>
         <View class="flex-1 gap-4 p-5">
-          <Text class="text-[24px] text-[#17233c] font-semibold">历史会话</Text>
+          <Text class="text-[24px] text-[#111111] font-semibold">历史会话</Text>
           <Input class={input} value={search()} onChange={e=>search.set(e.value)} placeholder="按名称、目录或完整会话 ID 查找"/>
           <Scroll class="flex-1"><View class="gap-2">
             <Each of={history().filter(h=>(h.title+h.cwd+h.session_id).toLowerCase().includes(search().toLowerCase()))} key={h=>h.session_id}>{h=>
               <View class={panel+" p-4 gap-3 flex-row items-center"}>
                 <View class="flex-1 gap-2">
-                  <Text class="text-[14px] text-[#17233c]" style={{numberOfLines:1}}>{h().title}</Text>
+                  <Text class="text-[14px] text-[#111111]" style={{numberOfLines:1}}>{h().title}</Text>
                   <Text class={sub}>{h().cwd+"   ·   "+h().engine+"    第 "+h().latest_part_index+" 段"}</Text>
                   <Text class={sub}>{h().session_id+"   "+h().updated_at.slice(0,16)}</Text>
                 </View>
@@ -395,14 +400,14 @@ function App() {
       <If when={page()==="record"}>
         <View class="flex-1 gap-3 p-4">
           <View class="flex-row items-center gap-4">
-            <Button label="返回终端" run={()=>openTask(primary())}/><Text class="text-[#17233c]">{recordTitle()}</Text>
+            <Button label="返回终端" run={()=>openTask(primary())}/><Text class="text-[#111111]">{recordTitle()}</Text>
           </View>
-          <Scroll class="flex-1 rounded-xl bg-[#101216]"><Text style={{userSelect:"text"}} class="text-[13px] font-mono p-4 text-[#d8dce4]">{record()}</Text></Scroll>
+          <Scroll class="flex-1 rounded-xl bg-[#111111]"><Text style={{userSelect:"text"}} class="text-[13px] font-mono p-4 text-[#ededed]">{record()}</Text></Scroll>
         </View>
       </If>
     </View>
     <View class="flex-row h-[44px] px-5 items-center gap-5">
-      <Text style={{fontSize:12,color:online()?"#144f64":"#9a4f17"}}>{online()?"●   后台已连接":"○   未连接"}</Text>
+      <Text style={{fontSize:12,color:online()?"#202020":"#9a4f17"}}>{online()?"●   后台已连接":"○   未连接"}</Text>
       <Text class={sub}>{tasks().length+" 路"}</Text>
       <View class="flex-1"/>
       <If when={memory().ram>0}><Text class={sub}>{"物理内存 "+memory().ram+"%       提交量 "+memory().commit+"%"}</Text></If>
