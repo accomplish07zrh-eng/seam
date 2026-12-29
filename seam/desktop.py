@@ -24,7 +24,7 @@ from .isolation import (
 from .redact import redact_text
 from .store import list_all_sessions, list_trashed, move_session
 from .providers import connection_url, settings as provider_settings, check_provider
-from . import projects, night
+from . import batches, projects, night
 from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay, process_memory
 from .workspace_host import WorkspaceSupervisor
@@ -147,6 +147,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
     """Same isolated providers, telemetry and handoff as the CLI, without its TUI."""
 
     handoff_blocked = ""
+    _sealed_lane = ""
+    _usage_part = None
     close_during_tools = True
 
     async def _rollover_native_part(self, *, reason, is_auto, **options):
@@ -238,9 +240,12 @@ class DesktopSupervisor(WorkspaceSupervisor):
         super()._restore_session_settings(st)
         self.auto_used = int(st.get("desktop_auto_used", 0))
         self.configure(st.get("desktop_settings", {}))
+        self._sealed_lane = st.get("desktop_lane", "")
+        self.lane_instructions = reveal(self._sealed_lane)
 
     def _persist_session_settings(self):
-        super()._persist_session_settings(desktop_settings=self.settings(), desktop_auto_used=self.auto_used)
+        super()._persist_session_settings(desktop_settings=self.settings(), desktop_auto_used=self.auto_used,
+                                          desktop_lane=self._sealed_lane)
 
     async def start(self, task, send, resume):
         self._host_missing = True
@@ -248,6 +253,22 @@ class DesktopSupervisor(WorkspaceSupervisor):
         self.entered = False
         self.task = task
         self.send = send
+        self._sealed_lane = ""
+        plan = task.get("plan", {})
+        if not resume and plan.get("assigned"):
+            brief = task.get("firstPrompt", "")
+            for key in self.creds.all_secret_keys():
+                if key:
+                    brief = brief.replace(key, "[REDACTED]")
+            self.lane_instructions = "当前分工（后续用户指令优先）\n" + redact_text(brief)
+            if plan.get("inherited"):
+                self.lane_instructions += "\n已继承前置提交 " + ", ".join(
+                    entry["head"][:12] for entry in plan["inherited"])
+            if plan.get("finish"):
+                self.lane_instructions += (
+                    "\n仅在本路职责全部完成并验证通过后，在最终答复最后单独一行输出 <seam_done/>。"
+                    "等待用户、仍在执行工具、未验证、失败或写交接卡时禁止输出该标记。")
+            self._sealed_lane = seal(self.lane_instructions)
         self.guard_two_turns = False  # Disable the CLI's separate early-idle receipt.
         if not resume:
             fields = task.pop("settings", {})
@@ -370,6 +391,20 @@ class DesktopSupervisor(WorkspaceSupervisor):
             return
         t, s = self.proxy.telemetry, self._last_jsonl_summary
         stage = self.stage
+        if (self.task.get("plan", {}).get("finish") and not self._part_confirmed_complete
+                and stage == "idle" and not self._second_turn_sent and not self._closing_interrupt_in_progress
+                and not self._cooldown_resume_at and not self._rolling_lock.locked()
+                and not t.in_flight and not t.last_response_has_tool_call and t.last_status_code == 200
+                and not self.task.get("permission") and not self.task.get("loop") and not self.entered
+                and t.last_activity_ts and time.time() - t.last_activity_ts >= 4):
+            self._sync_native_jsonl_metadata()
+            s = self._last_jsonl_summary
+            if (s and s.total_user_turns and s.entries and s.entries[-1].get("role") == "assistant"
+                    and s.last_assistant_text.strip().split("\n")[-1].strip() == "<seam_done/>"
+                    and not s.has_handoff_packet):
+                self._part_confirmed_complete = True
+                self._confirmed_complete_turn_floor = self.part_user_turns
+                self._persist_session_settings()
         if self._cooldown_resume_at:
             stage = "cooldown"
         elif t.last_status_code >= 400:
@@ -404,7 +439,14 @@ class DesktopSupervisor(WorkspaceSupervisor):
             attention = True
             notice = f"请求仍在进行，已 {int((time.time()-t.last_activity_ts)//60)} 分钟没有响应数据，未打断"
         elif self._part_confirmed_complete:
-            stage, notice = "completed", "本段已确认完成"
+            if self.task.get("plan", {}).get("assigned") and not self.task["plan"].get("finish"):
+                stage, notice, attention = "waiting", "AI 已收尾，请核对后点击「完成」放行", True
+            else:
+                stage, notice = "completed", "本段已确认完成"
+        elif (self.task.get("plan", {}).get("assigned") and stage == "idle" and not t.in_flight
+              and t.last_status_code == 200 and not t.last_response_has_tool_call
+              and t.last_activity_ts and time.time() - t.last_activity_ts >= 15):
+            stage, notice, attention = "waiting", "终端已空闲，请核对进度。点击「完成」可放行后续任务", True
         elif exhausted and stage == "idle":
             attention = True
             notice = "已达连续续接上限，可调高上限或手动提交新指令。"
@@ -422,7 +464,15 @@ class DesktopSupervisor(WorkspaceSupervisor):
             self.notice = notice = ""
         if self.task["state"] not in ("starting", "failed", "queued"):
             self.task["state"] = stage
-        self.task.update(title=self.session_title, model=self.session_model, effort=self.session_effort,
+        if self._usage_part != self.part_index:
+            previous = [part for part in self.store.load_state().get("parts", [])
+                        if part["part_index"] < self.part_index]
+            self._past_input = sum(part.get("total_input_tokens", 0) for part in previous)
+            self._past_output = sum(part.get("total_output_tokens", 0) for part in previous)
+            self._usage_part = self.part_index
+        self.task.update(lifetimeInput=self._past_input + t.total_input_tokens,
+                         lifetimeOutput=self._past_output + t.total_output_tokens,
+                         title=self.session_title, model=self.session_model, effort=self.session_effort,
                          attention=attention, inFlight=bool(t.in_flight), http=t.last_status_code, inputTokens=t.total_input_tokens,
                          outputTokens=t.total_output_tokens, ready=not self._pending_requirement(),
                          **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
@@ -468,6 +518,7 @@ class Broker:
         self.scopes = {}
         self.spawn_lock = asyncio.Lock()
         self.blocked = set()
+        self.paused_batches = set(self.studio.options.get('pausedBatches', []))
         self.guard = WindowsProcessJobGuard()
         self.binaries = None
         self.queue = asyncio.Queue()
@@ -545,10 +596,21 @@ class Broker:
                     task.update(report)
             await asyncio.sleep(10)
 
+    def waiting_reason(self, task, mem):
+        plan = task["plan"]
+        if task.get("inheritError"):
+            return task["inheritError"]
+        if plan.get("batch") in self.paused_batches:
+            return "本批已暂停补位"
+        deps = self.dependencies(task)
+        if deps:
+            names = [(self.tasks.get(i) or self.studio.results.get(i) or {}).get("title", i[:8]) for i in deps]
+            return "等待前置完成 · " + "、".join(names) + "（关闭或失败不会放行）"
+        return batches.capacity(plan, self.tasks.values(), mem, self.prefs["reserve"] if self.prefs["night"] else 0)
+
     def dependencies(self, task):
-        return [i for i in task["plan"].get("after",[]) if
-                self.studio.results.get(i,{}).get("status")!="completed" and
-                self.tasks.get(i,{}).get("state")!="completed"]
+        return [i for i in task["plan"].get("after", [])
+                if self.tasks.get(i, {}).get("state", self.studio.results.get(i, {}).get("status")) != "completed"]
 
     async def sample(self):
         while True:
@@ -569,7 +631,7 @@ class Broker:
         task = self.tasks.get(tid)
         if sup and task and task.get("sid") and not sup._host_missing and sup.store and (
                 sup.native_thread_id or sup.proxy.telemetry.api_calls or task["sid"] in self.studio.sessions):
-            self.studio.track(task, sup.part_index, sup.native_thread_id or "", sup._part_confirmed_complete)
+            self.studio.track(task, sup.part_index, sup.native_thread_id or "", task["state"] == "completed")
 
     async def send(self, task_id, **payload):
         if task_id not in self.tasks and payload["type"] not in ("stop", "watch","search"):
@@ -699,6 +761,26 @@ class Broker:
         return {k: 3 if n >= 1024 else 2 if n >= 128 else 1
                 for k, (_, n) in self.pulses.items()}
 
+    def batch_report(self):
+        groups = {}
+        for task in self.tasks.values():
+            plan = task["plan"]
+            key = plan.get("batch")
+            if key and key not in groups:
+                groups[key] = dict(batch=key, title=task["title"].rsplit(" · ", 1)[0], total=plan["total"],
+                                   done=0, queued=0, retry=0, tokens=0, cost=0, paused=key in self.paused_batches)
+        if groups:
+            for row in {**self.studio.results, **self.tasks}.values():
+                group = groups.get(row.get("plan", {}).get("batch"))
+                if group:
+                    state = row.get("state", row.get("status"))
+                    group["done"] += int(state == "completed")
+                    group["queued"] += int(state == "queued")
+                    group["retry"] += int(bool(row.get("inheritError") or (state == "failed" and row.get("retry"))))
+                    group["tokens"] += row.get("lifetimeInput", 0) + row.get("lifetimeOutput", 0)
+                    group["cost"] = round(group["cost"] + row.get("cost", 0), 4)
+        return list(groups.values())
+
     async def publish(self):
         prev = {}
         previous_output = {}
@@ -708,10 +790,14 @@ class Broker:
                 m.update(pressure=pressure(m), slow=launch_delay(m) > .12)
             for tid in self.supervisors:
                 self.checkpoint(tid)
-            for tid in list(self.blocked):
-                if tid not in self.tasks or not self.dependencies(self.tasks[tid]):
-                    self.blocked.remove(tid)
-                    if tid in self.tasks:
+            for tid in sorted(self.blocked, key=lambda i: self.tasks.get(i, {}).get("plan", {}).get("number", 0)):
+                task = self.tasks.get(tid)
+                reason = self.waiting_reason(task, m) if task else ""
+                if reason:
+                    task.update(notice=reason)
+                else:
+                    self.blocked.discard(tid)
+                    if task:
                         self.queue.put_nowait(tid)
             for t in self.tasks.values():
                 if t["state"]=="failed" and t.get("retry") and self.prefs["night"] and not t.get("permission"):
@@ -720,10 +806,10 @@ class Broker:
                         t.pop("retryAt")
                         t.update(attempts=n+1,expected=self.studio.sessions[t["sid"]].copy(),retry=False,state="queued")
                         self.queue.put_nowait(t["id"])
-                t["cost"] = round((t.get("inputTokens",0)*self.prefs["perInput"]+t.get("outputTokens",0)*self.prefs["perOutput"])/1e6,4)
+                t["cost"] = round((t.get("lifetimeInput",0)*self.prefs["perInput"]+t.get("lifetimeOutput",0)*self.prefs["perOutput"])/1e6,4)
             self.maybe_review()
             rows = [{k:v for k,v in t.items() if k!="firstPrompt"} for t in self.tasks.values()]
-            raw = json.dumps(dict(type="tasks", tasks=rows, memory=m, warning=self.studio.warning,
+            raw = json.dumps(dict(type="tasks", tasks=rows, batches=self.batch_report(), memory=m, warning=self.studio.warning,
                                   today=self.studio.handoffs(),night=self.prefs["night"],pausedQueue=self.prefs["paused"]),
                              ensure_ascii=False)
             if rows or self.clients or self.verifying:
@@ -755,21 +841,38 @@ class Broker:
                 task = self.tasks.get(tid)
                 if not task or task["state"] != "queued":
                     continue
-                if self.dependencies(task):
-                    self.blocked.add(tid)
-                    task.update(notice="等待前置任务完成，关闭或失败不会放行")
-                    continue
                 while self.tasks.get(tid) is task:
-                    reason = night.hold(self.prefs,memory(),task["cwd"]) or night.hold(self.prefs,{},self.home)
+                    mem = memory()
+                    waiting = self.waiting_reason(task, mem)
+                    if waiting:
+                        self.blocked.add(tid)
+                        task.update(notice=waiting)
+                        break
+                    reason = night.hold(self.prefs, mem, task["cwd"]) or night.hold(self.prefs, {}, self.home)
                     if not reason:
                         break
-                    task.update(state="queued", notice=reason)
+                    task.update(notice=reason)
                     await asyncio.sleep(1)
-                if self.tasks.get(tid) is not task:
+                if self.tasks.get(tid) is not task or tid in self.blocked:
                     continue
                 task.update(state="starting", notice="")
                 plan = task["plan"]
                 if plan.get("mode") in ("worktree","isolated") and not task.get("sid"):
+                    if plan.get("inherit") and plan["after"]:
+                        parents = [dict(self.tasks.get(i) or self.studio.results[i], id=i) for i in plan["after"]]
+                        try:
+                            inherited = await asyncio.to_thread(projects.inherit_commits, self.home, plan, parents)
+                        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                            task.update(state="queued", inheritError=redact_text(str(exc))[:220], attention=True)
+                            self.blocked.add(tid)
+                            continue
+                        if self.tasks.get(tid) is not task:
+                            continue
+                        if self.dependencies(task):
+                            task.update(state="queued")
+                            self.blocked.add(tid)
+                            continue
+                        plan.update(inherited)
                     task["cwd"] = await asyncio.to_thread(projects.prepare,self.home,tid,plan)
                     if self.tasks.get(tid) is not task:
                         continue
@@ -827,13 +930,16 @@ class Broker:
         task = self.tasks.pop(tid, None)
         if task is None:
             return
+        self.blocked.discard(tid)
         if status:
             if task["state"]=="completed":
                 status="completed"
             if status!="completed":
                 self.studio.plans={k:p for k,p in self.studio.plans.items() if tid not in p["ids"]}
             self.studio.results[tid] = dict(status=status, title=task["title"],at=time.time(),cwd=task["cwd"],
-                                             plan=task.get("plan",{}),engine=task["engine"])
+                                             plan=task.get("plan",{}),engine=task["engine"],
+                                             lifetimeInput=task.get("lifetimeInput", 0), lifetimeOutput=task.get("lifetimeOutput", 0),
+                                             cost=task.get("cost", 0))
             self.studio.dequeue(tid)
             self.studio.save()
         if status and task.get("sid") and not task.get("expected"):
@@ -872,7 +978,7 @@ class Broker:
     def history(self):
         return {r["session_id"]: r for r in list_all_sessions(self.home)}
 
-    def add(self, msg, history=None, queued_id=None):
+    def add(self, msg, history=None, queued_id=None, *, staged=False):
         sid = msg.get("sid")
         saved = self.studio.sessions.get(sid)
         if sid:
@@ -909,14 +1015,15 @@ class Broker:
         if sid:
             plan["after"]=[]
         if not sid and not queued_id:
-            self.studio.enqueue(self.tasks[tid])
+            self.studio.enqueue(self.tasks[tid], save=not staged)
             if self.tasks[tid]["firstPrompt"] and (self.studio.readonly or self.studio.warning):
                 self.tasks.pop(tid)
                 self.studio.queue.pop(tid,None)
                 raise ValueError("请修复队列文件后再设置自动首条指令")
         if saved:
             self.tasks[tid]["expected"] = saved.copy()
-        self.queue.put_nowait(tid)
+        if not staged:
+            self.queue.put_nowait(tid)
         return tid
 
     async def recovery(self, ws, requested=()):
@@ -1118,45 +1225,126 @@ class Broker:
             await ws.send_json(dict(type="connections", profile=profile, rows=connections(path,not profile),
                                     saved=msg["engine"] if op == "save_connection" else ""))
             return
-        if op == "new":
-            count = int(msg.get("count", 1))
-            if count < 1 or (msg.get("sid") and count != 1):
-                raise ValueError("恢复任务需要单独选择一个会话")
-            mode = msg.get("mode","shared")
-            after = list(dict.fromkeys(msg.get("after",[])))
-            if mode not in ("shared","worktree","isolated") or any(i not in self.tasks for i in after):
-                raise ValueError("请重新核对前置任务和工作模式")
-            profile=msg.get("profile","").strip()
-            if profile and not load_credentials(night.profile_path(self.home,profile),inherit=False).connection(msg["engine"])[1]:
-                raise ValueError("所选档案尚未配置该引擎")
-            plan = dict(mode=mode,after=after,profile=profile)
-            if not msg.get("sid") and mode!="shared":
-                plan.update(await asyncio.to_thread(projects.project,msg["cwd"]))
-            msg = dict(msg,plan=plan)
-            command=msg.get("testCommand","").strip()
-            if command and (mode=="shared" or msg.get("sid")):
-                raise ValueError("自动验收需要独立工作树")
-            prompts=[line.strip() for line in msg.get("prompts","").splitlines() if line.strip()]
-            if prompts and (len(prompts)!=count or msg.get("engine") not in AI or msg.get("sid") or
-                            any(len(p)>1800 or p.startswith("-") for p in prompts)):
-                raise ValueError("请每路填写一行首条指令，最多 1800 字且不能以减号开头")
-            batch=[]
-            if count == 1:
-                tid = self.add(dict(msg,firstPrompt=prompts[0] if prompts else ""))
-                batch.append(tid)
-            else:
-                base = msg.get("title") or Path(msg["cwd"]).name or msg["engine"]
-                for i in range(count):
-                    latest = self.add(dict(msg, firstPrompt=prompts[i] if prompts else "",title=f"{base} · {i+1:02d}"))
-                    batch.append(latest)
-                    if msg.get("serial"):
-                        plan = msg["plan"] = dict(plan,after=[latest])
-                    if i % 32 == 31:
-                        await asyncio.sleep(.05)
-            if command:
-                self.studio.plans[batch[0]] = dict(ids=batch,command=seal(command))
+        if op == "suggest":
+            async def plan_only():
+                try:
+                    profile = msg.get("profile", "")
+                    creds = load_credentials(night.profile_path(self.home, profile), inherit=not profile)
+                    text = await batches.suggest(creds, msg["engine"], msg["goal"])
+                    answer = dict(text=text)
+                except (ValueError, OSError, KeyError) as exc:
+                    answer = dict(error=redact_text(str(exc))[:160])
+                if not ws.closed:
+                    await ws.send_json(dict(type="suggestion", token=msg["token"], **answer))
+            if ws in self.checks:
+                self.checks[ws].cancel()
+            self.checks[ws] = asyncio.create_task(plan_only())
+            return
+        if op == "notebook":
+            scope = self.scopes.get(ws, "")
+            entries = self.studio.options.setdefault("taskDrafts", {}).setdefault(scope, {})
+            name = msg.get("name", "")[:60].strip()
+            if "data" in msg:
+                if msg["data"] is None:
+                    entries.pop(name, None)
+                else:
+                    entries[name] = seal(json.dumps(msg["data"], ensure_ascii=False))
                 self.studio.save()
-            await ws.send_json(dict(type="created", batch=True) if count>1 else dict(type="created",id=batch[0]))
+                if self.studio.readonly or self.studio.warning:
+                    raise ValueError("无法保存任务草稿，请检查工作区")
+            if msg.get("quiet"):
+                return
+            draft = json.loads(reveal(entries[name])) if msg.get("load") and name in entries else None
+            await ws.send_json(dict(type="notebook", names=list(entries), draft=draft))
+            return
+        if op == "batch":
+            group = msg.get("batch")
+            rows = [t for t in self.tasks.values() if group and t["plan"].get("batch") == group]
+            if not rows:
+                raise ValueError("此批任务已结束")
+            if msg["action"] == "retry":
+                for t in rows:
+                    if t["state"] == "failed" and t.get("retry") and t["id"] not in self.supervisors:
+                        await self.dispatch(ws, dict(type="retry", id=t["id"]))
+                    elif t.get("inheritError"):
+                        await self.dispatch(ws, dict(type="recheck", id=t["id"]))
+            elif msg["action"] in ("pause", "resume"):
+                if msg["action"] == "pause":
+                    self.paused_batches.add(group)
+                else:
+                    self.paused_batches.discard(group)
+                self.studio.options["pausedBatches"] = sorted(self.paused_batches)
+                self.studio.save()
+            return
+        if op == "new":
+            if msg.get("sid"):
+                if msg.get("count", 1) != 1 or msg.get("jobs") or msg.get("prompts") or msg.get("testCommand"):
+                    raise ValueError("恢复任务需要单独选择一个会话")
+                tid = self.add(dict(sid=msg["sid"]))
+                await ws.send_json(dict(type="created", id=tid))
+                return
+            jobs = batches.assignments(msg, AI)
+            count = len(jobs)
+            mode = msg.get("mode", "shared")
+            after = list(dict.fromkeys(msg.get("after", [])))
+            if mode not in ("shared", "worktree", "isolated") or any(i not in self.tasks for i in after):
+                raise ValueError("请重新核对前置任务和工作模式")
+            profile = msg.get("profile", "").strip()
+            selected = {engine for engine, _, _ in jobs if engine in AI}
+            if selected and (profile or "jobs" in msg):
+                creds = load_credentials(night.profile_path(self.home, profile), inherit=not profile)
+                for engine in selected:
+                    if not creds.connection(engine)[1]:
+                        raise ValueError(f"当前档案未配置 {engine} 密钥")
+                    if "jobs" in msg:
+                        provider_settings(creds, dict(engine=engine), saving=True)
+                if "jobs" in msg and self.binaries is None:
+                    self.binaries = tuple(await asyncio.gather(
+                        asyncio.to_thread(discover_codex_binary), asyncio.to_thread(discover_claude_binary),
+                        asyncio.to_thread(discover_gemini_binary, self.home)))
+                if "jobs" in msg:
+                    for engine in selected:
+                        if not self.binaries[AI.index(engine)].executable:
+                            raise ValueError(f"未找到本机 {engine}，请先安装或切换引擎")
+            plan = dict(mode=mode, after=after, profile=profile)
+            if mode != "shared":
+                plan.update(await asyncio.to_thread(projects.project, msg["cwd"]))
+            if msg.get("inherit") and mode != "shared" and any(
+                    self.tasks.get(i, {}).get("plan", {}).get("root") != plan.get("root") for i in after):
+                raise ValueError("继承代码需要同仓库的独立分支，或改为仅等待")
+            command = msg.get("testCommand", "").strip()
+            if command and mode == "shared":
+                raise ValueError("自动验收需要独立工作树")
+            if count > 1:
+                plan.update(batch=secrets.token_hex(8), total=count, parallelism=msg.get("parallelism", 0))
+            base = msg.get("title") or Path(msg.get("cwd", "")).name or msg["engine"]
+            batch = []
+            original = set(self.tasks)
+            try:
+                for i, (engine, text, deps) in enumerate(jobs, 1):
+                    lane = dict(plan, number=i, after=[batch[n - 1] for n in deps] if deps else after,
+                                inherit=bool(msg.get("inherit") and mode != "shared"),
+                                assigned=bool("jobs" in msg and text), finish=bool(msg.get("finish") and text))
+                    item = dict(msg, plan=lane, engine=engine, firstPrompt=text)
+                    if count > 1:
+                        item["title"] = f"{base} · {i:02d}"
+                    tid = self.add(item, staged=True)
+                    batch.append(tid)
+                if command:
+                    self.studio.plans[batch[0]] = dict(ids=batch, command=seal(command))
+                self.studio.save()
+                if self.studio.warning or self.studio.readonly:
+                    raise ValueError("任务队列未保存，本批未启动")
+            except Exception:
+                if batch:
+                    self.studio.plans.pop(batch[0], None)
+                for i in set(self.tasks) - original:
+                    self.tasks.pop(i, None)
+                    self.studio.queue.pop(i, None)
+                raise
+            for tid in batch:
+                self.queue.put_nowait(tid)
+            await ws.send_json(dict(type="created", batch=True) if count > 1 else dict(type="created", id=batch[0]))
             return
         if op == "watch":
             await self.watch(ws, msg["ids"])
@@ -1248,8 +1436,12 @@ class Broker:
             expected = self.studio.sessions[task["sid"]]
             task.update(expected=expected.copy(), retry=False, state="queued", notice="", permission=False)
             self.queue.put_nowait(tid)
-        elif op == "release" and task["state"]=="queued":
-            task["plan"]["after"] = []
+        elif op in ("release", "recheck") and task["state"]=="queued":
+            task.pop("inheritError", None)
+            task.update(attention=False, notice="")
+            if op == "release":
+                task["plan"]["after"] = []
+                task["plan"]["inherit"] = False
             if not task.get("sid"):
                 self.studio.enqueue(task)
         elif op == "stop":
@@ -1317,7 +1509,7 @@ class Broker:
                 self.scopes[ws]=scope
                 if not self.studio.layouts:
                     self.studio.layouts[scope]=self.studio.layout.copy()
-            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, settings=desktop_defaults(self.home), studio=True,
+            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, batchV2=True, settings=desktop_defaults(self.home), studio=True,
                                     shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
             if hello.get("pulse"):

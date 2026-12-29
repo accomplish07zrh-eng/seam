@@ -285,6 +285,7 @@ class WorkspaceSupervisor:
 
     # Desktop tasks request a card at the configured threshold even during tool loops.
     close_during_tools = False
+    lane_instructions = ""
 
     def _auto_ready(self) -> bool:
         return True
@@ -962,6 +963,8 @@ class WorkspaceSupervisor:
             pinned_goal=self._active_pinned_goal(),
             dlp_guard=self.dlp_guard,
         )
+        if self.lane_instructions:
+            invisible_instr = (invisible_instr or "") + "\n" + self.lane_instructions
         prompt_arg: str | None = None
         if visible_prompt and visible_prompt.strip():
             p_clean = visible_prompt.strip()

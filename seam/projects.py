@@ -35,6 +35,37 @@ def port_for(used):
     raise ValueError("没有空闲的本机端口")
 
 
+def inherit_commits(home, plan, parents):
+    """Compute a clean starting tree without checking out or editing a parent's branch."""
+    root = Path(plan["root"])
+    start = plan["base"]
+    inherited = []
+    for row in parents:
+        parent = row["plan"]
+        tid = row["id"]
+        cwd = Path(row["cwd"])
+        if (parent.get("root") != plan["root"] or
+                cwd.resolve() != (home / "worktrees" / tid / parent["sub"]).resolve() or
+                git(cwd, "branch", "--show-current") != "seam/" + tid or
+                git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") !=
+                git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")):
+            raise ValueError("前置任务需要来自同一仓库的独立分支")
+        if git(cwd, "status", "--porcelain", "-uall"):
+            raise ValueError(row["title"] + " 有未提交改动，请先提交")
+        tip = git(cwd, "rev-parse", "HEAD")
+        common = git(root, "merge-base", start, tip)
+        if common == start:
+            start = tip
+        elif common != tip:
+            try:
+                tree = git(root, "merge-tree", "--write-tree", start, tip, timeout=180)
+            except ValueError as exc:
+                raise ValueError("继承前置代码时合并冲突，请先核对分支 " + tid) from exc
+            start = git(root, "commit-tree", tree, "-p", start, "-p", tip, "-m", "Join Seam dependencies")
+        inherited.append(dict(id=tid, head=tip))
+    return dict(start=start, inherited=inherited)
+
+
 def prepare(home, tid, plan):
     root = Path(plan["root"])
     branch = "seam/" + tid
@@ -42,7 +73,9 @@ def prepare(home, tid, plan):
     if dest.resolve().is_relative_to(root):
         raise ValueError("工作树不能创建在源仓库内")
     if not dest.exists():
-        git(root,"worktree","add","-b",branch,str(dest),plan["base"],timeout=180)
+        git(root,"worktree","add","-b",branch,str(dest),plan.get("start", plan["base"]),timeout=180)
+    elif plan.get("inherited") and git(dest, "rev-parse", "HEAD") != plan["start"]:
+        raise ValueError("已存在的工作树与前置提交不一致，请核对")
     if git(dest,"branch","--show-current") != branch or Path(git(dest,"rev-parse","--show-toplevel")).resolve()!=dest.resolve():
         raise ValueError("已有工作目录与任务不符")
     if git(root,"rev-parse","--path-format=absolute","--git-common-dir") != git(dest,"rev-parse","--path-format=absolute","--git-common-dir"):
@@ -65,7 +98,7 @@ def lane_env(home, tid, plan):
 
 def changes(task):
     cwd, plan = task["cwd"],task["plan"]
-    base = plan.get("base","HEAD")
+    base = plan.get("start", plan.get("base","HEAD"))
     top = git(cwd,"rev-parse","--show-toplevel")
     names = set(git(top,"diff","--no-renames","--name-only","-z",base,"--").split("\0"))
     names.update(git(top,"ls-files","--others","--exclude-standard","-z","--full-name").split("\0"))

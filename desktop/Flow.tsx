@@ -115,12 +115,12 @@ export function Choice(p:{name:string;label:string;active:boolean;run:()=>void})
   const f=feedback(),mark=createMotion({});
   effect(()=>{void mark.play({keyframes:{scale:[p.active?1:.25],opacity:[p.active?1:0]},spring});});
   return <View role="button" accessibilityLabel={p.label} onPress={p.run} {...f.touch}
-    class="w-[31%] h-[90px] justify-center px-4 gap-2 hover:opacity-90"
+    class="w-[31%] h-[62px] justify-center px-4 gap-2 hover:opacity-90"
     style={{...f.motion,borderRadius:25,borderWidth:1.5,borderColor:p.active?"#111111":"#0000000c",
       backgroundColor:p.active?"#1c1c1c":"#ffffffb0",
       boxShadow:p.active?"0px 8px 24px #0000002e, inset 0px 1px 1px #ffffff":"0px 4px 15px #00000010"}}>
     <View class="flex-row items-center gap-3">
-      <Badge name={p.name}/>
+      <Badge name={p.name} size={34}/>
       <Text style={{color:p.active?"#ffffff":"#1c1c1c",fontSize:15,fontWeight:"600",flexShrink:1}}>{p.label}</Text>
     </View>
     <View class="absolute right-2 top-2 w-[18px] h-[18px] rounded-full bg-[#ffffff] items-center justify-center" style={mark.style}>

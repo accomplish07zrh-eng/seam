@@ -111,11 +111,12 @@ class Studio:
         except OSError:
             self.warning = "工作区保存失败，请检查可用磁盘空间和目录权限"
 
-    def enqueue(self, task):
+    def enqueue(self, task, *, save=True):
         from .vault import seal
         data = {k: task[k] for k in ("id","engine","cwd","title","settings","goal","plan","firstPrompt")}
         self.queue[task["id"]] = seal(json.dumps(data,ensure_ascii=False))
-        self.save()
+        if save:
+            self.save()
 
     def dequeue(self, tid):
         if self.queue.pop(tid,None) is not None:

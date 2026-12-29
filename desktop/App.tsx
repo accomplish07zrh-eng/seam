@@ -1,3 +1,5 @@
+import { BatchEditor, BatchBar, type GroupInfo } from "./BatchEditor";
+import { aiEngine, buildBatch, emptyPlan, taskCount } from "./batchPlan";
 import { Acceptance, type Review } from "./Acceptance";
 import { Night, type Report } from "./Night";
 import { Palette, Shortcuts, Finder, commands, keys, type Hit } from "./Tools";
@@ -18,7 +20,7 @@ import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation
 
 type Task = Settings & {
   limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
-  plan?:{mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
+  inheritError?:string; plan?:{inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
   calls: number; tokens: number; replies: number; tools: number; automatic: number;
@@ -97,11 +99,52 @@ function App() {
   let receivedDefaults=false,fleet=false;
   const record=signal(""), recordTitle=signal("");
   const headReview=signal<{sid:string;head:string;text:string}|null>(null);
-  const prompts=signal(""),dispatchNow=signal(false);
+  const plan=signal(emptyPlan()), modern=signal(false), groupsInfo=signal<GroupInfo[]>([]);
+  const planning=signal(""), suggestion=signal(""), notebook=signal<string[]>([]), creating=signal(false);
+  const count=computed(()=>taskCount(plan(),engine()));
+  const advanced=signal(false), template=signal(""), draftDirty=signal(false);
   const testCommand=signal(""),armCommand=signal("");
   const reviewData=signal<Review|null>(null);
   const profile=signal(""),profileDraft=signal(""),report=signal<Report|null>(null),probe=signal<Probe|null>(null),night=signal(false),queuePaused=signal(false);
-  const batch=signal("1"), mode=signal("shared"), serial=signal(false), after=signal<string[]>([]);
+  const mode=signal("shared"), after=signal<string[]>([]);
+  const form=computed(()=>({plan:plan(),engine:engine(),name:name(),cwd:cwd(),mode:mode(),setup:setup(),profile:profile(),command:testCommand()}));
+  let saveTimer=0;
+  function clearPlan(){
+    clearTimeout(saveTimer);draftDirty.set(false);
+    plan.set(emptyPlan());testCommand.set("");armCommand.set("");after.set([]);suggestion.set("");planning.set("");advanced.set(false);
+  }
+  effect(()=>{
+    const data=form();
+    clearTimeout(saveTimer);
+    if(draftDirty() && modern() && online())saveTimer=setTimeout(()=>send("notebook",{data}),500);
+  });
+  function saveTemplate(){
+    if(!template().trim()){error.set("请先输入模板名称");return;}
+    send("notebook",{name:template().trim(),data:form()});template.set("");
+  }
+  function launch(){
+    if(creating()||!online())return;
+    error.set("");
+    if(!fleet){error.set("请在空闲时更新后台");return;}
+    const data=buildBatch(plan(),engine());
+    if(typeof data==="string"){error.set(data);return;}
+    const ai=aiEngine(engine());
+    const settings=ai?parseDraft(setup()):{};
+    if(typeof settings==="string"){advanced.set(true);error.set(settings);return;}
+    const command=mode()!=="shared"?testCommand().trim():"";
+    const base={testCommand:command,engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,
+      profile:ai?profile():"",mode:mode(),after:after()};
+    if(!base.cwd){error.set("请先选择工作目录");return;}
+    const inherit=plan().inherit&&mode()!=="shared"&&(after().length>0||data.serial||data.jobs.some(j=>j.needs.length));
+    if(!modern() && (inherit||data.jobs.some(j=>j.prompt.includes("\n")||j.engine!==engine()||j.needs.length)||
+        data.parallelism!==0||data.finish)){
+      error.set("当前后台仅支持旧版分工。等待任务结束并重启后台后可用新版，草稿会保留在当前窗口。");return;
+    }
+    const payload=modern()?{...base,...data,inherit}:{...base,count:data.count,serial:data.serial,prompts:data.jobs.map(j=>j.prompt).join("\n")};
+    const check=JSON.stringify(payload);
+    if((command||data.count>1||data.jobs[0].prompt)&&armCommand()!==check){armCommand.set(check);return;}
+    armCommand.set("");creating.set(true);send("new",payload);
+  }
   const current=computed(()=>tasks().find(t=>t.id===primary()));
   const visible=computed(()=>[primary(),secondary()].filter(Boolean));
   const ordered=computed(()=>{
@@ -193,7 +236,7 @@ function App() {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
-      fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
+      modern.set(!!m.batchV2);fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
       if(first)bindings.set({...keys,...m.shortcuts});
       studio.set(!!m.studio);pending.set([]);
       if(first){initial=m.layout||{};applyLayout(initial);}
@@ -201,7 +244,18 @@ function App() {
       if(!receivedDefaults) setup.set(draftOf(defaults()));
       receivedDefaults=true;
       connecting.set(false); online.set(true); error.set(""); subscribe();
+      if(m.batchV2)send("notebook");
       send("report");if(page()==="history") send("history",{trash:history().trash});if(page()==="settings") send("connections",{profile:profile()});
+    } else if(m.type==="notebook"){
+      notebook.set(m.names);
+      if(m.draft){
+        const d=m.draft;
+        clearPlan();plan.set(d.plan);engine.set(d.engine);cwd.set(d.cwd);name.set(d.name);
+        mode.set(d.mode);profile.set(d.profile);setup.set(d.setup);testCommand.set(d.command);
+        advanced.set(true);draftDirty.set(true);
+      }
+    } else if(m.type==="suggestion" && planning()===m.token){
+      planning.set("");if(m.error)error.set(m.error);else suggestion.set(m.text);
     } else if(m.type==="pulse"){
       output.set(m.lanes);
     } else if (m.type==="tasks") {
@@ -209,7 +263,7 @@ function App() {
       for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
       for(const t of m.tasks) if(!outputs.has(t.id)) outputs.set(t.id,signal(""));
       night.set(!!m.night);queuePaused.set(!!m.pausedQueue);
-      tasks.set(m.tasks); memory.set(m.memory);warning.set(m.warning||"");today.set(m.today||0);
+      groupsInfo.set(m.batches||[]);tasks.set(m.tasks); memory.set(m.memory);warning.set(m.warning||"");today.set(m.today||0);
       if (first || restoreView) {
         const s=restoreView||initial;
         if(s.primary && ids.has(s.primary)){
@@ -238,7 +292,7 @@ function App() {
     } else if(m.type==="inspect_head"){headReview.set(m);
     } else if (m.type==="draft"){
       engine.set(m.engine);cwd.set(m.cwd);name.set(m.title+" · 接手");setup.set({...setup(),goal:m.goal,goalEnabled:true});
-      mode.set("shared");batch.set("1");after.set([]);go("new");
+      clearPlan();mode.set("shared");advanced.set(true);go("new");
     } else if (m.type==="acceptance"){reviewData.set(m);
     } else if (m.type==="report"){report.set(m);
     } else if (m.type==="probe"){probe.set(m);
@@ -250,10 +304,14 @@ function App() {
     } else if (m.type==="preview") {
       outputs.get(m.id)?.set(m.text);
     } else if (m.type==="created") {
-      prompts.set("");dispatchNow.set(false);testCommand.set("");after.set([]); name.set(""); setup.set(draftOf(defaults())); batch.set("1"); group.set("");if(m.batch) {overview.set(true);saveLayout({overview:true,terminal:false});filter.set("");go("studio");} else openTask(m.id);
+      if(creating()){
+        if(modern())send("notebook",{data:null});
+        creating.set(false);clearPlan();name.set("");setup.set(draftOf(defaults()));
+      }
+      group.set("");if(m.batch) {overview.set(true);saveLayout({overview:true,terminal:false});filter.set("");go("studio");} else openTask(m.id);
       if(studio() && pending().length)send("recovery");
     } else if (m.type==="history") history.set({rows:m.rows,trash:!!m.trash,note:m.note||""});
-    else if (m.type==="error") error.set(m.message);
+    else if (m.type==="error") {creating.set(false);error.set(m.message);}
     else if (m.type==="record" && m.id===primary()) record.set(m.text);
     else if (m.type==="snapshot" || m.type==="data") {
       const term=screens.get(m.id);
@@ -275,7 +333,7 @@ function App() {
     ws.onopen=()=>send("hello",{key:env.SEAM_DESKTOP_KEY,workspace:env.SEAM_DESKTOP_CWD,pulse:true});
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
-    ws.onclose=()=>{online.set(false);connections.set([]);probe.set(null);today.set(-1);connecting.set(false);output.set({}); subscribed=""; connected.clear();first=true;
+    ws.onclose=()=>{creating.set(false);planning.set("");online.set(false);connections.set([]);probe.set(null);today.set(-1);connecting.set(false);output.set({}); subscribed=""; connected.clear();first=true;
       if(!closed) { error.set((outstanding.size?"有操作尚未确认，请核对，未自动重发。":"")+"正在重连，当前画面已暂停。若后台已退出，请重新打开 Seam 核对工作区。"); retry=setTimeout(connect,2000); }
     };
   }
@@ -369,7 +427,10 @@ function App() {
       <If when={task()?.notice}><Text class="text-[#f0cc9a] px-4 py-2 text-[12px]">{task()?.notice}</Text></If>
       <If when={task()?.plan?.port}><Text class="px-4 py-1 text-[12px] text-[#cccccc]">{(task()?.branch||"准备工作树")+"    ·    PORT "+task()?.plan?.port+"    ·    "+(task()?.changed||0)+" 个文件"}</Text></If>
       <If when={task()?.conflicts?.length || task()?.gitError}><Text class="px-4 text-[12px] text-[#ffca95]">{task()?.gitError||"共同修改    "+task()?.conflicts?.join("    ")}</Text></If>
-      <If when={task()?.state==="queued" && task()?.plan?.after?.length}><Button label="解除前置依赖" run={()=>send("release",{id})}/></If>
+      <If when={task()?.inheritError}><Button label="重新核对前置提交" run={()=>send("recheck",{id})}/></If>
+      <If when={task()?.state==="queued" && task()?.plan?.after?.length}><Button label={confirm()==="release-"+id?"确认跳过等待和继承":"解除前置依赖"} run={()=>{
+        if(confirm()!=="release-"+id){confirm.set("release-"+id);return;}confirm.set("");send("release",{id});
+      }}/></If>
       <If when={task()?.retry}>
         <View class="flex-row items-center px-4 py-1"><Button label="核对并接回原会话" run={()=>send("retry",{id})}/></View>
       </If>
@@ -483,18 +544,21 @@ function App() {
       }
     }
     const motion=createMotion({enter:"fadeInUp",duration:270});
-    return <Scroll class="flex-1">
+    const hasDeps=()=>after().length>0 || (count()>1 && plan().sequence!=="parallel");
+    effect(()=>{form();after();untracked(()=>armCommand.set(""));});
+
+    return <View class="flex-1"><Scroll class="flex-1">
       <View class="items-center px-5 py-3">
         <View class="w-full max-w-[768px] gap-[10px] p-[24px]" style={{...glass,...motion.style,borderRadius:38,backgroundColor:"#ffffff86"}}>
           <View class="flex-row items-center gap-2"><Text class="text-[#535353] text-[13px] font-medium">S E A M     /     T E R M I N A L</Text></View>
           <View class="flex-row justify-between items-center">
-            <Text class="text-[#111111] text-[30px] font-semibold">新建终端</Text>
+            <Text class="text-[#111111] text-[30px] font-semibold">新建任务</Text>
             <Button label="API 设置" run={()=>go("settings")}/>
           </View>
 
           <View class="flex-row flex-wrap justify-between gap-3">
             <Each of={engines}>{row=>
-              <Choice name={row()[0]} label={row()[1]} active={engine()===row()[0]} run={()=>engine.set(row()[0])}/>}
+              <Choice name={row()[0]} label={row()[1]} active={engine()===row()[0]} run={()=>{engine.set(row()[0]);plan.set({...plan(),engines:{}});}}/>}
             </Each>
           </View>
 
@@ -521,13 +585,46 @@ function App() {
             </View>
           </If>
           <Input accessibilityLabel="任务名称" class={input} placeholder="任务名称（可选）" value={name()} onChange={e=>name.set(e.value)}/>
-          <View class="flex-row gap-2 flex-wrap">
+          <BatchEditor plan={plan()} engine={engine()} change={v=>{plan.set(v);draftDirty.set(true);}}
+            planning={!!planning()} suggestion={suggestion()} dismiss={()=>suggestion.set("")}
+            accept={()=>{plan.set({...plan(),kind:"split",text:suggestion(),engines:{},needs:{}});draftDirty.set(true);suggestion.set("");}}
+            suggest={()=>{
+              if(!online()||planning())return;
+              if(!modern()){error.set("请在空闲时重启后台以启用 AI 分工");return;}
+              if(!plan().text.trim()){error.set("请先输入要拆分的项目目标");return;}
+              const token=String(Date.now());planning.set(token);suggestion.set("");error.set("");
+              send("suggest",{engine:engine(),profile:profile(),goal:plan().text,token});
+            }}/>
+          <View class="flex-row gap-2 flex-wrap items-center">
+            <Text class={sub}>工作空间</Text>
             <Each of={[["shared","共享目录"],["worktree","独立工作树"],["isolated","独立环境"]]}>{m=>
               <Button label={m()[1]} hot={mode()===m()[0]} run={()=>mode.set(m()[0])}/>}
             </Each>
-            <Button label={serial()?"依次启动":"并行启动"} run={()=>serial.update(v=>!v)}/>
           </View>
           <Text class={sub}>{mode()==="shared"?"同一目录的修改互相可见。":"从当前 Git 提交建立独立分支，未提交的修改不会带过去。每路分配 PORT。"+(mode()==="isolated"?"独立临时目录，测试库路径由 SEAM_TEST_DB 提供，项目需读取它。":"")}</Text>
+          <If when={mode()==="shared"&&count()>1&&plan().sequence!=="serial"}>
+            <Text class={sub}>多路可能同时改写同一个文件。独立工作树可分开开发，完成后再合并。</Text>
+          </If>
+          <If when={hasDeps()&&mode()!=="shared"}>
+            <View class="flex-row gap-2 items-center">
+              <Button label="继承前置提交" hot={plan().inherit} run={()=>plan.set({...plan(),inherit:true})}/>
+              <Button label="仅等待完成" hot={!plan().inherit} run={()=>plan.set({...plan(),inherit:false})}/>
+            </View>
+            <Text class={sub}>{plan().inherit?"接收同一仓库的前置分支。未提交或有冲突时暂停。":"仍从创建任务时的提交开始，不带入前置改动。"}</Text>
+          </If>
+          <If when={aiEngine(engine())&&plan().kind!=="manual"}>
+            <View class="flex-row gap-2 items-center flex-wrap">
+              <Button tight hot={plan().finish} label="AI 确认完成" run={()=>plan.set({...plan(),finish:true})}/>
+              <Button tight hot={!plan().finish} label="手动确认" run={()=>plan.set({...plan(),finish:false})}/>
+              <Text class={sub}>空闲不会放行。完成后可补位，联合验收单独进行。</Text>
+            </View>
+          </If>
+          <View class="flex-row gap-2 flex-wrap items-center">
+            <Button label={advanced()?"收起设置":"续接、前置与验收"} run={()=>advanced.update(v=>!v)}/>
+            <If when={aiEngine(engine())}><Text class={sub}>{setup().auto?"自动续接 · "+setup().calls+" 次或 "+setup().context+"K":"自动续接已关"}</Text></If>
+            <If when={notebook().includes("")}><Button tight label="恢复草稿" run={()=>send("notebook",{load:true})}/></If>
+          </View>
+          <If when={advanced()}>
           <If when={mode()!=="shared"}>
             <Input class={input} placeholder="可选 · 全部完成后自动试合并并运行的可信验收命令" value={testCommand()} onChange={e=>{testCommand.set(e.value);armCommand.set("");}}/>
             <If when={testCommand().trim()}><Text class={sub}>完成后将在集成目录以本机权限执行，关闭窗口仍会运行。可从联合验收页取消等待。</Text></If>
@@ -541,43 +638,44 @@ function App() {
           </If>
           <If when={engines.slice(0,3).some(e=>e[0]===engine())}>
             <Continuation value={setup()} change={v=>setup.set(v)}/>
-            <View class="flex-row items-center gap-2">
-              <Button label={dispatchNow()?"已启用逐路分工":"逐路分工"} hot={dispatchNow()} run={()=>{dispatchNow.update(v=>!v);armCommand.set("");}}/>
-              <Text class={sub}>{dispatchNow()?"每路一行，启动后发送。会消耗额度，自动指令不计入真人提交。":"打开后手动输入指令。沿用本机权限，请选择可信目录。"}</Text>
-            </View>
-            <If when={dispatchNow()}>
-              <Input multiline class="h-[108px] p-3 rounded-[17px] bg-[#ffffffcc] text-[14px] text-[#171717]" placeholder="每行对应一路，请在下方填入相同路数" value={prompts()} onChange={e=>{prompts.set(e.value);armCommand.set("");}}/>
-            </If>
           </If>
-          <View class="flex-row gap-2">
-            <Button hot label={armCommand()?"确认创建并执行":"打开 "+engineInfo(engine())[1]} run={()=>{
-              if (!online()) return;
-              if(!fleet){error.set("需要先退出旧版后台，避免使用错误的工作目录或 API 配置");return;}
-              const n=Number(batch());
-              if (!Number.isSafeInteger(n)||n<1) {error.set("并行数请输入正整数");return;}
-              error.set("");
-              const settings=engines.slice(0,3).some(e=>e[0]===engine())?parseDraft(setup()):{};
-              if(typeof settings==="string"){error.set(settings);return;}
-              if(!receivedDefaults && "limit" in settings){error.set("请先关闭旧版窗口，待旧后台退出后重新打开");return;}
-              const command=mode()!=="shared"?testCommand().trim():"";
-              const lines=dispatchNow() && "limit" in settings?prompts().trim():"";
-              if(dispatchNow() && "limit" in settings && lines.split(/\r?\n/).filter(s=>s.trim()).length!==n){error.set("每路一条指令，行数需要与并行数一致");return;}
-              const check=JSON.stringify([command,lines,cwd(),name(),n,engine(),mode(),profile(),settings,after(),serial()]);
-              if((command||lines) && check!==armCommand()){armCommand.set(check);return;}
-              armCommand.set("");
-              send("new",{prompts:lines,testCommand:command,engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,count:n,profile:engines.slice(0,3).some(e=>e[0]===engine())?profile():"",mode:mode(),serial:serial(),after:after()});
-            }}/>
-            <Button label="恢复历史任务" run={()=>go("history")}/>
-            <View class="flex-1"/>
-            <View class="flex-row items-center gap-2">
-              <Text class={sub}>并行</Text>
-              <Input accessibilityLabel="并行数" class="w-[64px] h-[36px] px-3 rounded-full text-[#202020] bg-[#ffffff99]" value={batch()} onChange={e=>batch.set(e.value)}/>
-              <Text class={sub}>路</Text>
+          <If when={modern()}>
+            <View class="flex-row gap-2 items-center">
+              <Input class={input+" flex-1"} placeholder="模板名（同名会更新）" value={template()} onChange={e=>template.set(e.value)}/>
+              <Button label="保存模板" run={saveTemplate}/>
+              <Button label="保存草稿" run={()=>send("notebook",{data:form()})}/>
             </View>
-          </View>
+            <View class="flex-row gap-2 flex-wrap">
+              <Each of={notebook().filter(k=>!!k)}>{k=><View class="flex-row items-center">
+                <Button label={k()} run={()=>send("notebook",{name:k(),load:true})}/>
+                <Button tight label={confirm()==="del-"+k()?"确认删除":"×"} run={()=>{
+                  if(confirm()!=="del-"+k()){confirm.set("del-"+k());return;}
+                  send("notebook",{name:k(),data:null});confirm.set("");
+                }}/>
+              </View>}</Each>
+            </View>
+          </If>
+          </If>
         </View>
       </View>
-    </Scroll>;
+    </Scroll>
+    <View class="items-center px-5 py-2">
+      <View class="w-full max-w-[768px] px-4 py-2 rounded-[27px] bg-[#ffffffe8] gap-2">
+          <If when={!!armCommand()}>
+            <Text class={sub}>{count()+" 路  ·  "+(count()>1?(plan().sequence==="serial"?"串行":plan().sequence==="parallel"?"并行":"依赖调度"):"单任务")+
+              (aiEngine(engine())&&plan().kind!=="manual"?"  ·  启动后发送指令并消耗额度":"  ·  等待手动输入")+
+              (mode()!=="shared"&&testCommand().trim()?"  ·  全部完成后执行验收命令":"")}</Text>
+          </If>
+          <View class="flex-row items-center gap-2 flex-wrap">
+            <Button hot label={creating()?"正在创建…":armCommand()?"确认启动 "+count()+" 路":count()>1?"启动 "+count()+" 路任务":aiEngine(engine())&&plan().kind!=="manual"?"启动任务":"打开 "+engineInfo(engine())[1]} run={launch}/>
+            <If when={!!armCommand()}><Button label="取消" run={()=>armCommand.set("")}/></If>
+            <View class="flex-1"/>
+            <Text class={sub}>{count()+" 路  ·  "+(count()>1?(plan().sequence==="serial"?"串行":plan().concurrency==="smart"?"智能并发":plan().concurrency==="fixed"?"同时最多 "+Math.min(count(),Number(plan().slots)||0)+" 路":"并发不限"):engineInfo(engine())[1])+
+              (after().length?"   ·   等待 "+after().length+" 个前置任务":"")}</Text>
+          </View>
+      </View>
+    </View>
+    </View>;
   }
 
   function Card(p:{task:Task;index:number}) {
@@ -629,8 +727,8 @@ function App() {
       </If>
       <Button tight={tight()} label="＋ 新建" hot run={()=>go("new")}/>
     </View>
-    <If when={warning() || (online() && (!studio() || !loggedHandoffs()) && receivedDefaults)}>
-      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，自动交接沿用旧规则。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
+    <If when={warning() || (online() && (!studio() || !loggedHandoffs() || !modern()) && receivedDefaults)}>
+      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，批量调度需要新版后台。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
     </If>
     <If when={pending().length>0 && (page()==="new" || page()==="history" || page()==="studio")}>
       <View class="flex-row items-center gap-3 mx-4 mb-2 rounded-full bg-[#ffffffaa] pl-4 pr-1 py-1">
@@ -685,7 +783,7 @@ function App() {
         <Finder targets={ordered().filter(t=>isAI(t) && t.state==="idle").map(t=>({id:t.id,title:title(t)}))}
           relay={(id,text)=>{openTask(id);send("relay",{id,text});}} hits={hits()} query={query=>send("search",{query})} open={openTask} back={back}
           link={(id,url)=>send("link",{id,url})} name={id=>tasks().find(t=>t.id===id)?.title||id} editor={(id,location)=>send("editor",{id,location})}
-          draft={(id,line)=>{cwd.set(tasks().find(t=>t.id===id)?.cwd||cwd());setup.set({...setup(),goalEnabled:true,goal:line});go("new");}}/>
+          draft={(id,line)=>{clearPlan();advanced.set(true);cwd.set(tasks().find(t=>t.id===id)?.cwd||cwd());setup.set({...setup(),goalEnabled:true,goal:line});go("new");}}/>
       </If>
       <If when={page()==="recovery"}>
         <Recovery inspect={sid=>send("inspect_head",{sid})} rows={pending()} back={()=>go(tasks().length?"studio":"new")} refresh={()=>send("recovery")}
@@ -726,6 +824,7 @@ function App() {
         </If>
       </View>
       <If when={page()==="studio"}>
+        <If when={groupsInfo().length>0}><BatchBar groups={groupsInfo()} action={(batch,action)=>send("batch",{batch,action})}/></If>
         <If when={overview() && tasks().length>0}>
           <Wall items={tiles()} online={online()} watch={ids=>send("watch",{ids})} open={openTask}
             paused={paused()} toggle={()=>{paused.update(v=>!v);saveLayout({paused:paused()});}}
