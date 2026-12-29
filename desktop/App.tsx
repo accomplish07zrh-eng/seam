@@ -11,7 +11,8 @@ import { nextAlert, type Output } from "./islandState";
 import { Island, type Memory } from "./Island";
 import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
 import { islandLeft, railWidth, reorder } from "./layout";
-import { Connections, type Connection } from "./Connections";
+import { Connections, type Connection, type Probe } from "./Connections";
+import { History, type HistoryPage } from "./History";
 
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
@@ -23,8 +24,6 @@ type Task = Settings & {
   calls: number; tokens: number; replies: number; tools: number; automatic: number;
   manual: number; users: number; model: string; effort: string;
 };
-type History = { session_id: string; engine: string; title: string; cwd: string; updated_at: string;status?:string;
-                 latest_part_index: number; active_elsewhere: boolean };
 type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night" | "acceptance";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
@@ -76,7 +75,7 @@ function App() {
   const connecting=signal(true), output=signal<Output>({}), quietWave=signal(true);
   const online=signal(false), error=signal(""), page=signal<Page>("new"), tasks=signal<Task[]>([]);
   const primary=signal(""), secondary=signal(""), filter=signal(""), sidebar=signal(true), inspector=signal(true);
-  const memory=signal<Memory>({ram:0,commit:0}), history=signal<History[]>([]), confirm=signal("");
+  const memory=signal<Memory>({ram:0,commit:0}), history=signal<HistoryPage>({rows:[],trash:false,note:""}), toolsEnabled=signal(false), confirm=signal("");
   const pending=signal<Candidate[]>([]),warning=signal(""),today=signal(-1);
   const windowWidth=signal(1260), narrow=computed(()=>windowWidth()<1100);
   const tight=computed(()=>page()==="terminal" && windowWidth()<1240);
@@ -96,12 +95,12 @@ function App() {
   const defaults=signal<Settings>({auto:true,limit:5,goal:"",goalEnabled:false,softCalls:85,softTokens:215000});
   const setup=signal(draftOf(defaults()));
   let receivedDefaults=false,fleet=false;
-  const record=signal(""), recordTitle=signal(""), search=signal("");
+  const record=signal(""), recordTitle=signal("");
   const headReview=signal<{sid:string;head:string;text:string}|null>(null);
   const prompts=signal(""),dispatchNow=signal(false);
   const testCommand=signal(""),armCommand=signal("");
   const reviewData=signal<Review|null>(null);
-  const profile=signal(""),profileDraft=signal(""),report=signal<Report|null>(null),probe=signal(""),night=signal(false),queuePaused=signal(false);
+  const profile=signal(""),profileDraft=signal(""),report=signal<Report|null>(null),probe=signal<Probe|null>(null),night=signal(false),queuePaused=signal(false);
   const batch=signal("1"), mode=signal("shared"), serial=signal(false), after=signal<string[]>([]);
   const current=computed(()=>tasks().find(t=>t.id===primary()));
   const visible=computed(()=>[primary(),secondary()].filter(Boolean));
@@ -137,7 +136,7 @@ function App() {
       if(!["watch","view","resize","layout"].includes(type)) error.set("已断线，本次操作未发送");
       return;
     }
-    const receipt=["new","restore","action","stop","retry","retry_swap","integrate"].includes(type)
+    const receipt=["new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
       ?Date.now().toString(36)+"-"+Math.random().toString(36).slice(2):undefined;
     if(receipt) outstanding.add(receipt);
     ws.send(JSON.stringify({type,...fields,receipt}));
@@ -182,7 +181,7 @@ function App() {
     focus.set(false);
     if(next==="settings"){
       if(page()!=="settings") previous=page();
-      savedEngine.set("");profileDraft.set(profile());probe.set("");send("connections",{profile:profile()});
+      savedEngine.set("");profileDraft.set(profile());probe.set(null);connections.set([]);send("connections",{profile:profile()});
     }
     confirm.set(""); error.set(""); page.set(next);
     if(next==="studio" && !first && !restoreView && tasks().length) saveLayout({terminal:false});
@@ -194,7 +193,7 @@ function App() {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
-      fleet=!!m.fleet;
+      fleet=!!m.fleet;toolsEnabled.set(!!m.providerTools && !!m.historyTools);
       if(first)bindings.set({...keys,...m.shortcuts});
       studio.set(!!m.studio);pending.set([]);
       if(first){initial=m.layout||{};applyLayout(initial);}
@@ -202,7 +201,7 @@ function App() {
       if(!receivedDefaults) setup.set(draftOf(defaults()));
       receivedDefaults=true;
       connecting.set(false); online.set(true); error.set(""); subscribe();
-      send("report");if(page()==="settings") send("connections",{profile:profile()});
+      send("report");if(page()==="history") send("history",{trash:history().trash});if(page()==="settings") send("connections",{profile:profile()});
     } else if(m.type==="pulse"){
       output.set(m.lanes);
     } else if (m.type==="tasks") {
@@ -242,17 +241,18 @@ function App() {
       mode.set("shared");batch.set("1");after.set([]);go("new");
     } else if (m.type==="acceptance"){reviewData.set(m);
     } else if (m.type==="report"){report.set(m);
-    } else if (m.type==="probe"){probe.set(m.message);
+    } else if (m.type==="probe"){probe.set(m);
     } else if (m.type==="matches") {
       if(m.reset) hits.set([]);else hits.update(a=>[...a,...m.lines.map((line:string)=>({id:m.id,line}))]);
     } else if (m.type==="connections") {
-      connections.set(m.rows);savedEngine.set(m.saved);
+      if((m.profile||"")!==profile())return;
+      connections.set([]);savedEngine.set(m.saved);probe.set(null);connections.set(m.rows);
     } else if (m.type==="preview") {
       outputs.get(m.id)?.set(m.text);
     } else if (m.type==="created") {
       prompts.set("");dispatchNow.set(false);testCommand.set("");after.set([]); name.set(""); setup.set(draftOf(defaults())); batch.set("1"); group.set("");if(m.batch) {overview.set(true);saveLayout({overview:true,terminal:false});filter.set("");go("studio");} else openTask(m.id);
       if(studio() && pending().length)send("recovery");
-    } else if (m.type==="history") history.set(m.rows);
+    } else if (m.type==="history") history.set({rows:m.rows,trash:!!m.trash,note:m.note||""});
     else if (m.type==="error") error.set(m.message);
     else if (m.type==="record" && m.id===primary()) record.set(m.text);
     else if (m.type==="snapshot" || m.type==="data") {
@@ -275,7 +275,7 @@ function App() {
     ws.onopen=()=>send("hello",{key:env.SEAM_DESKTOP_KEY,workspace:env.SEAM_DESKTOP_CWD,pulse:true});
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
-    ws.onclose=()=>{online.set(false);today.set(-1);connecting.set(false);output.set({}); subscribed=""; connected.clear();first=true;
+    ws.onclose=()=>{online.set(false);connections.set([]);probe.set(null);today.set(-1);connecting.set(false);output.set({}); subscribed=""; connected.clear();first=true;
       if(!closed) { error.set((outstanding.size?"有操作尚未确认，请核对，未自动重发。":"")+"正在重连，当前画面已暂停。若后台已退出，请重新打开 Seam 核对工作区。"); retry=setTimeout(connect,2000); }
     };
   }
@@ -698,14 +698,18 @@ function App() {
             <Text class={sub}>{"档案   "+(profile()||"默认")}</Text>
             <Input class={input+" flex-1"} placeholder="输入档案名，留空回到默认" value={profileDraft()} onChange={e=>profileDraft.set(e.value)}/>
             <Button label="打开或新建" run={()=>{
-              profile.set(profileDraft().trim());connections.set([]);probe.set("");send("connections",{profile:profile()});
+              profile.set(profileDraft().trim());connections.set([]);savedEngine.set("");probe.set(null);send("connections",{profile:profile()});
             }}/>
           </View>
-          <Text class={sub+" px-5"}>{probe()}</Text>
-        <Connections probe={engine=>{probe.set("正在测试…");send("probe",{profile:profile(),engine});}} rows={connections()} saved={savedEngine()} save={fields=>{
+        <Connections result={probe()} reset={()=>probe.set(null)} probe={(op,fields)=>{
+          if(!online() || !toolsEnabled()){
+            probe.set({requestId:String(fields.requestId),ok:false,message:"请重新打开新版后台后再测试"});return;
+          }
+          send(op,{...fields,profile:profile()});
+        }} rows={connections()} saved={savedEngine()} save={fields=>{
           if(!online()){error.set("请等待后台重新连接");return;}
-          if(!fleet){error.set("请先退出旧版后台，再配置档案");return;}
-          error.set("");savedEngine.set("");send("save_connection",{...fields,profile:profile()});
+          if(!toolsEnabled()){error.set("请先退出旧版后台，再配置档案");return;}
+          error.set("");send("save_connection",{...fields,profile:profile()});
         }} back={()=>go((previous==="terminal" || previous==="record") && !current()?"studio":previous)}/>
         </View>
       </If>
@@ -741,26 +745,7 @@ function App() {
         </If>
       </If>
       <If when={page()==="history"}>
-        <View class="flex-1 gap-4 p-5">
-          <Text class="text-[24px] text-[#111111] font-semibold">历史会话</Text>
-          <Input class={input} value={search()} onChange={e=>search.set(e.value)} placeholder="按名称、目录或完整会话 ID 查找"/>
-          <Scroll class="flex-1"><View class="gap-2">
-            <Each of={history().filter(h=>(h.title+h.cwd+h.session_id).toLowerCase().includes(search().toLowerCase()))} key={h=>h.session_id}>{h=>
-              <View class={panel+" p-4 gap-3 flex-row items-center"}>
-                <View class="flex-1 gap-2">
-                  <Text class="text-[14px] text-[#111111]" style={{numberOfLines:1}}>{(h().status==="completed"?"已完成   ":h().status==="discarded"?"已废弃   ":h().status==="closed"?"已关闭   ":"")+h().title}</Text>
-                  <Text class={sub}>{h().cwd+"   ·   "+h().engine+"    第 "+h().latest_part_index+" 段"}</Text>
-                  <Text class={sub}>{h().session_id+"   "+h().updated_at.slice(0,16)}</Text>
-                </View>
-                <Button label={h().active_elsewhere?"占用中":tasks().some(t=>t.sid===h().session_id)?"进入":"恢复"} run={()=>{
-                  const t=tasks().find(t=>t.sid===h().session_id);
-                  if(t) openTask(t.id); else if(!h().active_elsewhere) send("new",{sid:h().session_id});
-                }}/>
-              </View>}
-            </Each>
-            <If when={!history().length}><Text class={sub}>没有已保存的 AI 会话</Text></If>
-          </View></Scroll>
-        </View>
+        <History data={history()} tasks={tasks()} send={send} open={openTask} tools={toolsEnabled()}/>
       </If>
       <If when={page()==="record"}>
         <View class="flex-1 gap-3 p-4">

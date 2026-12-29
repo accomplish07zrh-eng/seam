@@ -44,9 +44,9 @@ def test_three_live_connections_only_use_their_own_credentials(tmp_path):
     async def run():
         class Window:
             async def send_json(self, msg):
-                assert set(msg)=={"type", "rows", "saved"}
+                assert set(msg)=={"type", "rows", "saved", "profile"}
                 for row in msg["rows"]:
-                    assert set(row)=={"engine", "url", "configured"}
+                    assert set(row)=={"engine", "url", "configured", "model", "format"}
                 assert "test-credential" not in json.dumps(msg)
 
         broker, window = Broker(tmp_path), Window()

@@ -174,6 +174,8 @@ class Studio:
         for sid, saved in list(self.sessions.items()):
             if saved["status"] != "pending" or sid in live:
                 continue
+            if sid not in history and (self.path.parent / "trash" / sid / "session.json").is_file():
+                continue
             cwd = saved["cwd"]
             if cwd not in branches:
                 branches[cwd] = branch_at(cwd)

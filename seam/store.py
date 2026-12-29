@@ -85,10 +85,16 @@ def _read_session_summary(sdir: Path, *, legacy: bool = False) -> dict[str, Any]
         state = json.loads(state_p.read_text(encoding="utf-8"))
     except Exception:
         return None
+    if not isinstance(state, dict) or not isinstance(state.get("parts") or [], list):
+        return None
     parts = [p for p in (state.get("parts") or []) if isinstance(p, dict)]
-    total_calls = sum(int(p.get("api_calls") or 0) for p in parts)
-    total_turns = sum(int(p.get("user_turns") or 0) for p in parts)
     latest = parts[-1] if parts else {}
+    try:
+        total_calls = sum(int(p.get("api_calls") or 0) for p in parts)
+        total_turns = sum(int(p.get("user_turns") or 0) for p in parts)
+        latest_index = int(latest.get("part_index") or len(parts))
+    except (TypeError, ValueError, OverflowError):
+        return None
     lock_p = sdir / "owner.lock"
     owner_pid = 0
     active_elsewhere = False
@@ -109,7 +115,7 @@ def _read_session_summary(sdir: Path, *, legacy: bool = False) -> dict[str, Any]
         "parts_count": len(parts),
         "total_calls": total_calls,
         "total_turns": total_turns,
-        "latest_part_index": int(latest.get("part_index") or len(parts)),
+        "latest_part_index": latest_index,
         "latest_thread_id": str(latest.get("thread_id") or ""),
         "latest_status": str(latest.get("status") or "idle"),
         "thread_ids": [str(p.get("thread_id") or "") for p in parts if p.get("thread_id")],
@@ -267,6 +273,39 @@ def adopt_legacy_session(meta: dict[str, Any], seam_home: Path | None = None) ->
     return dest
 
 
+def list_trashed(home: Path) -> list[dict[str, Any]]:
+    root = trash_root(home)
+    if not root.is_dir():
+        return []
+    return [meta for d in root.iterdir() if d.is_dir() and not d.is_symlink()
+            and (meta := _read_session_summary(d)) and meta["session_id"] == d.name]
+
+
+def move_session(home: Path, sid: str, *, restore=False, force=False):
+    """Move exactly one session without replacing another session or touching its working tree."""
+    if not isinstance(sid, str) or not sid or Path(sid).name != sid or sid in (".","..") or ":" in sid:
+        raise ValueError("会话 ID 无效")
+    source, target = sessions_root(home), trash_root(home)
+    if restore:
+        source, target = target, source
+    src, dest = source / sid, target / sid
+    if (src.is_symlink() or src.resolve() != source.resolve() / sid
+            or (src / "session.json").is_symlink() or target.is_symlink()):
+        raise ValueError("会话目录无效")
+    meta = _read_session_summary(src)
+    if not meta or meta["session_id"] != sid:
+        raise ValueError("会话未找到")
+    if not force and meta["active_elsewhere"]:
+        raise RuntimeError("会话正在使用")
+    target.mkdir(parents=True, exist_ok=True)
+    if dest.exists() or dest.is_symlink():
+        raise ValueError("目标已存在同名会话，未覆盖")
+    if not restore:
+        os.utime(src, None)  # Trash age starts at deletion, even for an old session.
+    src.rename(dest)
+    return dict(meta, root=str(dest))
+
+
 def delete_session_globally(
     query: str,
     *,
@@ -282,12 +321,7 @@ def delete_session_globally(
     src = Path(meta["root"])
     if soft:
         _purge_expired_trash(seam_home)
-        troot = trash_root(seam_home)
-        troot.mkdir(parents=True, exist_ok=True)
-        dest = troot / meta["session_id"]
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
-        shutil.move(str(src), str(dest))
+        move_session(seam_home or default_seam_home(), meta["session_id"], force=force)
     else:
         shutil.rmtree(src, ignore_errors=True)
     return meta
@@ -295,18 +329,10 @@ def delete_session_globally(
 
 def restore_deleted_session(session_id: str, *, seam_home: Path | None = None) -> dict[str, Any]:
     """Restore a recently soft-deleted session from `~/.seam/trash/` back into `~/.seam/sessions/`."""
-    src = trash_root(seam_home) / session_id
-    if not src.is_dir():
-        raise KeyError(f"回收站中未找到会话 {session_id!r}。")
-    dest = sessions_root(seam_home) / session_id
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
-    shutil.move(str(src), str(dest))
-    meta = _read_session_summary(dest, legacy=False)
-    if meta is None:
-        raise RuntimeError(f"恢复会话 {session_id} 失败。")
-    return meta
+    try:
+        return move_session(seam_home or default_seam_home(), session_id, restore=True)
+    except ValueError as exc:
+        raise KeyError(str(exc)) from None
 
 
 def prune_empty_sessions(seam_home: Path | None = None) -> int:

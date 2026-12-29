@@ -22,7 +22,8 @@ from .isolation import (
     load_credentials, secrets_path,
 )
 from .redact import redact_text
-from .store import list_all_sessions
+from .store import list_all_sessions, list_trashed, move_session
+from .providers import connection_url, settings as provider_settings, check_provider
 from . import projects, night
 from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay, process_memory
@@ -70,23 +71,6 @@ def shell_spec(engine, cwd):
     return dict(program=program, args=args, cwd=str(cwd), env=build_isolated_env({}), part_index=1)
 
 
-def connection_url(value):
-    value = value.strip().rstrip("/")
-    try:
-        parsed = urlsplit(value)
-        host = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        raise ValueError("请检查接口地址和端口") from None
-    if not host or port == 0 or parsed.username is not None or parsed.query or parsed.fragment or (
-        "\\" in value or any(c.isspace() or ord(c) < 32 for c in value)
-    ):
-        raise ValueError("请填写接口根地址，不含账号、密钥或查询参数")
-    if parsed.scheme != "https" and not (parsed.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")):
-        raise ValueError("请使用 HTTPS 或本机 HTTP 地址")
-    return value
-
-
 def connections(home, inherit=True):
     creds = load_credentials(home,inherit=inherit)
     rows = []
@@ -98,7 +82,9 @@ def connections(home, inherit=True):
             url = ""
         if any(secret in url for secret in creds.all_secret_keys()):
             url = ""
-        rows.append(dict(engine=engine, url=url, configured=bool(key)))
+        model = getattr(creds, engine+"_model")
+        rows.append(dict(engine=engine, url=url, configured=bool(key), format=getattr(creds, engine+"_format"),
+                         model="" if any(k in model for k in creds.all_secret_keys()) else model))
     return rows
 
 
@@ -107,25 +93,16 @@ def save_connection(home, msg, inherit=True):
     if engine not in AI:
         raise ValueError("未知引擎")
     prefix = "" if engine == "codex" else engine + "_"
-    key = msg.get("key", "")
-    if not isinstance(key, str) or not isinstance(msg.get("url", ""), str):
-        raise ValueError("接口配置格式错误")
-    key = key.strip()
-    if key and (not key.isascii() or not key.isprintable() or " " in key):
-        raise ValueError("请检查密钥，不能包含空格或换行")
     path = secrets_path(home)
     with _file_lock(home / "secrets.lock"):
         current = load_credentials(home,inherit=inherit)
-        old_url, old_key = current.connection(engine)
         raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if msg.get("clear") is True:
             raw[prefix+"api_key"] = ""
         else:
-            url = connection_url(msg["url"])
-            if not key and (not old_key or old_url != url):
-                raise ValueError("首次设置或更换接口地址时，请同时填写该引擎的密钥")
-            if any(k and k in url for k in [key, *current.all_secret_keys()]):
-                raise ValueError("请将密钥填入单独的密钥框")
+            url, key, fmt, model = provider_settings(current, msg, saving=True)
+            raw[engine+"_format"] = fmt
+            raw[engine+"_model"] = model
             if engine == "codex" and not raw.get("gemini_upstream_url") and current.gemini_api_key:
                 # Older installations inherited this URL. Pin it before editing Codex.
                 raw["gemini_upstream_url"] = current.effective_gemini_upstream()
@@ -453,6 +430,7 @@ class Broker:
         self.owners = {}
         self.receipts = {}
         self.searches = {}
+        self.checks = {}
         self.scopes = {}
         self.spawn_lock = asyncio.Lock()
         self.blocked = set()
@@ -992,6 +970,18 @@ class Broker:
                 self.begin_review([eligible[i] for i in plan["ids"]],command)
                 break
 
+    async def provider_check(self, ws, msg):
+        try:
+            profile = msg.get("profile","")
+            creds = load_credentials(night.profile_path(self.home,profile), inherit=not profile)
+            result = await asyncio.wait_for(check_provider(creds, msg), 20)
+        except (ValueError, KeyError, OSError, TypeError):
+            result = dict(ok=False, message="请检查当前档案和接口配置")
+        except asyncio.TimeoutError:
+            result = dict(ok=False, message="请求超时，请稍后重试")
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            await ws.send_json(dict(type="probe", requestId=msg.get("requestId"), **result))
+
     async def dispatch(self, ws, msg):
         op = msg["type"]
         if op in ("acceptance","integrate","push_verified","open_integration","cancel_review"):
@@ -1028,20 +1018,10 @@ class Broker:
                 self.studio.save()
             await ws.send_json(night.report(self.studio,self.tasks))
             return
-        if op == "probe":
-            from aiohttp import ClientSession, ClientTimeout, ClientError
-            profile=msg.get("profile","")
-            creds=load_credentials(night.profile_path(self.home,profile),inherit=not profile)
-            url, key=creds.connection(msg["engine"])
-            if not key:
-                raise ValueError("请先保存密钥")
-            try:
-                async with ClientSession(timeout=ClientTimeout(total=8)) as c:
-                    async with c.head(connection_url(url),allow_redirects=False) as resp:
-                        result=f"接口可达 · HTTP {resp.status} · 仅测连通性，未发送密钥"
-            except (ClientError,TimeoutError):
-                result="无法连接，请检查网络、地址和证书"
-            await ws.send_json(dict(type="probe",message=result))
+        if op in ("probe","models"):
+            if ws in self.checks:
+                self.checks.pop(ws).cancel()
+            self.checks[ws] = asyncio.create_task(self.provider_check(ws,msg))
             return
         if op == "shortcuts":
             self.studio.options["shortcuts"] = {k:v for k,v in msg["values"].items() if isinstance(v,str)}
@@ -1101,7 +1081,7 @@ class Broker:
             path = night.profile_path(self.home,profile)
             if op == "save_connection":
                 await asyncio.to_thread(save_connection, path, msg,not profile)
-            await ws.send_json(dict(type="connections", rows=connections(path,not profile),
+            await ws.send_json(dict(type="connections", profile=profile, rows=connections(path,not profile),
                                     saved=msg["engine"] if op == "save_connection" else ""))
             return
         if op == "new":
@@ -1150,11 +1130,32 @@ class Broker:
         if op == "view":
             await self.subscribe(ws, msg["ids"])
             return
-        if op == "history":
+        if op in ("history", "trash_sessions", "restore_sessions"):
+            trash = bool(msg.get("trash"))
+            note = ""
+            if op != "history":
+                restoring = op == "restore_sessions"
+                ids = list(dict.fromkeys(msg["ids"]))
+                if not ids:
+                    raise ValueError("请先选择历史会话")
+                moved = 0
+                for sid in ids:
+                    if any(t.get("sid") == sid for t in self.tasks.values()):
+                        continue
+                    try:
+                        move_session(self.home, sid, restore=restoring)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+                    moved += 1
+                note = ("已还原 " if restoring else "已移入回收站 ") + str(moved) + " 条"
+                if moved < len(ids):
+                    note += f" · 跳过 {len(ids)-moved} 条占用、冲突或已变化的记录"
+                await self.recovery(ws)
+            records = await asyncio.to_thread(list_trashed if trash else list_all_sessions, self.home)
             keys = ("session_id", "title", "engine", "cwd", "latest_part_index", "updated_at", "active_elsewhere")
-            rows = [dict({k: row[k] for k in keys}, status=self.studio.sessions.get(sid, {}).get("status"))
-                    for sid, row in self.history().items()]
-            await ws.send_json(dict(type="history", rows=rows))
+            rows = [dict({k: row[k] for k in keys}, status=self.studio.sessions.get(row["session_id"], {}).get("status"))
+                    for row in records]
+            await ws.send_json(dict(type="history", rows=rows, trash=trash, note=note))
             return
         tid = msg.get("id")
         if tid not in self.tasks:
@@ -1282,7 +1283,7 @@ class Broker:
                 self.scopes[ws]=scope
                 if not self.studio.layouts:
                     self.studio.layouts[scope]=self.studio.layout.copy()
-            await ws.send_json(dict(type="defaults",fleet=True, settings=desktop_defaults(self.home), studio=True,
+            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, settings=desktop_defaults(self.home), studio=True,
                                     shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
             if hello.get("pulse"):
@@ -1311,6 +1312,8 @@ class Broker:
         except (asyncio.TimeoutError, ValueError, TypeError, ConnectionError):
             pass
         finally:
+            if ws in self.checks:
+                self.checks.pop(ws).cancel()
             self.pulse_clients.discard(ws)
             self.scopes.pop(ws,None)
             self.searches.pop(ws,None)

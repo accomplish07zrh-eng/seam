@@ -108,6 +108,9 @@ class SeamCredentials:
 
     claude_upstream_url: str = ""
     claude_api_key: str = ""
+    codex_format: str = "responses"
+    claude_format: str = "auto"
+    gemini_format: str = "gemini"
 
     def connection(self, engine: str) -> tuple[str, str]:
         if engine == "codex":
@@ -138,6 +141,9 @@ class SeamCredentials:
         return {
             "upstream_url": self.upstream_url.rstrip("/"),
             "api_key": self.api_key,
+            "codex_format": self.codex_format,
+            "claude_format": self.claude_format,
+            "gemini_format": self.gemini_format,
             "claude_upstream_url": self.effective_claude_upstream(),
             "claude_api_key": self.claude_api_key,
             "codex_model": self.codex_model,
@@ -199,6 +205,9 @@ def load_credentials(seam_home: Path | None = None, *, inherit=True) -> SeamCred
     return SeamCredentials(
         upstream_url=base,
         api_key=key("api_key"),
+        codex_format=raw.get("codex_format", "responses"),
+        claude_format=raw.get("claude_format", "auto"),
+        gemini_format=raw.get("gemini_format", "gemini"),
         claude_upstream_url=str(raw.get("claude_upstream_url") or env.get("SEAM_CLAUDE_UPSTREAM_URL")
                                 or DEFAULT_UPSTREAM_URL).rstrip("/"),
         claude_api_key=key("claude_api_key"),
@@ -265,6 +274,8 @@ def provision_codex_home(
     codex_home.mkdir(parents=True, exist_ok=True)
 
     catalog = _ensure_patched_codex_catalog(codex_home)
+    if creds.codex_format == "chat":
+        supports_websockets = False
     model = model_override or creds.codex_model or DEFAULT_CODEX_MODEL
     effort = effort_override or creds.codex_effort or DEFAULT_CODEX_EFFORT
 
@@ -277,6 +288,8 @@ def provision_codex_home(
         f'model = "{model}"',
         f'model_reasoning_effort = "{effort}"',
     ]
+    if creds.codex_format == "chat":
+        lines.append('web_search="disabled"')
     if disable_auto_compact:
         lines.append("model_auto_compact_token_limit = 9999999")
     if catalog is not None:
@@ -364,7 +377,7 @@ def provision_claude_home(
     # Keep small/haiku alias aligned with main model on Pirten so background probes never trigger unsupported-model 400 or sidebar drift
     small_model = (
         model
-        if "pirten.com" in creds.effective_claude_upstream().lower()
+        if creds.claude_format == "chat" or "pirten.com" in creds.effective_claude_upstream().lower()
         else (creds.claude_small_model or model)
     )
 

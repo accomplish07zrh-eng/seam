@@ -17,6 +17,7 @@ Capabilities:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import re
@@ -35,6 +36,7 @@ from .anthropic_bridge import (
     anthropic_to_responses_request,
     responses_json_to_anthropic_message,
 )
+from .chat_bridge import ChatReply, chat_chunks, chat_request
 from .isolation import PROXY_PLACEHOLDER_TOKEN, SeamCredentials
 from .metrics import (
     compute_anthropic_context_tokens,
@@ -691,6 +693,8 @@ class SeamLoopbackProxy:
         if not self.creds.connection(engine)[1]:
             raise web.HTTPUnauthorized(text=f"请在 Seam 的 API 设置里配置 {engine} 密钥")
         if request.headers.get("Upgrade", "").lower() == "websocket":
+            if getattr(self.creds, engine+"_format") == "chat":
+                raise web.HTTPUpgradeRequired(text="Chat Completions 连接请使用 HTTP")
             return await self._handle_websocket(request)
         return await self._handle_http(request)
 
@@ -779,6 +783,8 @@ class SeamLoopbackProxy:
         return client_ws
 
     def _should_preemptively_bridge_anthropic(self, payload: dict[str, Any] | None) -> bool:
+        if self.creds.claude_format != "auto":
+            return self.creds.claude_format == "responses"
         if self._use_responses_bridge:
             return True
         if not isinstance(payload, dict):
@@ -906,6 +912,60 @@ class SeamLoopbackProxy:
                 self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out_tok)
             return web.json_response(anth_msg, status=200)
 
+    async def _handle_chat(self, request, engine, raw, is_micro):
+        try:
+            body = json.loads(raw)
+            model = getattr(self.creds, engine+"_model")
+            stream = bool(body.get("stream"))
+            if engine == "gemini":
+                stream = ":streamgeneratecontent" in request.path.lower()
+                match = re.search(r"/models/(.+?):(?:stream)?generateContent", request.path, re.I)
+                if match:
+                    model = match[1]
+            payload, custom, namespaces = chat_request(engine, body, model, stream)
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+            message = "Chat Completions 无法转换此内容或工具，请使用原生格式"
+            self._record_error(400, message)
+            return web.json_response({"error":{"message":message}}, status=400)
+        base, key = self.creds.connection(engine)
+        headers = {"Authorization":"Bearer "+key, "Accept-Encoding":"identity",
+                   "Accept":"text/event-stream" if stream else "application/json"}
+        reply = ChatReply(engine, payload["model"], custom, namespaces)
+        downstream = None
+        try:
+            async with self._client.post(base+"/v1/chat/completions", json=payload, headers=headers,
+                                         allow_redirects=False) as upstream:
+                self._http_status(upstream)
+                if upstream.status != 200:
+                    status = upstream.status if upstream.status >= 400 else 502
+                    self._record_error(status, (await upstream.content.read(8192)).decode(errors="replace"))
+                    return web.json_response({"error":{"message":f"Chat Completions 返回 HTTP {upstream.status}"}}, status=status)
+                if stream:
+                    downstream = web.StreamResponse(headers={"Content-Type":"text/event-stream", "Cache-Control":"no-cache"})
+                    await downstream.prepare(request)
+                    await downstream.write(reply.event("created", response=reply.response))
+                async for chunk in chat_chunks(upstream):
+                    self.telemetry.last_activity_ts = time.time()
+                    data = reply.feed(chunk)
+                    if downstream is not None and data:
+                        await downstream.write(data)
+                tail = reply.finish()
+                if not is_micro:
+                    self.telemetry.last_response_has_tool_call = bool(reply.calls)
+                    inp, cached, out = compute_openai_context_tokens(reply.response["usage"])
+                    self._record_usage(input_tokens=inp, cached_tokens=cached, output_tokens=out)
+                if downstream is None:
+                    return web.json_response(reply.as_json())
+                await downstream.write(tail)
+        except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            error = dict(message="Chat Completions 请求中断或响应格式不完整", code="upstream_error")
+            self._record_error(502, error["message"])
+            if downstream is None:
+                return web.json_response(dict(error=error), status=502)
+            with contextlib.suppress(ConnectionError):
+                await downstream.write(reply.event("failed", response=dict(reply.response, status="failed", error=error)))
+        return downstream
+
     async def _handle_http(self, request: web.Request) -> web.StreamResponse:
         assert self._client is not None
         target = self._upstream_target_url(request)
@@ -924,9 +984,13 @@ class SeamLoopbackProxy:
         )
 
         # Fast local fallback for `/v1/messages/count_tokens` and Gemini `:countTokens` on Pirten
-        if is_count_tokens and (self._use_responses_bridge or "pirten.com" in self.creds.effective_claude_upstream().lower()):
+        engine = self._request_engine(request.path)
+        chat = getattr(self.creds, engine+"_format") == "chat"
+        if is_count_tokens and (self.creds.claude_format in ("responses","chat") or (
+                self.creds.claude_format == "auto" and (self._use_responses_bridge or
+                "pirten.com" in self.creds.effective_claude_upstream().lower()))):
             return web.json_response({"input_tokens": max(1, len(raw_body) // 4)}, status=200)
-        if is_gemini_count_tokens and "pirten.com" in (self.creds.effective_gemini_upstream() or "").lower():
+        if is_gemini_count_tokens and (chat or "pirten.com" in self.creds.effective_gemini_upstream().lower()):
             return web.json_response({"totalTokens": max(1, len(raw_body) // 4)}, status=200)
 
         parsed_anth_payload: dict[str, Any] | None = None
@@ -961,6 +1025,10 @@ class SeamLoopbackProxy:
         anthropic_state: dict[str, int] = {}
         gemini_state: dict[str, int] | None = {} if is_gemini_gen else None
         try:
+            if chat:
+                if not is_inference_path or (engine == "codex" and not path_l.endswith("/responses")):
+                    return web.json_response({"error":{"message":"此路由不支持 Chat Completions"}}, status=404)
+                return await self._handle_chat(request, engine, body_to_send, is_micro)
             # Direct transparent bridge when upstream is Responses-only (e.g. Pirten gpt-6.3-astra)
             if is_anthropic_messages and parsed_anth_payload is not None and self._should_preemptively_bridge_anthropic(parsed_anth_payload):
                 self._use_responses_bridge = True
@@ -989,6 +1057,7 @@ class SeamLoopbackProxy:
                     # Auto-detect Responses-only upstream and seamlessly retry THIS exact request via /v1/responses!
                     if (
                         is_anthropic_messages
+                        and self.creds.claude_format == "auto"
                         and parsed_anth_payload is not None
                         and upstream.status in (400, 404, 405)
                         and _MESSAGES_UNSUPPORTED_RE.search(err_decoded)

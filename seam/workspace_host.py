@@ -978,8 +978,12 @@ class WorkspaceSupervisor:
                     f"model_providers.seam.base_url={json.dumps(f'http://127.0.0.1:{self.proxy.port}/v1')}",
                     "-c",
                     "model_auto_compact_token_limit=9999999",
+                    "-c",
+                    "model_providers.seam.supports_websockets="+("false" if self.creds.codex_format=="chat" else "true"),
                 ]
             )
+            if self.creds.codex_format == "chat":
+                args.extend(["-c", 'web_search="disabled"'])
             if invisible_instr:
                 args.extend(["-c", f"developer_instructions={json.dumps(invisible_instr, ensure_ascii=False)}"])
             if resume_native_id:
