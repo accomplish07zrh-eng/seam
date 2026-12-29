@@ -1,4 +1,4 @@
-# Seam Desktop 0.2.7 预览版
+# Seam Desktop 0.2.8 预览版
 
 Windows x64 便携版解压后双击顶层 SeamDesktop.exe。源码版在项目目录运行 `seam desktop`。当前目录会出现在新建页，可改为任意本地工作目录。打开后在原生终端输入任务。AI 引擎沿用 Seam 的本机配置、密钥、代理和执行权限，可能直接修改工作目录，请仅选择可信项目。便携包不含 AI 引擎和凭据。Codex、Claude Code 需在本机安装，Gemini 支持 Seam 的独立运行时。WSL 需提前安装发行版。
 

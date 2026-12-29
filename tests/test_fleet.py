@@ -128,3 +128,25 @@ def test_search_and_editor(tmp_path,monkeypatch):
     assert seen[0][-1].endswith("source.txt:12:4")
     with pytest.raises(ValueError):
         open_editor(root,"../elsewhere","code")
+
+def test_night_profile_and_retry(tmp_path,monkeypatch):
+    from seam.night import options, hold, sample, profile_path
+    from seam.desktop import save_connection,connections
+    from seam.proxy import SeamLoopbackProxy
+    from types import SimpleNamespace
+    from time import time
+    prefs=options(dict(night=True))
+    assert "内存" in hold(prefs,dict(free=2048,available=4000),tmp_path)
+    assert not hold(prefs,dict(free=4096,available=4000),tmp_path)
+    assert sample([os.getpid()],{})[0][os.getpid()]["rss"]>0
+    monkeypatch.setenv("SEAM_CLAUDE_API_KEY","another-key")
+    home=profile_path(tmp_path,"night")
+    save_connection(home,dict(engine="codex",url="https://local.test",key="test-key"),False)
+    assert [r["configured"] for r in connections(home,False)]==[True,False,False]
+    with pytest.raises(ValueError):
+        profile_path(tmp_path,"../invalid")
+    proxy=SeamLoopbackProxy(load_credentials(home,inherit=False))
+    proxy._http_status(SimpleNamespace(status=429,headers={"Retry-After":"90"}))
+    assert 88 < proxy.telemetry.retry_after-time() <=90
+    proxy._http_status(SimpleNamespace(status=200,headers={}))
+    assert proxy.telemetry.retry_after==0

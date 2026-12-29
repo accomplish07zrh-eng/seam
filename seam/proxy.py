@@ -96,6 +96,7 @@ class ProxyTelemetrySnapshot:
     active_effort: str | None = None
     observed_thread_id: str | None = None
     ws_connected: bool = False
+    retry_after: float = 0
     last_status_code: int = 0
     last_error: str | None = None
     last_limit_reason: str | None = None
@@ -366,6 +367,17 @@ class SeamLoopbackProxy:
             try:
                 self.on_redact(hits)
             except Exception:
+                pass
+
+    def _http_status(self, response):
+        from email.utils import parsedate_to_datetime
+        self.telemetry.last_status_code = response.status
+        self.telemetry.retry_after = 0
+        if response.status in (429,503):
+            delay = response.headers.get("Retry-After","")
+            try:
+                self.telemetry.retry_after = time.time()+int(delay) if delay.isdigit() else parsedate_to_datetime(delay).timestamp()
+            except (ValueError, TypeError, OverflowError):
                 pass
 
     def _record_error(self, status_code: int, body_text: str) -> None:
@@ -825,7 +837,7 @@ class SeamLoopbackProxy:
             data=body_bytes,
             allow_redirects=False,
         ) as upstream:
-            self.telemetry.last_status_code = upstream.status
+            self._http_status(upstream)
             if upstream.status >= 400:
                 err_bytes = await upstream.read()
                 err_text = err_bytes.decode("utf-8", errors="replace")
@@ -968,7 +980,7 @@ class SeamLoopbackProxy:
                     for k, v in upstream.headers.items()
                     if k.lower() not in _HOP_BY_HOP
                 }
-                self.telemetry.last_status_code = upstream.status
+                self._http_status(upstream)
 
                 if upstream.status >= 400:
                     err_bytes = await upstream.read()

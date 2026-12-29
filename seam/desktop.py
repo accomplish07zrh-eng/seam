@@ -23,7 +23,7 @@ from .isolation import (
 )
 from .redact import redact_text
 from .store import list_all_sessions
-from . import projects
+from . import projects, night
 from .vault import migrate, write_config
 from .studio import identity, Studio, branch_at, check_resume, launch_delay, process_memory
 from .workspace_host import WorkspaceSupervisor
@@ -87,8 +87,8 @@ def connection_url(value):
     return value
 
 
-def connections(home):
-    creds = load_credentials(home)
+def connections(home, inherit=True):
+    creds = load_credentials(home,inherit=inherit)
     rows = []
     for engine in AI:
         url, key = creds.connection(engine)
@@ -102,7 +102,7 @@ def connections(home):
     return rows
 
 
-def save_connection(home, msg):
+def save_connection(home, msg, inherit=True):
     engine = msg["engine"]
     if engine not in AI:
         raise ValueError("未知引擎")
@@ -115,7 +115,7 @@ def save_connection(home, msg):
         raise ValueError("请检查密钥，不能包含空格或换行")
     path = secrets_path(home)
     with _file_lock(home / "secrets.lock"):
-        current = load_credentials(home)
+        current = load_credentials(home,inherit=inherit)
         old_url, old_key = current.connection(engine)
         raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if msg.get("clear") is True:
@@ -305,13 +305,25 @@ class DesktopSupervisor(WorkspaceSupervisor):
 
     def _auto_ready(self):
         t = self.proxy.telemetry
-        if self.handoff_blocked or t.last_status_code >= 400 or self.task.get("permission") or self.task["state"] == "failed":
+        if self.task.get("loop") or self.handoff_blocked or t.last_status_code >= 400 or self.task.get("permission") or self.task["state"] == "failed":
             return False
         if t.api_calls < self.thresholds.soft_calls and t.last_input_tokens < self.thresholds.soft_tokens:
             return True
         return not self._pending_requirement()
 
     def _on_proxy_error(self, status_code, body_text, limit_reason):
+        self.task["errors"] = self.task.get("errors",0)+1
+        if status_code in (401,403):
+            self._cooldown_resume_at = 0
+            self.notice = "请检查当前档案的密钥或权限"
+            return
+        retry = self.proxy.telemetry.retry_after if self.proxy else 0
+        if status_code in (429,503) and retry>time.time() and self.auto_enabled and self._cooldown_retries_on_part<3:
+            self._cooldown_resume_at=retry
+            self._cooldown_label=time.strftime("%H:%M:%S",time.localtime(retry))
+            self._cooldown_reason=f"HTTP {status_code}"
+            self.notice="限流等待至 "+self._cooldown_label+"，输入取消续跑"
+            return
         if limit_reason and (not self.auto_enabled or not self._has_auto_budget() or self._pending_requirement()):
             self.notice = "上游已停止本段，请检查进度和交接条件"
             self._schedule_hud_push()
@@ -365,6 +377,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 notice = f"HTTP {t.last_status_code} · " + advice.get(t.last_status_code, "打开终端查看请求错误")
         elif self.task.get("permission"):
             stage, notice = "waiting", "终端可能正在等待授权，请打开并核对操作"
+        elif self.task.get("loop"):
+            stage,notice="waiting","检测到重复错误，请核对终端后继续"
         elif self.handoff_blocked:
             stage, notice = "waiting", self.handoff_blocked
         elif t.in_flight and t.last_activity_ts and time.time()-t.last_activity_ts >= 180:
@@ -382,14 +396,15 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 stage = "waiting"
         elif t.last_response_has_tool_call and not t.in_flight and t.last_activity_ts and time.time()-max(
                 t.last_activity_ts, self.task.get("outputAt", 0), self._last_user_input_ts) >= 300:
-            attention = True
-            notice = "工具调用后 5 分钟没有新输出，请检查命令或授权提示"
+            attention = not self.task.get("cpu")
+            notice = "子进程仍有 CPU 活动，继续等待" if not attention else "工具调用后 5 分钟没有新输出，请检查命令或授权提示"
         elif notice.startswith("上游 HTTP ") and t.last_status_code == 200:
             self.notice = notice = ""
         if self.task["state"] not in ("starting", "failed", "queued"):
             self.task["state"] = stage
         self.task.update(title=self.session_title, model=self.session_model, effort=self.session_effort,
-                         attention=attention,
+                         attention=attention, http=t.last_status_code, inputTokens=t.total_input_tokens,
+                         outputTokens=t.total_output_tokens, ready=not self._pending_requirement(),
                          **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
                          tokens=t.last_input_tokens, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
                          manual=self.manual, users=self.part_user_turns, automatic=self._part_auto_user_turns,
@@ -401,6 +416,9 @@ class Broker:
     def __init__(self, home):
         self.home = Path(home)
         self.studio = Studio(self.home)
+        self.prefs = night.options(self.studio.options)
+        self.previous = {}
+        self.services = {}
         self.key = secrets.token_urlsafe(32)
         self.tasks = {}
         self.supervisors = {}
@@ -482,10 +500,15 @@ class Broker:
     async def sample(self):
         while True:
             pids = [t["pid"] for t in self.tasks.values() if t.get("pid") and t["state"] != "failed"]
-            if pids and self.clients:
-                sizes = await asyncio.to_thread(process_memory, pids)
+            if pids:
+                sizes,self.previous = await asyncio.to_thread(night.sample,pids,self.previous)
                 for t in self.tasks.values():
-                    t["rss"] = sizes.get(t.get("pid"))
+                    if t.get("pid") in sizes:
+                        t.update(sizes[t["pid"]])
+            if self.prefs["cleanup"]:
+                isolated={i:t["pid"] for i,t in self.tasks.items() if t.get("pid") and t.get("plan",{}).get("mode")=="isolated"}
+                self.services.update(await asyncio.to_thread(night.watch_services,isolated))
+            self.services = await asyncio.to_thread(night.retire_services,self.services,set(self.studio.results)-set(self.tasks),self.prefs["cleanup"])
             await asyncio.sleep(6)
 
     def checkpoint(self, tid):
@@ -515,6 +538,8 @@ class Broker:
                     self.tasks[task_id]["host"] = host.pid
                     if any(task_id in ids for ids in self.watchers.values()):
                         await self.send("", type="watch", ids=sorted(set().union(*self.watchers.values())))
+        if payload["type"]=="watch":
+            payload["slow"]=launch_delay(memory())>.12
         targets = list(self.hosts) if payload["type"] in ("watch","search") else [self.owners.get(task_id)]
         for host in targets:
             if host and host.returncode is None:
@@ -537,10 +562,11 @@ class Broker:
                             lines = self.sanitize(tid,"\n".join(msg["lines"])).splitlines()
                             await ws.send_json(dict(type="matches", id=tid, lines=lines))
                 elif kind == "activity":
-                    task.update(outputAt=time.time(), permission=bool(msg.get("permission")))
+                    task.update(outputAt=time.time(), loop=bool(msg.get("loop")), permission=bool(msg.get("permission")))
                 elif kind == "exit":
                     if msg.get("code"):
                         self.checkpoint(tid)
+                        task.pop("retryAt",None)
                         task.update(state="failed", notice=f"终端已退出，退出码 {msg['code']}", pid=None, rss=None)
                         sup = self.supervisors.pop(tid, None)
                         if sup:
@@ -613,13 +639,21 @@ class Broker:
                     self.blocked.remove(tid)
                     if tid in self.tasks:
                         self.queue.put_nowait(tid)
+            for t in self.tasks.values():
+                if t["state"]=="failed" and t.get("retry") and self.prefs["night"] and not t.get("permission"):
+                    n = t.get("attempts",0)
+                    if n<self.prefs["retries"] and t.setdefault("retryAt",time.time()+min(120,3*2**min(6,n)))<=time.time():
+                        t.pop("retryAt")
+                        t.update(attempts=n+1,expected=self.studio.sessions[t["sid"]].copy(),retry=False,state="queued")
+                        self.queue.put_nowait(t["id"])
+                t["cost"] = round((t.get("inputTokens",0)*self.prefs["perInput"]+t.get("outputTokens",0)*self.prefs["perOutput"])/1e6,4)
             rows = list(self.tasks.values())
             raw = json.dumps(dict(type="tasks", tasks=rows, memory=m, warning=self.studio.warning,
-                                  today=self.studio.handoffs()),
+                                  today=self.studio.handoffs(),night=self.prefs["night"],pausedQueue=self.prefs["paused"]),
                              ensure_ascii=False)
             if rows or self.clients:
                 self.last_active = time.monotonic()
-            elif time.monotonic() - self.last_active > 90:
+            elif time.monotonic() - self.last_active > (240 if self.services else 90):
                 self.done.set()
             for ws in list(self.clients):
                 if not ws.closed and raw != prev.get(ws):
@@ -642,8 +676,11 @@ class Broker:
                     self.blocked.add(tid)
                     task.update(notice="等待前置任务完成，关闭或失败不会放行")
                     continue
-                while pressure(memory()) and self.tasks.get(tid) is task:
-                    task.update(state="queued", notice="可用内存偏低，等待释放后启动")
+                while self.tasks.get(tid) is task:
+                    reason = night.hold(self.prefs,memory(),task["cwd"]) or night.hold(self.prefs,{},self.home)
+                    if not reason:
+                        break
+                    task.update(state="queued", notice=reason)
                     await asyncio.sleep(1)
                 if self.tasks.get(tid) is not task:
                     continue
@@ -677,6 +714,11 @@ class Broker:
                             raise ValueError("原会话已被占用，或原目录已不存在")
                     sup = DesktopSupervisor(cwd=cwd, seam_home=self.home, initial_engine=engine,
                                             binaries=self.binaries, initial_pinned_goal=task["goal"])
+                    if plan.get("profile"):
+                        sup.creds = load_credentials(night.profile_path(self.home,plan["profile"]),inherit=False)
+                        if not sup.creds.connection(engine)[1]:
+                            await sup.close()
+                            raise ValueError("当前 API 档案没有此引擎的密钥，请核对配置")
                     self.supervisors[tid] = sup
                     await sup.start(task, self.send, task.get("sid"))
                     if self.tasks.get(tid) is not task:
@@ -692,7 +734,7 @@ class Broker:
                     await sup.close()
                 if tid in self.tasks:
                     self.tasks[tid].update(state="failed", notice=redact_text(str(e))[:220],
-                                           retry=bool(task.get("expected")))
+                                           retry=bool(task.get("expected")) and not isinstance(e,ValueError))
             finally:
                 self.queue.task_done()
 
@@ -824,6 +866,28 @@ class Broker:
 
     async def dispatch(self, ws, msg):
         op = msg["type"]
+        if op in ("report","policy"):
+            if op=="policy":
+                self.prefs=night.options(msg["options"])
+                self.studio.options.update(self.prefs)
+                self.studio.save()
+            await ws.send_json(night.report(self.studio,self.tasks))
+            return
+        if op == "probe":
+            from aiohttp import ClientSession, ClientTimeout, ClientError
+            profile=msg.get("profile","")
+            creds=load_credentials(night.profile_path(self.home,profile),inherit=not profile)
+            url, key=creds.connection(msg["engine"])
+            if not key:
+                raise ValueError("请先保存密钥")
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=8)) as c:
+                    async with c.head(connection_url(url),allow_redirects=False) as resp:
+                        result=f"接口可达 · HTTP {resp.status} · 仅测连通性，未发送密钥"
+            except (ClientError,TimeoutError):
+                result="无法连接，请检查网络、地址和证书"
+            await ws.send_json(dict(type="probe",message=result))
+            return
         if op == "shortcuts":
             self.studio.options["shortcuts"] = {k:v for k,v in msg["values"].items() if isinstance(v,str)}
             self.studio.save()
@@ -852,9 +916,11 @@ class Broker:
             await self.recovery(ws, set(msg["sids"]) if op == "restore" else ())
             return
         if op in ("connections", "save_connection"):
+            profile = msg.get("profile","")
+            path = night.profile_path(self.home,profile)
             if op == "save_connection":
-                await asyncio.to_thread(save_connection, self.home, msg)
-            await ws.send_json(dict(type="connections", rows=connections(self.home),
+                await asyncio.to_thread(save_connection, path, msg,not profile)
+            await ws.send_json(dict(type="connections", rows=connections(path,not profile),
                                     saved=msg["engine"] if op == "save_connection" else ""))
             return
         if op == "new":
@@ -865,7 +931,10 @@ class Broker:
             after = list(dict.fromkeys(msg.get("after",[])))
             if mode not in ("shared","worktree","isolated") or any(i not in self.tasks for i in after):
                 raise ValueError("请重新核对前置任务和工作模式")
-            plan = dict(mode=mode,after=after)
+            profile=msg.get("profile","").strip()
+            if profile and not load_credentials(night.profile_path(self.home,profile),inherit=False).connection(msg["engine"])[1]:
+                raise ValueError("所选档案尚未配置该引擎")
+            plan = dict(mode=mode,after=after,profile=profile)
             if not msg.get("sid") and mode!="shared":
                 plan.update(await asyncio.to_thread(projects.project,msg["cwd"]))
             msg = dict(msg,plan=plan)

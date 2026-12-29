@@ -31,7 +31,7 @@ function Editor(p:{row:Connection;save:(fields:Record<string,unknown>)=>void}) {
   </View>;
 }
 
-export function Connections(p:{rows:Connection[];saved:string;back:()=>void;save:(fields:Record<string,unknown>)=>void}) {
+export function Connections(p:{probe:(engine:string)=>void;rows:Connection[];saved:string;back:()=>void;save:(fields:Record<string,unknown>)=>void}) {
   const engine=signal("codex");
   return <Scroll class="flex-1">
     <View class="items-center px-5 py-4">
@@ -56,6 +56,7 @@ export function Connections(p:{rows:Connection[];saved:string;back:()=>void;save
         <Each of={p.rows.filter(r=>r.engine===engine())} key={r=>r.engine}>{row=>
           <Editor row={row()} save={p.save}/>}
         </Each>
+        <Button label="测试已保存地址的连通性" run={()=>p.probe(engine())}/>
         <If when={p.saved===engine()}><Text class={caption}>{names[engine()]+" 的设置已保存"}</Text></If>
         <If when={!p.rows.length}><Text class={caption}>正在读取配置…</Text></If>
       </View>

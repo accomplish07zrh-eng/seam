@@ -7,7 +7,7 @@ dist/
 build/
 host-rs/target/
 host-node/node_modules/
-desktop/.nsh/
+.nsh/
 *.log
 .env
 .env.*

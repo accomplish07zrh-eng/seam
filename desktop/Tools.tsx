@@ -10,7 +10,7 @@ export const keys:Record<string,string>={
   ...Object.fromEntries(Array.from({length:9},(_,i)=>["slot"+i,"alt+"+(i+1)]))
 };
 export const commands:Record<string,string>={
-  new:"新建终端",studio:"并行总览",find:"搜索终端和交接记录",recent:"上一个任务",focus:"切换专注模式",
+  night:"夜间值守与工作摘要",new:"新建终端",studio:"并行总览",find:"搜索终端和交接记录",recent:"上一个任务",focus:"切换专注模式",
   editor:"在 VS Code 打开",cursor:"在 Cursor 打开",git:"查看 Git 变更",help:"下一个待处理任务",
   recovery:"恢复工作区",settings:"API 设置",keys:"自定义快捷键",sidebar:"显示或隐藏侧栏",
   left:"聚焦左侧终端",right:"聚焦右侧终端",palette:"命令面板",

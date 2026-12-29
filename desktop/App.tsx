@@ -1,3 +1,4 @@
+import { Night, type Report } from "./Night";
 import { Palette, Shortcuts, Finder, commands, keys, type Hit } from "./Tools";
 import { Backdrop, Button, Badge, Choice, glass, Mark, Nav, SidebarHandle, spring } from "./Flow";
 import { Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, untracked, View } from "nsh";
@@ -13,6 +14,7 @@ import { Connections, type Connection } from "./Connections";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
+  loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
   plan?:{mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
@@ -21,7 +23,7 @@ type Task = Settings & {
 };
 type History = { session_id: string; engine: string; title: string; cwd: string; updated_at: string;status?:string;
                  latest_part_index: number; active_elsewhere: boolean };
-type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find";
+type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
   ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
@@ -87,6 +89,7 @@ function App() {
   const setup=signal(draftOf(defaults()));
   let receivedDefaults=false;
   const record=signal(""), recordTitle=signal(""), search=signal("");
+  const profile=signal(""),profileDraft=signal(""),report=signal<Report|null>(null),probe=signal(""),night=signal(false),queuePaused=signal(false);
   const batch=signal("1"), mode=signal("shared"), serial=signal(false), after=signal<string[]>([]);
   const current=computed(()=>tasks().find(t=>t.id===primary()));
   const visible=computed(()=>page()==="terminal"?[primary(),secondary()].filter(Boolean):[]);
@@ -96,7 +99,7 @@ function App() {
   });
   const filtered=computed(()=>ordered().filter(t=>(title(t)+t.engine+t.cwd).toLowerCase().includes(filter().toLowerCase())
     && (!group() || groups()[t.id]===group())));
-  const needsHelp=(t:Task)=>!!t.attention || !!t.conflicts?.length || !!t.gitError || ["waiting","error","failed"].includes(t.state);
+  const needsHelp=(t:Task)=>!!t.loop || !!t.attention || !!t.conflicts?.length || !!t.gitError || ["waiting","error","failed"].includes(t.state);
   const summary=computed(()=>ordered().map(t=>({...t,title:title(t),warning:needsHelp(t)})));
   const screens=new Map<string,TerminalRef>(), sizes=new Map<string,{cols:number;rows:number}>();
   const connected=new Set<string>();
@@ -165,10 +168,11 @@ function App() {
     focus.set(false);
     if(next==="settings"){
       if(page()!=="settings") previous=page();
-      savedEngine.set("");send("connections");
+      savedEngine.set("");profileDraft.set(profile());probe.set("");send("connections",{profile:profile()});
     }
     confirm.set(""); error.set(""); page.set(next);
     if(next==="studio" && !first && !restoreView && tasks().length) saveLayout({terminal:false});
+    if(next==="night" || next==="new" || next==="settings")send("report");
     if(next==="history") send("history");
   }
   function message(raw:string) {
@@ -185,6 +189,7 @@ function App() {
       const ids=new Set(m.tasks.map((t:Task)=>t.id));
       for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
       for(const t of m.tasks) if(!outputs.has(t.id)) outputs.set(t.id,signal(""));
+      night.set(!!m.night);queuePaused.set(!!m.pausedQueue);
       tasks.set(m.tasks); memory.set(m.memory);warning.set(m.warning||"");today.set(m.today||0);
       if (first || restoreView) {
         const s=restoreView||initial;
@@ -211,6 +216,8 @@ function App() {
           page.set(s.terminal && primary()?"terminal":"studio");restoreView=undefined;
         }
       }
+    } else if (m.type==="report"){report.set(m);
+    } else if (m.type==="probe"){probe.set(m.message);
     } else if (m.type==="matches") {
       if(m.reset) hits.set([]);else hits.update(a=>[...a,...m.lines.map((line:string)=>({id:m.id,line}))]);
     } else if (m.type==="connections") {
@@ -241,7 +248,7 @@ function App() {
     }
     ws=new WebSocket("ws://127.0.0.1:"+env.SEAM_DESKTOP_PORT+"/desktop");
     ws.onopen=()=>{send("hello",{key:env.SEAM_DESKTOP_KEY}); online.set(true); error.set(""); subscribe();
-      if(page()==="settings") send("connections");
+      send("report");if(page()==="settings") send("connections",{profile:profile()});
     };
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
@@ -420,6 +427,11 @@ function App() {
           </View>
 
           <Input accessibilityLabel="工作目录" placeholder="工作目录" class={input} value={cwd()} onChange={e=>cwd.set(e.value)}/>
+          <If when={report()?.profiles?.length || profile()}>
+            <View class="flex-row gap-2 flex-wrap items-center"><Text class={sub}>API 档案</Text>
+              <Each of={["",...(report()?.profiles||[])]}>{n=><Button label={n()||"默认"} hot={profile()===n()} run={()=>profile.set(n())}/>}</Each>
+            </View>
+          </If>
           <Input accessibilityLabel="任务名称" class={input} placeholder="任务名称（可选）" value={name()} onChange={e=>name.set(e.value)}/>
           <View class="flex-row gap-2 flex-wrap">
             <Each of={[["shared","共享目录"],["worktree","独立工作树"],["isolated","独立环境"]]}>{m=>
@@ -448,7 +460,7 @@ function App() {
               const settings=engines.slice(0,3).some(e=>e[0]===engine())?parseDraft(setup()):{};
               if(typeof settings==="string"){error.set(settings);return;}
               if(!receivedDefaults && "limit" in settings){error.set("请先关闭旧版窗口，待旧后台退出后重新打开");return;}
-              send("new",{engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,count:n,mode:mode(),serial:serial(),after:after()});
+              send("new",{engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,count:n,profile:engines.slice(0,3).some(e=>e[0]===engine())?profile():"",mode:mode(),serial:serial(),after:after()});
             }}/>
             <Button label="恢复历史任务" run={()=>go("history")}/>
             <View class="flex-1"/>
@@ -570,11 +582,22 @@ function App() {
           back={()=>go("studio")} show={n=>{group.set(n);filter.set("");go("studio");}}/>
       </If>
       <If when={page()==="settings"}>
-        <Connections rows={connections()} saved={savedEngine()} save={fields=>{
+        <View class="flex-1">
+          <View class="flex-row items-center gap-2 px-5">
+            <Text class={sub}>{"档案   "+(profile()||"默认")}</Text>
+            <Input class={input+" flex-1"} placeholder="输入档案名，留空回到默认" value={profileDraft()} onChange={e=>profileDraft.set(e.value)}/>
+            <Button label="打开或新建" run={()=>{
+              profile.set(profileDraft().trim());connections.set([]);probe.set("");send("connections",{profile:profile()});
+            }}/>
+          </View>
+          <Text class={sub+" px-5"}>{probe()}</Text>
+        <Connections probe={engine=>{probe.set("正在测试…");send("probe",{profile:profile(),engine});}} rows={connections()} saved={savedEngine()} save={fields=>{
           if(!online()){error.set("请等待后台重新连接");return;}
-          error.set("");savedEngine.set("");send("save_connection",fields);
+          error.set("");savedEngine.set("");send("save_connection",{...fields,profile:profile()});
         }} back={()=>go((previous==="terminal" || previous==="record") && !current()?"studio":previous)}/>
+        </View>
       </If>
+      <If when={page()==="night" && report()}><Night report={report()!} rows={summary()} open={openTask} back={back} save={options=>send("policy",{options})}/></If>
       <If when={page()==="new"}><NewTask/></If>
       <If when={page()==="terminal"}>
         <Each of={visible()} key={id=>id}>{id=><TerminalPane id={id()}/>}</Each>
@@ -653,6 +676,7 @@ function App() {
       <View role="button" onPress={()=>palette.set(true)}><Text class={sub}>命令  ⌘</Text></View>
       <If when={page()==="terminal"}><View role="button" onPress={()=>pick("focus")}><Text class={sub}>{focus()?"退出专注":"专注"}</Text></View></If>
       <View class="flex-1"/>
+      <View role="button" onPress={()=>go("night")}><Text class={sub}>{(queuePaused()?"排队已暂停   ":"")+(night()?"● 夜间值守":"值守与摘要")}</Text></View>
       <If when={memory().ram>0}><Text class={sub}>{"物理内存 "+memory().ram+"%       提交量 "+memory().commit+"%"}</Text></If>
     </View>
   </View>;

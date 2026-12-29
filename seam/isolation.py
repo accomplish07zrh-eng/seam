@@ -181,7 +181,7 @@ def secrets_path(seam_home: Path | None = None) -> Path:
     return (seam_home or default_seam_home()) / "secrets.json"
 
 
-def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
+def load_credentials(seam_home: Path | None = None, *, inherit=True) -> SeamCredentials:
     p = secrets_path(seam_home)
     try:
         raw = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
@@ -189,16 +189,17 @@ def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
             raise ValueError
     except (OSError, ValueError):
         raise ValueError("无法读取 Seam 密钥配置，请检查 secrets.json") from None
-    base = str(raw.get("upstream_url") or os.environ.get("SEAM_UPSTREAM_URL") or DEFAULT_UPSTREAM_URL).rstrip("/")
+    env = os.environ if inherit else {}
+    base = str(raw.get("upstream_url") or env.get("SEAM_UPSTREAM_URL") or DEFAULT_UPSTREAM_URL).rstrip("/")
     # Empty explicit slots remain cleared, even if an environment variable exists.
     def key(name: str) -> str:
         from .vault import reveal
-        return str(reveal(raw.get(name, os.environ.get("SEAM_" + name.upper()))) or "")
+        return str(reveal(raw.get(name, os.environ.get("SEAM_" + name.upper()) if inherit else "")) or "")
 
     return SeamCredentials(
         upstream_url=base,
         api_key=key("api_key"),
-        claude_upstream_url=str(raw.get("claude_upstream_url") or os.environ.get("SEAM_CLAUDE_UPSTREAM_URL")
+        claude_upstream_url=str(raw.get("claude_upstream_url") or env.get("SEAM_CLAUDE_UPSTREAM_URL")
                                 or DEFAULT_UPSTREAM_URL).rstrip("/"),
         claude_api_key=key("claude_api_key"),
         codex_model=str(raw.get("codex_model") or DEFAULT_CODEX_MODEL),
@@ -206,7 +207,7 @@ def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
         claude_model=str(raw.get("claude_model") or DEFAULT_CLAUDE_MODEL),
         claude_effort=str(raw.get("claude_effort") or DEFAULT_CLAUDE_EFFORT),
         claude_small_model=str(raw.get("claude_small_model") or DEFAULT_CLAUDE_SMALL_MODEL),
-        gemini_upstream_url=str(raw.get("gemini_upstream_url") or os.environ.get("SEAM_GEMINI_UPSTREAM_URL")
+        gemini_upstream_url=str(raw.get("gemini_upstream_url") or env.get("SEAM_GEMINI_UPSTREAM_URL")
                                 or (base if key("gemini_api_key") else DEFAULT_UPSTREAM_URL)).rstrip("/"),
         gemini_api_key=key("gemini_api_key"),
         gemini_model=str(raw.get("gemini_model") or DEFAULT_GEMINI_MODEL),

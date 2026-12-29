@@ -24,7 +24,7 @@ function preview(slot) {
       slot.lastPreview = text;
       send(slot.id, "preview", { text });
     }
-  }, 150);
+  }, slot.slow?650:150);
 }
 const send = (id, type, fields = {}) => process.stdout.write(JSON.stringify({ id, type, ...fields }) + "\n");
 
@@ -43,10 +43,17 @@ function activity(slot, term) {
     const bottom = lines.reverse().join(" ");
     const permission = /would you like to (?:run|allow|proceed)|do you (?:want to proceed|trust the files)|allow (?:this|once)|需要授权|是否允许|是否信任/i.test(bottom)
       && /yes|no,|esc(?:ape)?|enter to|allow once|允许一次|确认|拒绝/i.test(bottom);
-    if (permission !== term.permission || Date.now() - term.lastReport > 15000) {
+    const failure = lines.find(l=>/error:|failed:|exception:|测试失败|错误[:：]/i.test(l));
+    if (failure && bottom!==term.bottom && failure===term.failure) term.repeats++;
+    else if (failure!==term.failure) term.repeats=0;
+    term.bottom=bottom;
+    term.failure=failure;
+    const loop = term.repeats>=5;
+    if (loop!==term.loop || permission !== term.permission || Date.now() - term.lastReport > 15000) {
       term.lastReport = Date.now();
       term.permission = permission;
-      send(slot.id, "activity", { permission });
+      term.loop=loop;
+      send(slot.id, "activity", { permission, loop });
     }
   }, 1200);
 }
@@ -152,6 +159,7 @@ function spawn(slot, cmd) {
 function handle(cmd) {
   if (cmd.type === "watch") {
     const next = new Set(cmd.ids);
+    for(const slot of sessions.values())slot.slow=cmd.slow;
     for (const id of watched) {
       if (!next.has(id) && sessions.has(id)) sessions.get(id).lastPreview = undefined;
     }
