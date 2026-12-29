@@ -68,6 +68,8 @@ class NativeJsonlSummary:
     recent_commands: list[dict[str, Any]]
     touched_files: list[str]
     entries: list[dict[str, str]]
+    assistant_replies: int = 0
+    tool_calls: int = 0
 
 
 def build_dlp_guard_instructions() -> str:
@@ -790,11 +792,15 @@ def parse_native_jsonl_summary(
         all_entries.append({"role": "user", "text": txt})
 
     def _append_assistant(txt: str) -> None:
-        nonlocal last_assistant_text
+        nonlocal last_assistant_text, last_user_norm
         if txt.strip():
+            last_user_norm = ""
             last_assistant_text = txt.strip()
             all_entries.append({"role": "assistant", "text": txt.strip()})
 
+    # Codex can report the same reply through both event_msg and response_item.
+    # Prefer canonical response items, with events as fallback for older logs.
+    canonical_replies = 0
     for line in raw_lines:
         s = line.strip()
         if not s:
@@ -890,6 +896,7 @@ def parse_native_jsonl_summary(
                         if role == "user":
                             _append_user(txt)
                         else:
+                            canonical_replies += 1
                             _append_assistant(txt)
                 elif ptype in ("function_call", "custom_tool_call", "local_shell_call"):
                     tname = str(payload.get("name") or ptype)
@@ -925,6 +932,8 @@ def parse_native_jsonl_summary(
         recent_commands=recent_commands[-12:],
         touched_files=touched_files[-24:],
         entries=tail_entries,
+        assistant_replies=canonical_replies or sum(e["role"] == "assistant" for e in all_entries),
+        tool_calls=sum(e["role"] == "tool" for e in all_entries),
     )
 
 

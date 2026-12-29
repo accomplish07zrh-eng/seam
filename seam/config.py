@@ -233,7 +233,8 @@ def discover_gemini_binary(seam_home: Path | None = None) -> BinaryInfo:
         key = (exe + "|" + "|".join(prefix)).lower()
         if key not in seen and Path(exe).is_file():
             seen.add(key)
-            candidates.append((exe, prefix, source))
+            # A portable build can find .\node.exe. ConPTY launches in the project directory.
+            candidates.append((str(Path(exe).resolve()), prefix, source))
 
     # 1. Isolated seam-managed Gemini CLI runtime (direct `node bundle/gemini.js`, zero .cmd wrapper quirks)
     isolated_js = home / "runtime" / "gemini" / "node_modules" / "@google" / "gemini-cli" / "bundle" / "gemini.js"

@@ -1,0 +1,148 @@
+// One private pipe to the Python service, one real PTY per task. No HUD in the byte stream.
+import readline from "node:readline";
+import pty from "@lydell/node-pty";
+import headless from "@xterm/headless";
+import serialize from "@xterm/addon-serialize";
+
+const sessions = new Map();
+const send = (id, type, fields = {}) => process.stdout.write(JSON.stringify({ id, type, ...fields }) + "\n");
+
+function dispose(term) {
+  if (!term || term.closed) return;
+  term.closed = true;
+  try { term.proc.kill(); } catch {}
+  term.screen.dispose();
+}
+
+function destroy(slot) {
+  dispose(slot.pending);
+  dispose(slot.live);
+  sessions.delete(slot.id);
+}
+
+function snapshot(slot) {
+  const term = slot.live;
+  if (!slot.attached || !term) return;
+  // Queue behind outstanding parser writes so the next delta cannot be duplicated.
+  const version = slot.version = (slot.version || 0) + 1;
+  term.screen.write("", () => {
+    if (slot.live !== term || term.closed || !slot.attached || version !== slot.version) return;
+    const data = term.serializer.serialize({ scrollback: 1500 });
+    send(slot.id, "snapshot", { data: slot.past + data, part: term.part });
+    slot.ready = true;
+  });
+}
+
+function activate(slot, next) {
+  if (slot.pending !== next || next.closed) return;
+  const old = slot.live;
+  if (old) {
+    const buffer = old.screen.buffer.active;
+    const lines = [];
+    for (let i = Math.max(0, buffer.length - 1200); i < buffer.length; ++i)
+      lines.push(buffer.getLine(i)?.translateToString(true) ?? "");
+    const tail = lines.join("\r\n").trimEnd();
+    // Display-only scrollback. Never write these bytes to the new process.
+    slot.past = (slot.past + tail + "\r\n\x1b[90m────  ◇  " + next.divider +
+      "  ────\x1b[0m\r\n").split("\r\n").slice(-1800).join("\r\n");
+    dispose(old);
+  }
+  slot.live = next;
+  slot.pending = null;
+  slot.ready = false;
+  send(slot.id, "started", { part: next.part, pid: next.proc.pid });
+  snapshot(slot);
+}
+
+function spawn(slot, cmd) {
+  if (slot.pending) throw Error("Terminal already starting");
+  const { cols, rows } = slot;
+  const proc = pty.spawn(cmd.program, cmd.args, {
+    cols, rows, cwd: cmd.cwd, env: cmd.env, name: "xterm-256color", useConpty: true
+  });
+  const screen = new headless.Terminal({ cols, rows, scrollback: 2500, allowProposedApi: true });
+  const serializer = new serialize.SerializeAddon();
+  screen.loadAddon(serializer);
+  const t = { proc, screen, serializer, part: cmd.part_index, divider: cmd.divider_label };
+  slot.pending = t;
+  // The headless emulator answers queries also while all windows are closed.
+  screen.onData(data => { if (!t.closed) proc.write(data); });
+  proc.onData(data => {
+    if (t.closed) return;
+    screen.write(data, () => {
+      if (slot.pending === t) {
+        if (!t.timer) t.timer = setTimeout(() => activate(slot, t), 120);
+      } else if (!t.closed && slot.live === t && slot.attached && slot.ready) {
+        send(slot.id, "data", { data });
+      }
+    });
+  });
+  if (!slot.live) activate(slot, t);
+  else setTimeout(() => {
+    if (slot.pending !== t || t.timer) return;
+    slot.pending = null;
+    dispose(t);
+    send(slot.id, "error", { message: "新终端在 30 秒内没有输出，已保留旧画面" });
+  }, 30000).unref();
+  proc.onExit(({ exitCode }) => {
+    if (t.closed) return;
+    if (slot.pending === t) {
+      slot.pending = null;
+      dispose(t);
+      send(slot.id, "error", { message: "新终端启动失败，旧画面已保留" });
+    } else if (slot.live === t && !slot.pending) {
+      destroy(slot);
+      send(slot.id, "exit", { code: exitCode });
+    }
+  });
+}
+
+function handle(cmd) {
+  const id = cmd.id;
+  let slot = sessions.get(id);
+  if (!slot && cmd.type === "spawn_pty") {
+    slot = { id, cols: cmd.cols || 100, rows: cmd.rows || 30, past: "", attached: cmd.attached || false };
+    sessions.set(id, slot);
+  }
+  if (!slot) return;
+  const t = slot.live;
+  switch (cmd.type) {
+    case "spawn_pty": spawn(slot, cmd); break;
+    case "attach":
+      slot.attached = true;
+      slot.ready = false;
+      snapshot(slot);
+      break;
+    case "detach": slot.attached = slot.ready = false; break;
+    case "resize":
+      if (slot.cols === cmd.cols && slot.rows === cmd.rows) break;
+      slot.cols = cmd.cols;
+      slot.rows = cmd.rows;
+      for (const term of [t, slot.pending]) {
+        if (!term || term.closed) continue;
+        term.screen.resize(slot.cols, slot.rows);
+        term.proc.resize(slot.cols, slot.rows);
+      }
+      break;
+    case "send_pty_input":
+      if (t && !slot.pending) t.proc.write(cmd.text);
+      break;
+    case "submit_pty_prompt":
+      if (!t || slot.pending) break;
+      t.proc.write("\x1b[200~" + cmd.text.replace(/[\r\n]+/g, " ") + "\x1b[201~");
+      setTimeout(() => { if (!t.closed && slot.live === t) t.proc.write("\r"); }, 350);
+      break;
+    case "stop": destroy(slot); break;
+  }
+}
+
+const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+input.on("line", line => {
+  let cmd;
+  try { cmd = JSON.parse(line); handle(cmd); }
+  catch (e) { send(cmd?.id, "error", { message: e.message }); }
+});
+input.on("close", () => {
+  for (const slot of sessions.values()) destroy(slot);
+  process.exit(0);
+});

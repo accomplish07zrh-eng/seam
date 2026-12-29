@@ -112,6 +112,7 @@ class WorkspaceSupervisor:
         dlp_guard: bool = True,
         initial_goal_enabled: bool = False,
         initial_pinned_goal: str = "",
+        binaries: tuple[Any, Any, Any] | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.seam_home = (seam_home or default_seam_home()).resolve()
@@ -140,9 +141,9 @@ class WorkspaceSupervisor:
             self.max_auto_rollovers = -1 if raw_pref < 0 else raw_pref
 
         self.creds: SeamCredentials = load_credentials(self.seam_home)
-        self.codex_bin = discover_codex_binary()
-        self.claude_bin = discover_claude_binary()
-        self.gemini_bin = discover_gemini_binary(self.seam_home)
+        self.codex_bin, self.claude_bin, self.gemini_bin = binaries or (
+            discover_codex_binary(), discover_claude_binary(), discover_gemini_binary(self.seam_home)
+        )
 
         self.proxy: SeamLoopbackProxy | None = None
         self.store: SessionStore | None = None
@@ -281,6 +282,9 @@ class WorkspaceSupervisor:
             encoding="utf-8",
         )
 
+    def _auto_ready(self) -> bool:
+        return True
+
     def _has_auto_budget(self) -> bool:
         """Return True when auto-rollover budget remains (`< 0` means unlimited `∞`)."""
         return self.max_auto_rollovers < 0 or self.auto_used < self.max_auto_rollovers
@@ -311,15 +315,7 @@ class WorkspaceSupervisor:
                 "未找到分屏宿主（请确保 D:\\seam\\host-node 已安装依赖，或已编译 seam-host.exe）。"
             )
 
-        self.proxy = SeamLoopbackProxy(
-            self.creds,
-            dlp_guard=self.dlp_guard,
-            on_telemetry=self._on_proxy_telemetry,
-            on_upstream_error=self._on_proxy_error,
-            on_redact=self._on_proxy_redact,
-            on_model_observed=self._on_model_observed,
-        )
-        await self.proxy.start()
+        await self._start_proxy()
 
         self._ipc_server = await asyncio.start_server(self._handle_ipc_client, "127.0.0.1", 0)
         ipc_port = int(self._ipc_server.sockets[0].getsockname()[1])
@@ -336,6 +332,17 @@ class WorkspaceSupervisor:
         exit_code = await loop.run_in_executor(None, self._host_proc.wait)
         await self.close()
         return int(exit_code or 0)
+
+    async def _start_proxy(self) -> None:
+        self.proxy = SeamLoopbackProxy(
+            self.creds,
+            dlp_guard=self.dlp_guard,
+            on_telemetry=self._on_proxy_telemetry,
+            on_upstream_error=self._on_proxy_error,
+            on_redact=self._on_proxy_redact,
+            on_model_observed=self._on_model_observed,
+        )
+        await self.proxy.start()
 
     async def close(self) -> None:
         if self._hud_task and not self._hud_task.done():
@@ -751,7 +758,7 @@ class WorkspaceSupervisor:
                             else:
                                 self.notice = f"已达连续续接上限({self._auto_max_label()})，请点 [立即换段]"
 
-                    elif self.auto_enabled and not self._part_confirmed_complete:
+                    elif self.auto_enabled and not self._part_confirmed_complete and self._auto_ready():
                         # 1. Emergency no-extra-call ceiling (97 calls / 243K): wait for in_flight == 0 first, NEVER abort mid-stream!
                         if hit_no_extra and not self._hard_stop_triggered:
                             reason = (
@@ -1597,6 +1604,11 @@ class WorkspaceSupervisor:
                         if not tid_cand.startswith("pending_"):
                             resume_native_tid = tid_cand
                         self.part_user_turns = int(latest.get("user_turns") or 0)
+                        self._part_auto_user_turns = int(latest.get("auto_user_turns") or 0)
+                        if resume_native_tid:
+                            for key in ("api_calls", "last_input_tokens", "last_cached_tokens", "total_input_tokens",
+                                        "total_cached_tokens", "total_output_tokens"):
+                                setattr(self.proxy.telemetry, key, int(latest.get(key) or 0))
                     else:
                         self.part_index = latest_idx + 1
                         pkt = self.store.load_handoff_for_part(latest_idx) or self._last_handoff
@@ -1914,6 +1926,7 @@ class WorkspaceSupervisor:
                 "thread_id": self.native_thread_id or f"pending_p{self.part_index}",
                 "engine": self.engine,
                 "user_turns": self.part_user_turns,
+                "auto_user_turns": self._part_auto_user_turns,
                 "api_calls": t.api_calls,
                 "last_input_tokens": t.last_input_tokens,
                 "last_cached_tokens": t.last_cached_tokens,

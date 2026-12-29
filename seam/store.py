@@ -24,7 +24,7 @@ def _utc_now() -> str:
 def _new_session_id(engine: EngineName) -> str:
     prefix = {"codex": "cx", "claude": "cc", "gemini": "gm"}.get(engine, "cx")
     stamp = datetime.now().strftime("%m%d_%H%M")
-    return f"{prefix}_{stamp}_{secrets.token_hex(2)}"
+    return f"{prefix}_{stamp}_{secrets.token_hex(6)}"
 
 
 def _is_pid_alive(pid: int) -> bool:

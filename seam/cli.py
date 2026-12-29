@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--soft-calls", type=int, default=None, help="Soft rollover call threshold (default: saved pref or 85)")
     p.add_argument("--soft-tokens", type=int, default=None, help="Soft rollover input token threshold (default: 215000)")
-    p.add_argument("command", nargs="?", default=None, help="Subcommand: codex | claude | gemini | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
+    p.add_argument("command", nargs="?", default=None, help="Subcommand: desktop | codex | claude | gemini | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
     p.add_argument("args", nargs=argparse.REMAINDER, help="Subcommand arguments")
     return p
 
@@ -182,6 +182,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     seam_home = (ns.seam_home or default_seam_home()).expanduser().resolve()
     cmd = (ns.command or "").lower()
     sub_args: list[str] = list(ns.args or [])
+    if cmd == "desktop":
+        from .desktop import launch
+        return launch(seam_home, ns.cwd.resolve(), sub_args)
 
     # Allow `--max-auto` / `--max-auto-rollovers` / `--goal` / `--cwd` / `--soft-calls` / `--soft-tokens`
     # AFTER `codex` / `claude` / `gemini` subcommands as well!

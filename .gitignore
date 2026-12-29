@@ -7,6 +7,7 @@ dist/
 build/
 host-rs/target/
 host-node/node_modules/
+desktop/.nsh/
 *.log
 .env
 .env.*
@@ -15,3 +16,4 @@ secrets.json
 *token*.json
 *.pem
 *.key
+desktop/target/

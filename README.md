@@ -1,5 +1,12 @@
 # seam
 
+## Seam Desktop • Windows x64 预览版 0.2.0
+
+在仓库中运行 `seam desktop` 打开 NSH 工作室，原有 `seam` 命令仍使用字符界面。
+支持三引擎原生终端、双分屏、批量启动、后台运行和历史恢复。新建并行任务没有固定路数上限。
+[构建与使用说明](desktop/README.md)
+
+
 **Tri-engine (`Codex` + `Claude Code` + `Gemini CLI`) 100% isolated native split-pane terminal, live loopback DLP proxy, zero-flash automatic multi-Part rollover, and external AI subagent platform (MCP + ACP).**
 
 ## Highlights (v0.1.5)
