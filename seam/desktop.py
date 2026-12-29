@@ -24,7 +24,7 @@ from .isolation import (
 from .redact import redact_text
 from .store import list_all_sessions, list_trashed, move_session
 from .providers import connection_url, settings as provider_settings, check_provider
-from . import batches, projects, night, workflow
+from . import batches, projects, night, workflow, budget
 from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay
 from .workspace_host import WorkspaceSupervisor
@@ -150,6 +150,21 @@ class DesktopSupervisor(WorkspaceSupervisor):
     _sealed_lane = ""
     _usage_part = None
     close_during_tools = True
+    meter = None
+    review_cap = 0
+    review_calls = 0
+
+    def reserve_request(self):
+        if self.review_cap and self.review_calls >= self.review_cap:
+            self.task["reviewExhausted"] = True
+            return "审查终端请求已达上限"
+        if self.meter and (reason := self.meter.reserve()):
+            self.task["budgetStop"] = reason
+            return reason
+        if self.review_cap:
+            self.review_calls += 1
+        return ""
+
 
     async def _rollover_native_part(self, *, reason, is_auto, **options):
         if not self.proxy or self._rolling_lock.locked():
@@ -280,6 +295,10 @@ class DesktopSupervisor(WorkspaceSupervisor):
             self.initial_goal_enabled = self.goal_enabled
             self.initial_pinned_goal = self.pinned_goal
         await self._start_proxy()
+        if self.meter or self.review_cap:
+            self.proxy.reserve_request = self.reserve_request
+            if self.meter:
+                self.proxy.record_tokens = self.meter.record
         await self._launch_engine_workspace(self.engine, resume_session_id=resume)
         if self.store is None or not task.get("sid") or self._host_missing:
             raise ValueError(self.notice or "启动失败")
@@ -338,6 +357,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
 
     def _auto_ready(self):
         t = self.proxy.telemetry
+        if self.meter and self.meter.blocked():
+            return False
         if self.task.get("checkState") in ("checking", "requested", "passed"):
             return False
         if self.task.get("loop") or self.handoff_blocked or t.last_status_code >= 400 or self.task.get("permission") or self.task["state"] == "failed":
@@ -496,6 +517,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 stage, notice = "checking", self.task["checkNote"]
             elif check in ("blocked", "repair") and stage in ("waiting", "idle") and not self.task.get("permission"):
                 stage, notice, attention = "waiting", self.task["checkNote"], check == "blocked"
+        if self.task.get("budgetStop") and not t.in_flight and stage not in ("checking", "completed"):
+            stage, notice, attention = "waiting", self.task["budgetStop"], True
         if self.task["state"] not in ("starting", "failed", "queued"):
             self.task["state"] = stage
         if self._usage_part != self.part_index:
@@ -643,6 +666,8 @@ class Broker:
 
     def waiting_reason(self, task, mem):
         plan = task["plan"]
+        if task.get("_meter") and task["_meter"].blocked():
+            return "预算已满，等待追加"
         if task.get("inheritError"):
             return task["inheritError"]
         if plan.get("batch") in self.paused_batches:
@@ -908,7 +933,7 @@ class Broker:
                 if self.studio.warning or self.studio.readonly:
                     raise ValueError("无法保存用量，未发送审查请求")
                 task["checkNote"] = "本地通过，正在独立审查 · " + judge
-                passed, report = await workflow.review(creds, judge, reveal(plan["brief"]), patch, output)
+                passed, report = await workflow.review(creds, judge, reveal(plan["brief"]), patch, output, task.get('_meter'))
                 evidence += f"\n审查 · {judge}\n{report}"
                 if await asyncio.to_thread(projects.lane_head, self.home, task) != head:
                     raise ValueError("审查后提交已变，请重新验收")
@@ -966,7 +991,8 @@ class Broker:
 
     def can_repair(self, task, sup):
         t = sup.proxy.telemetry
-        return (not self.review_budget_reached(task) and task.get("repairsUsed", 0) < task["plan"].get("repairs", 0)
+        return (not (task.get('_meter') and task['_meter'].blocked())
+                and not self.review_budget_reached(task) and task.get("repairsUsed", 0) < task["plan"].get("repairs", 0)
                 and not self.prefs["paused"] and task["plan"].get("batch") not in self.paused_batches
                 and not (sup.entered or sup._rolling_lock.locked() or sup._second_turn_sent or t.in_flight)
                 and sup.stage == "idle" and t.last_status_code == 200 and not t.last_response_has_tool_call
@@ -1033,6 +1059,11 @@ class Broker:
                         t.pop("retryAt")
                         t.update(attempts=n+1,expected=self.studio.sessions[t["sid"]].copy(),retry=False,state="queued")
                         self.queue.put_nowait(t["id"])
+                if meter := t.get("_meter"):
+                    t["budgetSummary"] = meter.describe()
+                    t["budgetKey"] = meter.blocked()
+                    if t["budgetKey"]:
+                        t["budgetStep"] = meter.limit.get(t["budgetKey"], 0)
                 t["cost"] = round((t.get("lifetimeInput",0)*self.prefs["perInput"]+t.get("lifetimeOutput",0)*self.prefs["perOutput"])/1e6,4)
             self.maybe_review()
             rows = [{k:v for k,v in t.items() if k not in ("firstPrompt", "expected", "plan") and not k.startswith("_")}
@@ -1154,6 +1185,7 @@ class Broker:
                     if task.get("sid") and plan.get("strict"):
                         self.forget_pass(task)
                         task.update(checkState="blocked", checkNote="已接回原会话，请核对后重新验收")
+                    sup.meter = task.get("_meter")
                     self.supervisors[tid] = sup
                     await sup.start(task, self.send, task.get("sid"))
                     if self.tasks.get(tid) is not task:
@@ -1265,6 +1297,8 @@ class Broker:
         self.tasks[tid]["firstPrompt"]=msg.get("firstPrompt","") if not sid else ""
         self.tasks[tid]["plan"] = (saved or msg).get("plan", {}).copy()
         plan = self.tasks[tid]["plan"]
+        if plan.get("budget"):
+            self.tasks[tid]["_meter"] = budget.Meter(self.studio, self.tasks[tid])
         if plan.get("mode") in ("worktree","isolated"):
             used = {t.get("plan",{}).get("port") for i,t in self.tasks.items() if i!=tid}
             if not plan.get("port") or plan["port"] in used:
@@ -1602,6 +1636,9 @@ class Broker:
                 raise ValueError("请重新核对前置任务和工作模式")
             profile = msg.get("profile", "").strip()
             options = workflow.configure(msg, jobs, mode, AI)
+            options["budget"] = budget.limits(msg.get("budget", {}), self.prefs)
+            if options["budget"] and any(engine not in AI for engine, _, _ in jobs):
+                raise ValueError("只有 AI 任务可设置模型预算")
             selected = {engine for engine, _, _ in jobs if engine in AI}
             if options["reviewer"]:
                 review_creds = load_credentials(night.profile_path(self.home, profile), inherit=not profile)
@@ -1707,6 +1744,16 @@ class Broker:
         if tid not in self.tasks:
             return
         task, sup = self.tasks[tid], self.supervisors.get(tid)
+        if op == "extend_budget":
+            meter = task.get("_meter")
+            if not meter:
+                raise ValueError("此任务未设置预算")
+            meter.extend(msg.get("key"))
+            for other in self.tasks.values():
+                if other.get("_meter") and not other["_meter"].blocked():
+                    other.pop("budgetStop", None)
+            self.trail(task, "已手动追加预算 · " + meter.describe())
+            return
         if op == "check_lane":
             self.start_check(task)
             return
@@ -1845,7 +1892,7 @@ class Broker:
                 self.scopes[ws]=scope
                 if not self.studio.layouts:
                     self.studio.layouts[scope]=self.studio.layout.copy()
-            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, batchV2=True, workflows=True, settings=desktop_defaults(self.home), studio=True,
+            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, batchV2=True, workflows=True, engineering=True, settings=desktop_defaults(self.home), studio=True,
                                     shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
             if hello.get("pulse"):

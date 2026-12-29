@@ -10,9 +10,9 @@ const sub="text-[12px] text-[#505050]";
 const input="rounded-[16px] px-3 text-[14px] text-[#151515] bg-white";
 const options=["","自动选择","功能开发","修复缺陷","代码重构","性能优化","UI 还原","测试补全","项目调查","代码审查","自定义"];
 
-export function Workflow(p:{plan:Plan; change:(v:Partial<Plan>)=>void; shared:boolean; count:number;
+export function Workflow(p:{engineering:boolean;plan:Plan; change:(v:Partial<Plan>)=>void; shared:boolean; count:number;
   remember:(action:string)=>void; switchTree:()=>void}){
-  const d=()=>p.plan, open=signal(false), hint=signal("");
+  const d=()=>p.plan, open=signal(false), limits=signal(false), hint=signal("");
   async function load(){
     try{
       const path=await FileDialog.openFile({title:"导入 Skill 或工作流说明",filters:[{name:"Markdown",extensions:["md"]}]});
@@ -27,6 +27,24 @@ export function Workflow(p:{plan:Plan; change:(v:Partial<Plan>)=>void; shared:bo
     p.change({strict:on,race:false});
   }
   return <View class="rounded-[21px] bg-[#00000007] p-3 gap-3">
+    <If when={p.engineering}>
+      <View class={row}>
+        <Button tight label={"模型预算 "+(limits()?"↑":"↓")} run={()=>limits.update(v=>!v)}/>
+        <Text class={sub}>{Object.values(d().budget||{}).some(Number)?"已设置上限 · 跨段累计":"可选 · 默认不限"}</Text>
+      </View>
+      <If when={limits()}>
+        <View class={row}>
+          <Each of={[["calls","每路请求"],["batch","整批请求"],["tokens","每路 Token"],["amount","每路估算金额"]]}>{item=>
+            <If when={item()[0]!=="batch"||p.count>1}><View class="gap-1">
+              <Text class={sub}>{item()[1]}</Text>
+              <Input accessibilityLabel={item()[1]} class={input+" h-[36px] w-[122px]"} placeholder="不限"
+                value={d().budget?.[item()[0]]||""} onChange={e=>p.change({budget:{...d().budget,[item()[0]]:e.value}})}/>
+            </View></If>}
+          </Each>
+        </View>
+        <Text class={sub}>开发、审查和返工共用。请求发出前扣次数，失败也计入。Token 和费用按返回用量累计，达到上限拦截后续请求。金额使用值守单价。</Text>
+      </If>
+    </If>
     <If when={d().kind!=="manual"}>
       <View class={row}>
         <Text class={sub}>工作流</Text>

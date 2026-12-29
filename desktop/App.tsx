@@ -20,7 +20,7 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
-  http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
+  budgetKey?:string;budgetSummary?:string;budgetStep?:number;http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
   reviewUsed?:number; checkState?:string; checkNote?:string; repairsUsed?:number; verifiedHead?:string;
   inheritError?:string; plan?:{reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
@@ -101,7 +101,7 @@ function App() {
   let receivedDefaults=false,fleet=false;
   const record=signal(""), recordTitle=signal(""), trailId=signal(""), archivedTrail=signal(false);
   const headReview=signal<{sid:string;head:string;text:string}|null>(null);
-  const workflows=signal(false), comparison=signal({id:"",text:""});
+  const engineering=signal(false), workflows=signal(false), comparison=signal({id:"",text:""});
   const plan=signal(emptyPlan()), modern=signal(false), groupsInfo=signal<GroupInfo[]>([]);
   const planning=signal(""), suggestion=signal(""), notebook=signal<string[]>([]), creating=signal(false);
   const count=computed(()=>taskCount(plan(),engine()));
@@ -134,6 +134,7 @@ function App() {
     const ai=aiEngine(engine());
     const settings=ai?parseDraft(setup()):{};
     if(typeof settings==="string"){advanced.set(true);error.set(settings);return;}
+    if(!engineering()&&Object.keys(data.budget).length){error.set("模型预算需要新版后台");return;}
     if(!workflows()&&(data.strict||data.workflow||data.rules||data.race)){
       error.set("旧后台不支持工作流，请在任务结束后重启后台");return;
     }
@@ -186,7 +187,7 @@ function App() {
       if(!["watch","view","resize","layout"].includes(type)) error.set("已断线，本次操作未发送");
       return;
     }
-    const receipt=["check_lane","cancel_lane","new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
+    const receipt=["extend_budget","check_lane","cancel_lane","new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
       ?Date.now().toString(36)+"-"+Math.random().toString(36).slice(2):undefined;
     if(receipt) outstanding.add(receipt);
     ws.send(JSON.stringify({type,...fields,receipt}));
@@ -247,7 +248,7 @@ function App() {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
-      workflows.set(!!m.workflows);modern.set(!!m.batchV2);fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
+      engineering.set(!!m.engineering);workflows.set(!!m.workflows);modern.set(!!m.batchV2);fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
       if(first)bindings.set({...keys,...m.shortcuts});
       studio.set(!!m.studio);pending.set([]);
       if(first){initial=m.layout||{};applyLayout(initial);}
@@ -457,6 +458,19 @@ function App() {
           <Text class="text-[12px] text-[#dedede]">{(task()?.plan?.workflow||"")+(task()?.plan?.reviewer?"   审查 "+(task()?.reviewUsed||0)+" 次":"")+(task()?.plan?.repairs?"   返工 "+(task()?.repairsUsed||0)+"/"+task()?.plan?.repairs:"")}</Text>
         </View>
       </If>
+      <If when={task()?.budgetSummary}>
+        <View class="flex-row items-center gap-2 px-4 py-1 flex-wrap">
+          <Text class="text-[12px] text-[#dedede]">{task()?.budgetSummary}</Text>
+          <If when={!!task()?.budgetKey&&!!task()?.budgetStep}>
+            <Button tight label={confirm()==="extra-"+id+task()?.budgetKey?"确认追加 "+task()?.budgetStep:"追加"+({calls:"本路请求",batch:"整批请求",tokens:"Token",amount:"费用"} as Record<string,string>)[task()?.budgetKey||""]+"预算"} run={()=>{
+              const key=task()?.budgetKey;
+              if(!key)return;
+              if(confirm()!=="extra-"+id+key){confirm.set("extra-"+id+key);return;}
+              confirm.set("");send("extend_budget",{id,key});
+            }}/>
+          </If>
+        </View>
+      </If>
       <If when={task()?.inheritError}><Button label="重新核对前置提交" run={()=>send("recheck",{id})}/></If>
       <If when={task()?.state==="queued" && task()?.plan?.after?.length}><Button label={confirm()==="release-"+id?"确认跳过等待和继承":"解除前置依赖"} run={()=>{
         if(confirm()!=="release-"+id){confirm.set("release-"+id);return;}confirm.set("");send("release",{id});
@@ -654,7 +668,7 @@ function App() {
             <Text class={sub}>{plan().inherit?"接收同一仓库的前置分支。未提交或有冲突时暂停。":"仍从创建任务时的提交开始，不带入前置改动。"}</Text>
           </If>
           <If when={aiEngine(engine())&&workflows()}>
-            <Workflow plan={plan()} count={count()} shared={mode()==="shared"} switchTree={()=>mode.set("worktree")}
+            <Workflow engineering={engineering()} plan={plan()} count={count()} shared={mode()==="shared"} switchTree={()=>mode.set("worktree")}
               change={v=>{plan.set({...plan(),...v});draftDirty.set(true);confirm.set("");}}
               remember={action=>{
                 if(!cwd().trim()){error.set("请先选择工作目录");return;}

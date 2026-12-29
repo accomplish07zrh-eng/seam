@@ -148,6 +148,8 @@ class SeamLoopbackProxy:
         on_redact: RedactCallback | None = None,
         on_model_observed: ModelObservedCallback | None = None,
     ) -> None:
+        self.reserve_request = None
+        self.record_tokens = None
         self.creds = creds
         self.engine: str | None = None  # Shared CLI launcher routes by protocol until a pane is selected.
         self.dlp_guard = dlp_guard
@@ -343,6 +345,8 @@ class SeamLoopbackProxy:
                 pass
 
     def _record_usage(self, *, input_tokens: int, cached_tokens: int, output_tokens: int) -> None:
+        if self.record_tokens:
+            self.record_tokens(max(0, input_tokens), max(0, output_tokens))
         self.telemetry.api_calls += 1
         self.telemetry.last_input_tokens = max(0, input_tokens)
         self.telemetry.last_cached_tokens = max(0, cached_tokens)
@@ -729,10 +733,16 @@ class SeamLoopbackProxy:
                         if msg.type == WSMsgType.TEXT:
                             out_txt, is_create = self._maybe_scrub_ws_text(msg.data)
                             if is_create:
+                                if self.reserve_request and (reason := self.reserve_request()):
+                                    await client_ws.send_json(dict(type="error", error=dict(code="budget_exhausted", message=reason)))
+                                    continue
                                 self.telemetry.in_flight += 1
                                 self._emit_telemetry()
                             await upstream_ws.send_str(out_txt)
                         elif msg.type == WSMsgType.BINARY:
+                            if self.reserve_request:
+                                await client_ws.close(code=1003, message=b"Budgeted sessions require JSON text frames")
+                                return
                             await upstream_ws.send_bytes(msg.data)
                         elif msg.type == WSMsgType.CLOSE:
                             await upstream_ws.close()
@@ -1012,6 +1022,8 @@ class SeamLoopbackProxy:
         else:
             body_to_send, stripped_enc, is_micro = None, False, False
 
+        if is_inference_path and self.reserve_request and (reason := self.reserve_request()):
+            return web.json_response({"error": {"code": "budget_exhausted", "message": reason}}, status=402)
         is_inference = is_inference_path and not is_micro
         if "/responses" in path_l:
             self._observe_thread_identity(headers=request.headers)
@@ -1066,6 +1078,8 @@ class SeamLoopbackProxy:
                         and upstream.status in (400, 404, 405)
                         and _MESSAGES_UNSUPPORTED_RE.search(err_decoded)
                     ):
+                        if self.reserve_request and (reason := self.reserve_request()):
+                            return web.json_response({"error": {"code": "budget_exhausted", "message": reason}}, status=402)
                         self._use_responses_bridge = True
                         return await self._handle_anthropic_via_responses(
                             request, parsed_anth_payload, is_micro=is_micro

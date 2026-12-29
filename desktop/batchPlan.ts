@@ -3,11 +3,12 @@ export type Plan = {
   kind:Distribution; text:string; count:string; sequence:"parallel"|"serial"|"custom";
   concurrency:"smart"|"fixed"|"all"; slots:string; inherit:boolean; finish:boolean;
   workflow:string; rules:string; strict:boolean; laneCommand:string; repairs:string; reviewer:string; reviewLimit:string; race:boolean;
+  budget:Record<string,string>;
   engines:Record<number,string>; needs:Record<number,string>;
 };
 export function emptyPlan():Plan {
   return {kind:"manual",text:"",count:"1",sequence:"parallel",concurrency:"smart",slots:"4",
-    inherit:true,finish:true,engines:{},needs:{},workflow:"",rules:"",strict:false,laneCommand:"",repairs:"0",reviewLimit:"3",reviewer:"",race:false};
+    budget:{},inherit:true,finish:true,engines:{},needs:{},workflow:"",rules:"",strict:false,laneCommand:"",repairs:"0",reviewLimit:"3",reviewer:"",race:false};
 }
 export function splitTasks(input:string) {
   return input.replace(/\r\n?/g,"\n").trim().split(/\n(?:[^\S\n]*\n)+/).map(t=>t.trim()).filter(Boolean);
@@ -44,7 +45,13 @@ export function buildBatch(plan:Plan, engine:string){
   if(strict&&assigned&&plan.reviewer&&(!/^\d+$/.test(plan.reviewLimit)||!Number.isSafeInteger(Number(plan.reviewLimit))))return "自动审查上限应为非负整数";
   if(assigned&&plan.workflow==="自定义"&&!plan.rules.trim())return "请输入或导入工作流规则";
   if(assigned&&[...plan.rules].length>6000)return "工作流规则最多 6000 字";
-  return {count,jobs,serial,parallelism,finish:assigned&&(strict||plan.finish),
+  const budget:Record<string,number>={};
+  if(ai)for(const [k,v] of Object.entries(plan.budget||{})){
+    if(!v)continue;
+    if(!/^\d+$/.test(v)||Number(v)>1e12)return "预算请填非负整数，留空表示不限";
+    if(Number(v)>0&&(k!=="batch"||count>1))budget[k]=Number(v);
+  }
+  return {budget,count,jobs,serial,parallelism,finish:assigned&&(strict||plan.finish),
     workflow:assigned?plan.workflow:"",rules:assigned?plan.rules.trim():"",strict,race,
     laneCommand:strict?plan.laneCommand.trim():"",repairs:strict&&assigned?Number(plan.repairs):0,
     reviewLimit:strict&&assigned&&plan.reviewer?Number(plan.reviewLimit):0,reviewer:strict&&assigned?plan.reviewer:""};

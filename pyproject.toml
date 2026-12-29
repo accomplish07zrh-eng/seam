@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seam"
-version = "0.2.15"
+version = "0.2.17"
 description = "Tri-engine (Codex + Claude Code + Gemini CLI) seamless split-pane terminal, isolated loopback DLP proxy, and MCP/ACP subagent platform"
 readme = "README.md"
 requires-python = ">=3.10"

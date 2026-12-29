@@ -87,7 +87,7 @@ async def suggest(creds, engine, goal):
     return split_result(await request_text(creds, engine, text))
 
 
-async def request_text(creds, engine, text):
+async def request_text(creds, engine, text, *, meter=None):
     base, key, fmt, model = settings(creds, dict(engine=engine), saving=True)
     for secret in creds.all_secret_keys():
         if secret:
@@ -109,12 +109,19 @@ async def request_text(creds, engine, text):
         body = dict(contents=[dict(role="user", parts=[dict(text=text)])])
     else:
         path = "/v1/chat/completions"
+    if meter and (reason := meter.reserve()):
+        raise ValueError(reason)
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as client:
             async with client.post(base + path, headers=headers, json=body, allow_redirects=False) as resp:
                 if resp.status != 200:
                     raise ValueError(f"模型请求失败 · HTTP {resp.status}")
                 data = json.loads(await resp.read())
+        if meter:
+            usage = data.get("usage") or data.get("usageMetadata") or {}
+            inputs = usage.get("input_tokens", usage.get("prompt_tokens", usage.get("promptTokenCount", 0)))
+            outputs = usage.get("output_tokens", usage.get("completion_tokens", usage.get("candidatesTokenCount", 0)))
+            meter.record(max(0, int(inputs or 0)), max(0, int(outputs or 0)))
         if fmt == "responses":
             result = "".join(c["text"] for m in data["output"] for c in m.get("content", [])
                              if c.get("type") == "output_text")
