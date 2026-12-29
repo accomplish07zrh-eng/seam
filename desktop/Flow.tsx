@@ -1,4 +1,5 @@
 import { Canvas, createMotion, effect, Image, Text, View } from "nsh";
+import { Tooltip } from "nsh/base";
 import flow from "./flow.jpg";
 
 export const glass = {
@@ -35,6 +36,25 @@ export function Button(p:{label:string;run:()=>void;hot?:boolean;danger?:boolean
       backgroundColor:p.danger?"#ffe5e3":p.hot?"#202020":"#ffffff99",
       backgroundImage:p.hot?"linear-gradient(160deg, #393939, #111111)":"linear-gradient(160deg, #ffffff55, #ffffff00)"}}>
     <Text style={{color:p.hot?"#ffffff":p.danger?"#bf3036":"#202020",fontSize:13,fontWeight:"500"}}>{p.label}</Text>
+  </View>;
+}
+
+export function SidebarHandle(p:{expanded:boolean;toggle:()=>void}) {
+  const f=feedback();
+  const label=()=>p.expanded?"收起侧栏":"展开侧栏";
+  return <View role="button" accessibilityLabel={label()} accessibilityState={{expanded:p.expanded}}
+    onPress={p.toggle} {...f.touch}
+    tooltip={<Tooltip placement="right" offset={8} class="rounded-xl bg-[#191919] px-3 py-2">
+      <Text class="text-[12px] text-white">{label()+"   Ctrl + Shift + B"}</Text>
+    </Tooltip>}
+    class="self-center w-[24px] h-[60px] justify-center items-center bg-[#ffffffbf] hover:bg-white active:opacity-80"
+    style={{...f.motion,cursor:"pointer",borderTopRightRadius:14,borderBottomRightRadius:14,
+      boxShadow:"inset 0px 1px 1px #ffffff, 2px 3px 12px #00000018"}}>
+    <Canvas class="w-[18px] h-[20px]" draw={c=>{
+      const dir=p.expanded?-1:1;
+      c.lineWidth=2.2;c.lineCap="round";c.lineJoin="round";c.strokeStyle="#202020";
+      c.beginPath();c.moveTo(9-dir*3,4);c.lineTo(9+dir*3,10);c.lineTo(9-dir*3,16);c.stroke();
+    }}/>
   </View>;
 }
 

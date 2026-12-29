@@ -1,4 +1,4 @@
-import { Backdrop, Button, Badge, Choice, glass, Mark, Nav, spring } from "./Flow";
+import { Backdrop, Button, Badge, Choice, glass, Mark, Nav, SidebarHandle, spring } from "./Flow";
 import { Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, Window } from "nsh/desktop";
@@ -175,7 +175,8 @@ function App() {
   cleanup(wsClose);
   connect();
   keymap.bind("mod+shift+t",()=>go("new"));
-  keymap.bind("mod+shift+b",()=>sidebar.update(v=>!v));
+  const toggleSidebar=()=>sidebar.update(v=>!v);
+  keymap.bind("mod+shift+b",toggleSidebar);
   keymap.bind("mod+shift+o",()=>go("studio"));
 
   function action(which:string,arg=""){send("action",{id:primary(),name:which,arg});}
@@ -346,11 +347,8 @@ function App() {
 
   return <View class="flex-1 bg-[#dfdfdf]"><Backdrop/>
     <View class="flex-row items-center h-[78px] px-5 gap-3">
-      <View class="flex-row items-center gap-2 w-[196px]" role="button" onPress={()=>sidebar.update(v=>!v)}>
+      <View class="flex-row items-center gap-2 w-[196px]">
         <Mark/><Text class="text-[23px] text-[#111111] font-semibold">Seam</Text>
-        <View class="ml-3 w-8 h-8 rounded-full items-center justify-center bg-[#ffffff80]">
-          <Text class="text-[#535353] text-[17px]">{sidebar()?"◧":"◨"}</Text>
-        </View>
       </View>
       <Nav index={["studio","history","terminal"].indexOf(page())} terminal={!!current()}
         go={i=>i===2?openTask(primary()):go(i===0?"studio":"history")}/>
@@ -364,9 +362,9 @@ function App() {
       <Button label="＋ 新建" hot run={()=>go("new")}/>
     </View>
     <If when={error()}><Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{error()}</Text></If>
-    <View class="flex-1 flex-row gap-3 px-3">
+    <View class="flex-1 flex-row gap-3 pr-3">
       <If when={sidebar()}>
-        <View class="w-[212px] gap-4 p-[13px]" style={glass}>
+        <View class="w-[212px] ml-3 -mr-3 gap-4 p-[13px]" style={glass}>
           <Input class={input} placeholder="搜索任务" value={filter()} onChange={e=>filter.set(e.value)}/>
           <Text class={sub}>{"后台任务    "+tasks().length}</Text>
           <Scroll class="flex-1">
@@ -391,6 +389,7 @@ function App() {
           <Text class={sub}>Ctrl + Shift + O   工作室</Text>
         </View>
       </If>
+      <SidebarHandle expanded={sidebar()} toggle={toggleSidebar}/>
       <If when={page()==="settings"}>
         <Connections rows={connections()} saved={savedEngine()} save={fields=>{
           if(!online()){error.set("请等待后台重新连接");return;}
