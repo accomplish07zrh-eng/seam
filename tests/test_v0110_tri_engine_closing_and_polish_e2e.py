@@ -329,7 +329,7 @@ for (const ln of [
   " *   Type your message or @path/to/file",
   "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
   " workspace (/directory)                                           sandbox                    /model",
-  " C:\\Users\\17018\\AppData\\Local\\Temp\\work                          no sandbox     gemini-4-neon-high",
+  " C:\\Users\\alice\\AppData\\Local\\Temp\\work                          no sandbox     gemini-4-neon-high",
   " ℹ Request cancelled.",
 ]) {
   if (!isTrailingComposerLine(ln)) throw new Error("Gemini composer missed: " + ln);
