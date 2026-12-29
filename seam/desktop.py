@@ -411,6 +411,7 @@ class Broker:
         self.hosts = []
         self.owners = {}
         self.receipts = {}
+        self.searches = {}
         self.spawn_lock = asyncio.Lock()
         self.blocked = set()
         self.guard = WindowsProcessJobGuard()
@@ -456,6 +457,13 @@ class Broker:
                 # A failed memory sample or UI update must not take down running terminals.
                 await asyncio.sleep(1)
 
+    def sanitize(self, tid, text):
+        sup = self.supervisors.get(tid)
+        if sup:
+            for key in sup.creds.all_secret_keys():
+                text = text.replace(key,"[REDACTED]")
+        return redact_text(text)
+
     async def audit(self):
         while True:
             reports = await asyncio.to_thread(projects.inspect_tasks, [t.copy() for t in self.tasks.values()])
@@ -488,7 +496,7 @@ class Broker:
             self.studio.track(task, sup.part_index, sup.native_thread_id or "", sup._part_confirmed_complete)
 
     async def send(self, task_id, **payload):
-        if task_id not in self.tasks and payload["type"] not in ("stop", "watch"):
+        if task_id not in self.tasks and payload["type"] not in ("stop", "watch","search"):
             return
         if payload["type"] == "spawn_pty":
             self.tasks[task_id]["swapping"] = bool(payload.get("seamless_swap"))
@@ -507,7 +515,7 @@ class Broker:
                     self.tasks[task_id]["host"] = host.pid
                     if any(task_id in ids for ids in self.watchers.values()):
                         await self.send("", type="watch", ids=sorted(set().union(*self.watchers.values())))
-        targets = list(self.hosts) if payload["type"] == "watch" else [self.owners.get(task_id)]
+        targets = list(self.hosts) if payload["type"] in ("watch","search") else [self.owners.get(task_id)]
         for host in targets:
             if host and host.returncode is None:
                 host.stdin.write((json.dumps(dict(payload, id=task_id), ensure_ascii=False) + "\n").encode())
@@ -523,7 +531,12 @@ class Broker:
                 task = self.tasks.get(tid)
                 if not task or self.owners.get(tid) is not host:
                     continue
-                if kind == "activity":
+                if kind == "matches":
+                    for ws, token in list(self.searches.items()):
+                        if token == msg["token"] and not ws.closed:
+                            lines = self.sanitize(tid,"\n".join(msg["lines"])).splitlines()
+                            await ws.send_json(dict(type="matches", id=tid, lines=lines))
+                elif kind == "activity":
                     task.update(outputAt=time.time(), permission=bool(msg.get("permission")))
                 elif kind == "exit":
                     if msg.get("code"):
@@ -811,6 +824,23 @@ class Broker:
 
     async def dispatch(self, ws, msg):
         op = msg["type"]
+        if op == "shortcuts":
+            self.studio.options["shortcuts"] = {k:v for k,v in msg["values"].items() if isinstance(v,str)}
+            self.studio.save()
+            return
+        if op == "search":
+            query = msg["query"].strip().lower()
+            token = self.searches[ws] = secrets.token_hex(8)
+            await ws.send_json(dict(type="matches",reset=True))
+            await self.send("", type="search",query=query,token=token)
+            if query:
+                for tid,sup in list(self.supervisors.items()):
+                    if not sup.store:
+                        continue
+                    rows = await asyncio.to_thread(search_segments,sup.store.root,query)
+                    if rows:
+                        await ws.send_json(dict(type="matches",id=tid,lines=self.sanitize(tid,rows).splitlines()))
+            return
         if op == "layout":
             self.studio.update_layout(msg, self.tasks)
             return
@@ -870,6 +900,9 @@ class Broker:
         if tid not in self.tasks:
             return
         task, sup = self.tasks[tid], self.supervisors.get(tid)
+        if op == "editor":
+            await asyncio.to_thread(open_editor,task["cwd"],msg.get("location",""),msg.get("editor","code"))
+            return
         if op == "retry_swap" and task.get("retrySwap") and task["state"]=="failed" and sup:
             branch = await asyncio.to_thread(branch_at, task["cwd"])
             if self.tasks.get(tid) is not task or not task.get("retrySwap"):
@@ -948,7 +981,7 @@ class Broker:
                 await ws.close(code=1008)
                 return ws
             await ws.send_json(dict(type="defaults", settings=desktop_defaults(self.home), studio=True,
-                                    layout=self.studio.layout))
+                                    shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layout))
             self.clients[ws] = set()
             if self.studio.sessions:
                 await self.recovery(ws)
@@ -974,6 +1007,7 @@ class Broker:
         except (asyncio.TimeoutError, ValueError, TypeError, ConnectionError):
             pass
         finally:
+            self.searches.pop(ws,None)
             if ws in self.clients:
                 await self.watch(ws, [])
                 await self.subscribe(ws, [])
@@ -986,12 +1020,44 @@ def clean_env(env=None):
             if k.upper() not in SEAM_SECRET_ENV}
 
 
+def search_segments(root,query):
+    from collections import deque
+    hits = deque(maxlen=60)
+    for folder in ("transcripts","handoffs"):
+        for file in sorted((root/folder).glob("part-*.md")):
+            with contextlib.suppress(OSError), file.open(encoding="utf8",errors="replace") as stream:
+                for line in stream:
+                    if query in line.lower():
+                        hits.append(file.stem+"  "+line.strip()[:600])
+    return "\n".join(hits)
+
+
+def open_editor(cwd, location, editor):
+    import re
+    if editor not in ("code","cursor"):
+        raise ValueError("不支持的编辑器")
+    program = shutil.which(editor)
+    if not program:
+        raise ValueError("请先将编辑器命令加入 PATH")
+    if program.lower().endswith((".cmd",".bat")):
+        program = str(Path(program).parents[1]/("Code.exe" if editor=="code" else "Cursor.exe"))
+    args = [program, str(cwd)]
+    if location:
+        m = re.fullmatch(r"(.+?):(\d+)(?::(\d+))?",location)
+        target = (Path(cwd)/(m[1] if m else location)).resolve()
+        if not target.is_relative_to(Path(cwd).resolve()) or not target.is_file():
+            raise ValueError("请核对项目内文件路径")
+        args += ["--goto", f"{target}:{m[2]}:{m[3] or 1}"] if m else [str(target)]
+    subprocess.Popen(args,cwd=cwd,env=clean_env(),creationflags=NO_WINDOW)
+
+
 def git_diff(cwd):
     result = subprocess.run(["git", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
                              "--stat", "--patch", "HEAD", "--"], cwd=cwd, capture_output=True,
                             timeout=10, creationflags=NO_WINDOW)
     raw = result.stdout or result.stderr
-    return redact_text(raw[:100000].decode("utf-8", "replace")) + (
+    status = projects.git(cwd,"status","--short","-uall")
+    return redact_text((status[:20000]+"\n\n" if status else "")+raw[:100000].decode("utf-8", "replace")) + (
         "\n… 仅显示前 100 KB" if len(raw) > 100000 else "") or "没有已跟踪的文件变更"
 
 

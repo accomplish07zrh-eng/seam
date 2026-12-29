@@ -113,3 +113,18 @@ def test_worktrees_and_dependencies(tmp_path,monkeypatch):
         finally:
             await b.close()
     asyncio.run(asyncio.wait_for(run(),20))
+
+def test_search_and_editor(tmp_path,monkeypatch):
+    from seam.desktop import search_segments, open_editor, git_diff
+    root = repo(tmp_path)
+    (root/"handoffs").mkdir()
+    (root/"handoffs/part-002.md").write_text("Fix TEST_SEARCH")
+    assert "part-002" in search_segments(root,"test_search")
+    assert "part-002.md" in git_diff(root)
+    seen = []
+    monkeypatch.setattr("shutil.which",lambda _: "code")
+    monkeypatch.setattr("subprocess.Popen",lambda args,**kw:seen.append(args))
+    open_editor(root,"source.txt:12:4","code")
+    assert seen[0][-1].endswith("source.txt:12:4")
+    with pytest.raises(ValueError):
+        open_editor(root,"../elsewhere","code")

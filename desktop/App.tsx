@@ -1,3 +1,4 @@
+import { Palette, Shortcuts, Finder, commands, keys, type Hit } from "./Tools";
 import { Backdrop, Button, Badge, Choice, glass, Mark, Nav, SidebarHandle, spring } from "./Flow";
 import { Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input, Terminal, type TerminalRef } from "nsh/base";
@@ -20,7 +21,7 @@ type Task = Settings & {
 };
 type History = { session_id: string; engine: string; title: string; cwd: string; updated_at: string;status?:string;
                  latest_part_index: number; active_elsewhere: boolean };
-type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups";
+type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
   ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
@@ -77,6 +78,9 @@ function App() {
   let initial:SavedLayout={},restoreView:SavedLayout|undefined;
   let origin:{x:number;y:number}|undefined;
   const connections=signal<Connection[]>([]), savedEngine=signal("");
+  const palette=signal(false),focus=signal(false),hits=signal<Hit[]>([]),bindings=signal({...keys});
+  const paste=signal<{id:string;text:string}|null>(null);
+  let recent:string[]=[];
   let previous:Page="new";
   const engine=signal("codex"), cwd=signal(env.SEAM_DESKTOP_CWD||""), name=signal("");
   const defaults=signal<Settings>({auto:true,limit:5,goal:"",goalEnabled:false,softCalls:85,softTokens:215000});
@@ -151,11 +155,14 @@ function App() {
   function openTask(id:string,x?:number,y?:number) {
     if (!id) return;
     origin=x!==undefined && y!==undefined?{x,y}:undefined;
-    primary.set(id); secondary.set(""); page.set("terminal"); confirm.set(""); error.set("");
-    saveLayout({primary:id,secondary:"",terminal:true});
+    recent=[id,...recent.filter(i=>i!==id)];
+    if(id===secondary())secondary.set(primary());
+    primary.set(id); page.set("terminal"); confirm.set(""); error.set("");
+    saveLayout({primary:id,secondary:secondary(),terminal:true});
     setTimeout(()=>screens.get(id)?.focus(),60);
   }
   function go(next:Page) {
+    focus.set(false);
     if(next==="settings"){
       if(page()!=="settings") previous=page();
       savedEngine.set("");send("connections");
@@ -168,6 +175,7 @@ function App() {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
+      if(first)bindings.set({...keys,...m.shortcuts});
       studio.set(!!m.studio);pending.set([]);
       if(first){initial=m.layout||{};applyLayout(initial);}
       defaults.set({...defaults(),...m.settings});
@@ -203,6 +211,8 @@ function App() {
           page.set(s.terminal && primary()?"terminal":"studio");restoreView=undefined;
         }
       }
+    } else if (m.type==="matches") {
+      if(m.reset) hits.set([]);else hits.update(a=>[...a,...m.lines.map((line:string)=>({id:m.id,line}))]);
     } else if (m.type==="connections") {
       connections.set(m.rows);savedEngine.set(m.saved);
     } else if (m.type==="preview") {
@@ -243,10 +253,37 @@ function App() {
   wsClose=()=>{closed=true;clearTimeout(retry);clearTimeout(joinTimer);ws?.close();};
   cleanup(wsClose);
   connect();
-  keymap.bind("mod+shift+t",()=>go("new"));
+
   const toggleSidebar=()=>{sidebar.update(v=>!v);saveLayout({sidebar:sidebar()});};
-  keymap.bind("mod+shift+b",toggleSidebar);
-  keymap.bind("mod+shift+o",()=>go("studio"));
+  const back=()=>primary()?openTask(primary()):go(tasks().length?"studio":"new");
+  function pick(key:string){
+    palette.set(false);
+    if(key==="palette"){palette.set(true);return;}
+    if(key.startsWith("task/"))return openTask(key.slice(5));
+    if(key.startsWith("slot"))return openTask(ordered()[Number(key.slice(4))]?.id||"");
+    if(key==="sidebar")return toggleSidebar();
+    if(key==="recovery")return review();
+    if(key==="recent")return openTask(recent.find(id=>id!==primary() && tasks().some(t=>t.id===id))||"");
+    if(key==="help")return openTask(ordered().find(t=>t.id!==primary() && needsHelp(t))?.id||ordered().find(needsHelp)?.id||"");
+    if(key==="left"||key==="right")return screens.get(key==="left"?primary():secondary())?.focus();
+    if(key==="focus"){if(primary()){openTask(primary());focus.update(v=>!v);}return;}
+    if(key==="editor"||key==="cursor"){if(current())send("editor",{id:primary(),editor:key==="cursor"?"cursor":"code"});return;}
+    if(key==="git"){if(current()){recordTitle.set("Git  /  文件与差异");record.set("读取中…");go("record");send("git",{id:primary()});}return;}
+    if(key==="studio")overview.set(true);
+    go(key as Page);
+  }
+  const menu=computed(()=>[
+    ...Object.entries(commands).filter(([id])=>!id.startsWith("slot") && id!=="palette").map(([id,label])=>({id,label,shortcut:bindings()[id],group:"操作"})),
+    ...ordered().map((t,i)=>({id:"task/"+t.id,label:title(t),keywords:[t.cwd,t.engine,t.branch||""],group:"任务",shortcut:bindings()["slot"+i]}))
+  ]);
+  effect(()=>{
+    const unbind:(()=>void)[]=[];
+    for(const [id,key] of Object.entries(bindings())){
+      if(!key || !(id in keys))continue;
+      try{unbind.push(keymap.bind(key,()=>pick(id)));}catch{error.set("快捷键不可用  "+key);}
+    }
+    cleanup(()=>unbind.forEach(f=>f()));
+  });
 
   function action(which:string,arg=""){send("action",{id:primary(),name:which,arg});}
   function read(part:number,transcript=false) {
@@ -259,14 +296,16 @@ function App() {
     const motion=createMotion({enter:{keyframes:{scale:[from? .62:1,1],opacity:[.55,1]},spring}});
     const task=computed(()=>tasks().find(t=>t.id===id));
     cleanup(()=>{screens.delete(id);sizes.delete(id);connected.delete(id);});
-    return <View class="flex-1 min-w-0 rounded-[28px] bg-[#111111] overflow-hidden"
+    return <View onDrop={e=>{if(typeof e.value==="string" && e.value!==primary() && tasks().some(t=>t.id===e.value))split(e.value);}}
+      onFileDrop={e=>paste.set({id,text:e.uris.map(s=>JSON.stringify(decodeURIComponent(s.replace(/^file:\/{3}/,"")))).join(" ")})}
+      class="flex-1 min-w-0 rounded-[28px] bg-[#111111] overflow-hidden"
       style={{...motion.style,transformOrigin:from?[Math.max(0,from.x-(sidebar()?260:36)),Math.max(0,from.y-78)]:"center"}}>
       <View class="flex-row h-[48px] items-center px-4 gap-3 bg-[#202020]">
         <Text class="text-[13px] text-[#ededed]">{task()?engineInfo(task()!.engine)[1]:"…"}</Text>
         <Text style={{numberOfLines:1}} class="flex-1 text-[12px] text-[#c1c1c1]">{task()?.cwd||""}</Text>
         <If when={joining()===id}><Join/></If>
         <If when={(task()?.part||0)>1}><Text class="text-[12px] text-[#ededed]">{"第 "+task()!.part+" 段"}</Text></If>
-        <If when={secondary()!==""}><Button label="独显" run={()=>openTask(id)}/></If>
+        <If when={secondary()!==""}><Button label="独显" run={()=>{secondary.set("");openTask(id);}}/></If>
       </View>
       <If when={task()?.state==="queued" || task()?.state==="starting"}><View class="px-4 py-2"><Text class="text-[13px] text-[#ededed]">{task()?.state==="queued"?"正在排队":"正在连接原生终端…"}</Text></View></If>
       <If when={task()?.notice}><Text class="text-[#f0cc9a] px-4 py-2 text-[12px]">{task()?.notice}</Text></If>
@@ -288,6 +327,7 @@ function App() {
           palette={{background:"#111111",foreground:"#ededed"}} scrollback={4300}
           onData={({data})=>{
             // xterm/headless is the canonical responder to device-status queries.
+            if(data.length>2 && /[\r\n]/.test(data) && !data.startsWith("\x1b["+"M")){paste.set({id,text:data});return;}
             if(!connected.has(id)){error.set("终端未连接，本次输入未发送");return;}
             if (connected.has(id) && !/^\x1b\[(?:\??\d+;\d+R|[?>][\d;]*c|0n)$/.test(data))
               send("input",{id,text:data});
@@ -356,7 +396,7 @@ function App() {
             </View>}
           </Each>
         </If>
-        <Button label="查看 Git 变更" run={()=>{recordTitle.set("Git  /  已跟踪变更");record.set("读取中…");go("record");send("git",{id:primary()});}}/>
+        <Button label="查看 Git 变更" run={()=>{recordTitle.set("Git  /  文件与差异");record.set("读取中…");go("record");send("git",{id:primary()});}}/>
         <Text class={sub}>{t().sid||"PID  "+(t().pid||"…")}</Text>
       </View>
     </Scroll>;
@@ -477,7 +517,7 @@ function App() {
     </If>
     <If when={error()}><Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{error()}</Text></If>
     <View class="flex-1 flex-row gap-3 pr-3">
-      <If when={sidebar()}>
+      <If when={sidebar() && !focus()}>
         <View class="w-[212px] ml-3 -mr-3 gap-4 p-[13px]" style={glass}>
           <Input class={input} placeholder="搜索任务" value={filter()} onChange={e=>filter.set(e.value)}/>
           <View class="flex-row justify-between items-center">
@@ -503,11 +543,24 @@ function App() {
             </View>
           </Scroll>
           <If when={page()!=="new"}><Button label="API 设置" run={()=>go("settings")}/></If>
-          <Text class={sub}>Ctrl + Shift + T   新建</Text>
-          <Text class={sub}>Ctrl + Shift + O   工作室</Text>
+          <Button label="命令面板" run={()=>palette.set(true)}/>
         </View>
       </If>
-      <SidebarHandle expanded={sidebar()} toggle={toggleSidebar}/>
+      <If when={!focus()}><SidebarHandle expanded={sidebar()} toggle={toggleSidebar}/></If>
+      <If when={page()==="keys"}>
+        <Shortcuts bindings={bindings()} back={back} save={values=>{
+          const used=Object.values(values).filter(Boolean);
+          if(used.some(k=>!k.includes("+") || ["ctrl+c","ctrl+v","ctrl+d","ctrl+z","alt+f4","ctrl+q"].includes(k)) || new Set(used).size!==used.length){
+            error.set("请使用不重复的组合键，保留终端常用按键");return;
+          }
+          bindings.set(values);send("shortcuts",{values});back();
+        }}/>
+      </If>
+      <If when={page()==="find"}>
+        <Finder hits={hits()} query={query=>send("search",{query})} open={openTask} back={back}
+          name={id=>tasks().find(t=>t.id===id)?.title||id} editor={(id,location)=>send("editor",{id,location})}
+          draft={(id,line)=>{cwd.set(tasks().find(t=>t.id===id)?.cwd||cwd());setup.set({...setup(),goalEnabled:true,goal:line});go("new");}}/>
+      </If>
       <If when={page()==="recovery"}>
         <Recovery rows={pending()} back={()=>go(tasks().length?"studio":"new")} refresh={()=>send("recovery")}
           restore={sids=>send("restore",{sids})} archive={(sid,completed)=>send("archive",{sid,completed})}/>
@@ -525,7 +578,7 @@ function App() {
       <If when={page()==="new"}><NewTask/></If>
       <If when={page()==="terminal"}>
         <Each of={visible()} key={id=>id}>{id=><TerminalPane id={id()}/>}</Each>
-        <If when={current() && inspector() && !secondary() && isAI(current()!)}>
+        <If when={current() && !focus() && inspector() && !secondary() && isAI(current()!)}>
           <Inspector task={current()!}/>
         </If>
       </If>
@@ -582,9 +635,23 @@ function App() {
         </View>
       </If>
     </View>
+    <If when={palette()}><Palette items={menu()} pick={pick} close={()=>{palette.set(false);screens.get(primary())?.focus();}}/></If>
+    <If when={paste()}>
+      <View class="absolute inset-0 bg-[#00000055] items-center justify-center" style={{zIndex:95}}>
+        <View class="w-[560px] p-5 rounded-[24px] bg-[#fafafa] gap-3">
+          <Text class={sub}>确认发送到 {tasks().find(t=>t.id===paste()?.id)?.title}，多行内容可能直接执行</Text>
+          <Scroll class="max-h-[260px]"><Text class="text-[13px] text-[#222222]">{paste()?.text.replace(/\x1b\[20[01]~/g,"")}</Text></Scroll>
+          <View class="flex-row gap-2"><Button label="取消" run={()=>paste.set(null)}/><Button label="确认发送" hot run={()=>{
+            const v=paste();if(v && connected.has(v.id))send("input",v);else error.set("终端断开，内容未发送");paste.set(null);
+          }}/></View>
+        </View>
+      </View>
+    </If>
     <View class="flex-row h-[44px] px-5 items-center gap-5">
       <Text style={{fontSize:12,color:online()?"#202020":"#9a4f17"}}>{online()?"●   后台已连接":"○   未连接"}</Text>
       <Text class={sub}>{tasks().length+" 路"}</Text>
+      <View role="button" onPress={()=>palette.set(true)}><Text class={sub}>命令  ⌘</Text></View>
+      <If when={page()==="terminal"}><View role="button" onPress={()=>pick("focus")}><Text class={sub}>{focus()?"退出专注":"专注"}</Text></View></If>
       <View class="flex-1"/>
       <If when={memory().ram>0}><Text class={sub}>{"物理内存 "+memory().ram+"%       提交量 "+memory().commit+"%"}</Text></If>
     </View>
