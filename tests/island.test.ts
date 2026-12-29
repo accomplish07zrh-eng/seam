@@ -1,0 +1,49 @@
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import { nextAlert, status, wave, type Mode, type Row } from "../desktop/islandState.ts";
+
+const base={online:true,connecting:false,items:[] as Row[],output:{},pending:0,paused:false,night:false,joined:false};
+const row=(id:string,state="idle",warning=false)=>({id,title:id,state,warning});
+test("connection and problems take precedence over PTY noise",()=>{
+  const active={...base,items:[{...row("a","waiting",true),permission:true},row("b","rolling")],output:{a:1,b:2}};
+  assert.equal(status({...active,online:false}).mode,"offline");
+  assert.equal(status({...active,online:false,connecting:true}).mode,"connecting");
+  assert.equal(status({...active,pressure:true}).mode,"pressure");
+  assert.equal(status({...active,items:[...active.items,row("c","failed",true)]}).mode,"attention");
+  assert.equal(status(active).mode,"permission");
+  assert.equal(status({...active,items:active.items.slice(1)}).mode,"rolling");
+  assert.equal(status({...base,joined:true}).text,"交接成功");
+});
+
+test("output reflects only live ids and returns to the correct state",()=>{
+  assert.equal(status(base).mode,"idle");
+  assert.equal(status({...base,night:true}).text,"值守中");
+  assert.equal(status({...base,items:[row("a")],output:{gone:2}}).mode,"ready");
+  assert.equal(status({...base,items:[{...row("a"),inFlight:true}]}).mode,"request");
+  assert.equal(status({...base,items:[row("a")],output:{a:1}}).mode,"output");
+  assert.equal(status({...base,items:[row("a")],output:{a:3}}).mode,"busy");
+  const items=Array.from({length:100},(_,i)=>row(String(i)));
+  assert.equal(status({...base,items,output:Object.fromEntries(items.map(t=>[t.id,1]))}).text,"100 路有输出");
+  assert.equal(status({...base,items:[row("a","queued")],paused:true}).text,"排队暂停");
+  assert.equal(status({...base,items:[row("a","completed")]}).mode,"done");
+});
+
+test("native loops stay inside the capsule, converge at the seam and sweep left to right",()=>{
+  const modes:Mode[]=["offline","connecting","idle","ready","request","output","busy","rolling",
+    "permission","attention","pressure","paused","done"];
+  for(const mode of modes)for(let bar=0;bar<5;bar++){
+    const {duration,points}=wave(mode,bar);
+    assert.ok(points.every(v=>v>=2 && v<=20));
+    assert.equal(points[0],points.at(-1));
+    if(duration)assert.ok(new Set(points).size>1);
+    if(mode==="rolling")assert.equal(points.indexOf(19),2+bar);
+    if(mode==="offline")assert.equal(duration,0);
+  }
+});
+
+test("next alert cycles across every flagged terminal in display order",()=>{
+  const items=[row("a","failed",true),row("b"),row("c","waiting",true),row("d","error",true)];
+  assert.deepEqual(["","a","b","c","d"].map(id=>nextAlert(items,id)),["a","c","c","d","a"]);
+  assert.equal(nextAlert([],"a"),"");
+  assert.equal(nextAlert([row("a")],"a"),"");
+});

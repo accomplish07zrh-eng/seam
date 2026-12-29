@@ -3,7 +3,7 @@ import { Input } from "nsh/base";
 import { Button, Badge } from "./Flow";
 
 export type Candidate={sid:string;engine:string;title:string;cwd:string;branch:string|null;part:number;reason:string};
-export type SavedLayout={sidebar?:boolean;inspector?:boolean;compact?:boolean;paused?:boolean;overview?:boolean;
+export type SavedLayout={sidebar?:boolean;inspector?:boolean;compact?:boolean;quietWave?:boolean;paused?:boolean;overview?:boolean;
   primary?:string;secondary?:string;pin?:string;order?:string[];groups?:Record<string,string>;terminal?:boolean};
 const panel="rounded-[24px] bg-[#ffffff99] px-4 py-3 gap-3 flex-row items-center";
 const heading="text-[23px] font-semibold text-[#111111]";

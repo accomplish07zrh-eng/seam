@@ -27,6 +27,19 @@ def test_pressure_and_secret_boundary():
     assert clean_env({"SEAM_DESKTOP_KEY": "x", "SEAM_API_KEY": "x", "TERM": "t"}) == {"TERM": "t"}
 
 
+def test_recent_output_expires_without_affecting_stall_detection(tmp_path):
+    b = Broker(tmp_path)
+    b.owners = dict.fromkeys(["a", "b", "c", "d"], object())
+    b.pulses = {"a": (10, 4), "b": (10, 128), "c": (10, 1024), "d": (9, 300), "gone": (10, 50)}
+    b.tasks["a"] = {"outputAt": 4}
+    assert b.recent_output(11) == {"a": 1, "b": 2, "c": 3}
+    assert b.recent_output(12) == {}
+    assert b.tasks["a"]["outputAt"] == 4
+    b.studio.update_layout({"quietWave": True}, [], "test#1")
+    assert b.studio.layouts["test#1"]["quietWave"] is True
+    assert "quietWave" not in b.studio.layout
+
+
 def test_counters_across_full_log(tmp_path):
     entries = []
     for i in range(8):
@@ -128,6 +141,14 @@ def test_17_real_terminals_disconnect_reconnect(tmp_path, monkeypatch):
                         await ws.send_json(dict(type="view",ids=ids))
                         for tid in ids:
                             await ws.send_json(dict(type="input",id=tid,text="echo preview_"+tid+"\r"))
+                        # A client with no view or wall subscription sees only activity levels.
+                        async with client.ws_connect(url) as island:
+                            await island.send_json({"key":info["key"], "pulse":True})
+                            pulse = await until(island, lambda m: m["type"]=="pulse" and len(m["lanes"])==17)
+                            assert set(pulse) == {"type", "lanes"}
+                            assert set(pulse["lanes"]) == set(ids)
+                            assert set(pulse["lanes"].values()) <= {1,2,3}
+                            await until(island, lambda m: m["type"]=="pulse" and not m["lanes"])
                         seen = set()
                         while len(seen) < len(ids):
                             msg = await until(wall, lambda m: m["type"] == "preview" and "preview_" in m["text"])

@@ -150,7 +150,7 @@ class Studio:
         valid = set(live) | {s["id"] for s in self.sessions.values() if s["status"] == "pending"}
         previous = self.layouts.get(scope,{}) if scope else self.layout
         layout = previous.copy()
-        for name in ("sidebar", "inspector", "compact", "paused", "overview", "terminal"):
+        for name in ("sidebar", "inspector", "compact", "quietWave", "paused", "overview", "terminal"):
             if type(fields.get(name)) is bool:
                 layout[name] = fields[name]
         for name in ("primary", "secondary", "pin"):

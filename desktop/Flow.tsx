@@ -27,10 +27,10 @@ export function feedback() {
   };
 }
 
-export function Button(p:{label:string;run:()=>void;hot?:boolean;danger?:boolean}) {
+export function Button(p:{label:string;run:()=>void;hot?:boolean;danger?:boolean;tight?:boolean}) {
   const f=feedback();
   return <View role="button" accessibilityLabel={p.label} onPress={p.run} {...f.touch}
-    class="h-[38px] justify-center items-center px-4 hover:opacity-90 active:opacity-80"
+    class={"h-[38px] justify-center items-center hover:opacity-90 active:opacity-80 "+(p.tight?"px-2":"px-4")}
     style={{...f.motion,borderRadius:24,borderWidth:1,borderColor:"#ffffff85",
       boxShadow:p.hot?"0px 4px 12px #00000024, inset 0px 1px 2px #ffffff66":"0px 2px 8px #0000000e",
       backgroundColor:p.danger?"#ffe5e3":p.hot?"#202020":"#ffffff99",
@@ -47,7 +47,7 @@ export function SidebarHandle(p:{expanded:boolean;toggle:()=>void}) {
     tooltip={<Tooltip placement="right" offset={8} class="rounded-xl bg-[#191919] px-3 py-2">
       <Text class="text-[12px] text-white">{label()+"   Ctrl + Shift + B"}</Text>
     </Tooltip>}
-    class="self-center w-[24px] h-[60px] justify-center items-center bg-[#ffffffbf] hover:bg-white active:opacity-80"
+    class="self-center shrink-0 w-[24px] h-[60px] justify-center items-center bg-[#ffffffbf] hover:bg-white active:opacity-80"
     style={{...f.motion,cursor:"pointer",borderTopRightRadius:14,borderBottomRightRadius:14,
       boxShadow:"inset 0px 1px 1px #ffffff, 2px 3px 12px #00000018"}}>
     <Canvas class="w-[18px] h-[20px]" draw={c=>{

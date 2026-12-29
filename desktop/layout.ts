@@ -1,3 +1,11 @@
+// The rail includes the handle. Equal gutters on either side cancel out.
+export const railWidth=(open:boolean,focus:boolean)=>focus?0:open?248:24;
+
+export function islandLeft(windowWidth:number, rail:number, slotX:number, slotWidth:number, width:number){
+  const centered=(windowWidth+rail-width)/2-slotX;
+  return Math.max(0,Math.min(centered,slotWidth-width));
+}
+
 export type Band<T> = {
   row: number;
   step: number;

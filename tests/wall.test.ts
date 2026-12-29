@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { layout, reorder } from "../desktop/layout.ts";
+import { layout, reorder, railWidth, islandLeft } from "../desktop/layout.ts";
 
 test("four rows at most, every task appears, no duplicate visible cells", () => {
   for (const width of [600, 990, 1660]) {
@@ -48,4 +48,19 @@ test("drag reorders in either direction and ignores expired tasks",()=>{
   assert.deepEqual(reorder(ids,"a","b"),["b","a","c"]);
   assert.deepEqual(reorder(ids,"c","a"),["c","a","b"]);
   assert.equal(reorder(ids,"missing","a"),ids);
+});
+
+test("capsule follows the workspace center and stops before the toolbar buttons",()=>{
+  for(const w of [900,1099,1100,1260,1920]){
+    const left=w<1100?260:418,width=w<1100?138:188;
+    const center=(open:boolean,focus=false)=>left+width/2+
+      islandLeft(w,railWidth(open,focus),left,w-left-106,width);
+    assert.equal(center(true),w/2+124);
+    assert.equal(center(false),w/2+12);
+    assert.equal(center(false,true),w/2);
+    assert.equal(center(true)-center(false),112);
+  }
+  assert.equal(islandLeft(900,248,342,170,138),32);
+  assert.ok(islandLeft(900,248,342,244,138)>islandLeft(900,24,342,244,138));
+  assert.equal(islandLeft(900,0,410,270,138),0);
 });

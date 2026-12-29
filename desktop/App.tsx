@@ -2,14 +2,15 @@ import { Acceptance, type Review } from "./Acceptance";
 import { Night, type Report } from "./Night";
 import { Palette, Shortcuts, Finder, commands, keys, type Hit } from "./Tools";
 import { Backdrop, Button, Badge, Choice, glass, Mark, Nav, SidebarHandle, spring } from "./Flow";
-import { Clipboard, Image, Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, untracked, View } from "nsh";
+import { Clipboard, Image, LayoutAnimation, Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, Window } from "nsh/desktop";
 import process from "process";
 import { Wall, type Tile } from "./Wall";
+import { nextAlert, type Output } from "./islandState";
 import { Island, type Memory } from "./Island";
 import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
-import { reorder } from "./layout";
+import { islandLeft, railWidth, reorder } from "./layout";
 import { Connections, type Connection } from "./Connections";
 
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
@@ -72,10 +73,15 @@ function Join() {
 let wsClose=()=>{};
 function App() {
   const env=process.env;
+  const connecting=signal(true), output=signal<Output>({}), quietWave=signal(true);
   const online=signal(false), error=signal(""), page=signal<Page>("new"), tasks=signal<Task[]>([]);
   const primary=signal(""), secondary=signal(""), filter=signal(""), sidebar=signal(true), inspector=signal(true);
   const memory=signal<Memory>({ram:0,commit:0}), history=signal<History[]>([]), confirm=signal("");
-  const pending=signal<Candidate[]>([]),warning=signal(""),today=signal(0),narrow=signal(false);
+  const pending=signal<Candidate[]>([]),warning=signal(""),today=signal(-1);
+  const windowWidth=signal(1260), narrow=computed(()=>windowWidth()<1100);
+  const tight=computed(()=>page()==="terminal" && windowWidth()<1240);
+  const slot=signal({x:0,width:0});
+  const capsuleWidth=computed(()=>Math.min(slot().width,narrow()?138:188));
   const order=signal<string[]>([]),pin=signal(""),compact=signal(false),groups=signal<Record<string,string>>({}),group=signal("");
   const studio=signal(false);
   let initial:SavedLayout={},restoreView:SavedLayout|undefined;
@@ -111,11 +117,12 @@ function App() {
   const connected=new Set<string>();
   const overview=signal(true), paused=signal(false);
   const outputs=new Map<string, Tile["output"]>();
+  const stateLabel=(t:Task)=>!online()?"已断线":t.state==="idle" && output()[t.id]?"有输出":states[t.state]||t.state;
   const tiles=computed<Tile[]>(()=>filtered().map(t=>{
     const detail=isAI(t)
       ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
       :engineInfo(t.engine)[1]+"    ·    "+(t.cwd.split(/[\\/]/).pop()||t.cwd);
-    return {id:t.id,title:title(t),engine:t.engine,state:states[t.state]||t.state,detail:t.conflicts?.length?"共同修改 · "+t.conflicts[0]:needsHelp(t)&&t.notice?t.notice:detail,
+    return {id:t.id,title:title(t),engine:t.engine,state:()=>stateLabel(t),detail:t.conflicts?.length?"共同修改 · "+t.conflicts[0]:needsHelp(t)&&t.notice?t.notice:detail,
       warning:needsHelp(t),
       fallback:t.notice||(["queued","starting"].includes(t.state)?states[t.state]:"等待终端输出…"),
       output:outputs.get(t.id)!};
@@ -126,7 +133,7 @@ function App() {
 
   const outstanding=new Set<string>();
   function send(type:string, fields:Record<string,unknown>={}) {
-    if (ws?.readyState!==1) {
+    if (ws?.readyState!==1 || (type!=="hello" && !online())) {
       if(!["watch","view","resize","layout"].includes(type)) error.set("已断线，本次操作未发送");
       return;
     }
@@ -139,6 +146,7 @@ function App() {
     if(studio())send("layout",fields);
   }
   function applyLayout(s:SavedLayout){
+    quietWave.set(s.quietWave??true);
     sidebar.set(s.sidebar??true);inspector.set(s.inspector??true);paused.set(!!s.paused);
     overview.set(s.overview??true);compact.set(!!s.compact);pin.set(s.pin||"");
     order.set(s.order||[]);groups.set(s.groups||{});
@@ -193,6 +201,10 @@ function App() {
       defaults.set({...defaults(),...m.settings});
       if(!receivedDefaults) setup.set(draftOf(defaults()));
       receivedDefaults=true;
+      connecting.set(false); online.set(true); error.set(""); subscribe();
+      send("report");if(page()==="settings") send("connections",{profile:profile()});
+    } else if(m.type==="pulse"){
+      output.set(m.lanes);
     } else if (m.type==="tasks") {
       const ids=new Set(m.tasks.map((t:Task)=>t.id));
       for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
@@ -257,15 +269,13 @@ function App() {
   }
   function connect() {
     if (!env.SEAM_DESKTOP_PORT || !env.SEAM_DESKTOP_KEY) {
-      error.set("请从项目目录运行 seam desktop 连接后台"); return;
+      connecting.set(false);error.set("请从项目目录运行 seam desktop 连接后台"); return;
     }
     ws=new WebSocket("ws://127.0.0.1:"+env.SEAM_DESKTOP_PORT+"/desktop");
-    ws.onopen=()=>{send("hello",{key:env.SEAM_DESKTOP_KEY,workspace:env.SEAM_DESKTOP_CWD}); online.set(true); error.set(""); subscribe();
-      send("report");if(page()==="settings") send("connections",{profile:profile()});
-    };
+    ws.onopen=()=>send("hello",{key:env.SEAM_DESKTOP_KEY,workspace:env.SEAM_DESKTOP_CWD,pulse:true});
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
-    ws.onclose=()=>{online.set(false); subscribed=""; connected.clear();first=true;
+    ws.onclose=()=>{online.set(false);today.set(-1);connecting.set(false);output.set({}); subscribed=""; connected.clear();first=true;
       if(!closed) { error.set((outstanding.size?"有操作尚未确认，请核对，未自动重发。":"")+"正在重连，当前画面已暂停。若后台已退出，请重新打开 Seam 核对工作区。"); retry=setTimeout(connect,2000); }
     };
   }
@@ -274,7 +284,12 @@ function App() {
   cleanup(wsClose);
   connect();
 
-  const toggleSidebar=()=>{sidebar.update(v=>!v);saveLayout({sidebar:sidebar()});};
+  const rail=computed(()=>railWidth(sidebar(),focus()));
+  function toggleSidebar(){
+    LayoutAnimation.configureNext({duration:370,update:{type:"spring",springDamping:.92}});
+    sidebar.update(v=>!v);
+    saveLayout({sidebar:sidebar()});
+  }
   const back=()=>primary()?openTask(primary()):go(tasks().length?"studio":"new");
   async function previewClipboard(){
     const id=primary();
@@ -307,7 +322,7 @@ function App() {
     if(key==="sidebar")return toggleSidebar();
     if(key==="recovery")return review();
     if(key==="recent")return openTask(recent.find(id=>id!==primary() && tasks().some(t=>t.id===id))||"");
-    if(key==="help")return openTask(ordered().find(t=>t.id!==primary() && needsHelp(t))?.id||ordered().find(needsHelp)?.id||"");
+    if(key==="help")return openTask(nextAlert(summary(),primary()));
     if(key==="left"||key==="right")return screens.get(key==="left"?primary():secondary())?.focus();
     if(key==="focus"){if(primary()){openTask(primary());focus.update(v=>!v);}return;}
     if(key==="editor"||key==="cursor"){if(current())send("editor",{id:primary(),editor:key==="cursor"?"cursor":"code"});return;}
@@ -392,7 +407,7 @@ function App() {
       <View class="gap-4 p-4">
         <Text class={sub}>当前任务</Text>
         <Text style={{numberOfLines:2}} class="text-[17px] text-[#111111] font-semibold">{title(t())}</Text>
-        <Text style={{fontSize:13,color:color(t())}}>{"●  "+states[t().state]}</Text>
+        <Text style={{fontSize:13,color:color(t())}}>{"●  "+stateLabel(t())}</Text>
         <If when={isAI(t())}>
           <View class="flex-row items-center gap-3">
             <Gauge value={pct(t())}/>
@@ -536,7 +551,7 @@ function App() {
         role="button" onPress={()=>openTask(t().id)}>
         <View class="flex-row justify-between">
           <View class="flex-row gap-2 items-center"><Badge size={32} name={t().engine}/><Text class={sub}>{engineInfo(t().engine)[1]}</Text></View>
-          <Text style={{fontSize:12,color:color(t())}}>{"●  "+states[t().state]}</Text>
+          <Text style={{fontSize:12,color:color(t())}}>{"●  "+stateLabel(t())}</Text>
         </View>
         <Text style={{numberOfLines:1}} class="text-[16px] font-medium text-[#111111]">{title(t())}</Text>
         <Text style={{numberOfLines:1}} class={sub}>{t().cwd}</Text>
@@ -549,27 +564,33 @@ function App() {
     </View>;
   }
 
-  return <View class="flex-1 bg-[#dfdfdf]" onLayout={e=>narrow.set(e.bounds.size.width<1100)}><Backdrop/>
+  return <View class="flex-1 bg-[#dfdfdf]" onLayout={e=>windowWidth.set(e.bounds.size.width)}><Backdrop/>
     <View class="flex-row items-center h-[78px] px-5 gap-3" style={{zIndex:10}}>
-      <View class="flex-row items-center gap-2" style={{width:narrow()?38:196}}>
+      <View class="flex-row items-center gap-2" style={{width:narrow()?38:tight()?124:196}}>
         <Mark/><If when={!narrow()}><Text class="text-[23px] text-[#111111] font-semibold">Seam</Text></If>
       </View>
       <Nav index={["studio","history","terminal"].indexOf(page())} terminal={!!current()}
         go={i=>i===2?openTask(primary()):go(i===0?"studio":"history")}/>
-      <View class="flex-1"/>
-      <Island items={summary()} online={online()} open={openTask} memory={memory()}
-        pending={pending().length} review={review} today={today()} narrow={narrow()}/>
-      <View class="flex-1"/>
+      <View class="flex-1 min-w-0 h-[40px]" style={{zIndex:20}}
+        onLayout={e=>slot.set({x:e.bounds.origin.x,width:e.bounds.size.width})}>
+        <View class="absolute top-0 items-center" style={{width:capsuleWidth(),
+          left:islandLeft(windowWidth(),rail(),slot().x,slot().width,capsuleWidth())}}>
+          <Island items={summary()} online={online()} connecting={connecting()} open={openTask} memory={memory()}
+            output={output()} night={night()} paused={queuePaused()} quiet={quietWave()}
+            toggle={()=>{quietWave.update(v=>!v);saveLayout({quietWave:quietWave()});}}
+            pending={pending().length} review={review} today={today()} narrow={capsuleWidth()<180}/>
+        </View>
+      </View>
       <If when={page()==="terminal"}>
-        <If when={!!current() && isAI(current()!) && !secondary()}><Button label={inspector()?"收起面板":"任务面板"} run={()=>{inspector.update(v=>!v);saveLayout({inspector:inspector()});}}/></If>
-        <If when={!secondary() && !!current()?.pid}><Button label={confirm()==="done-"+primary()?"确认完成并结束":"完成"} run={()=>{
+        <If when={!!current() && isAI(current()!) && !secondary()}><Button tight={tight()} label={inspector()?"收起面板":"任务面板"} run={()=>{inspector.update(v=>!v);saveLayout({inspector:inspector()});}}/></If>
+        <If when={!secondary() && !!current()?.pid}><Button tight={tight()} label={confirm()==="done-"+primary()?"确认完成并结束":"完成"} run={()=>{
           if(confirm()!=="done-"+primary())confirm.set("done-"+primary());else{send("stop",{id:primary(),completed:true});confirm.set("");}
         }}/></If>
-        <Button label={confirm()===primary()?"确认结束进程":secondary()?"结束左侧任务":"结束任务"} danger={confirm()===primary()} run={()=>{
+        <Button tight={tight()} label={confirm()===primary()?"确认结束进程":secondary()?"结束左侧任务":"结束任务"} danger={confirm()===primary()} run={()=>{
           if(confirm()!==primary()) confirm.set(primary()); else {send("stop",{id:primary()});confirm.set("");}
         }}/>
       </If>
-      <Button label="＋ 新建" hot run={()=>go("new")}/>
+      <Button tight={tight()} label="＋ 新建" hot run={()=>go("new")}/>
     </View>
     <If when={warning() || (online() && !studio() && receivedDefaults)}>
       <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"当前连接的是旧版后台。任务结束后关闭所有窗口，等待 90 秒再打开可启用工作区恢复。"}</Text>
@@ -582,36 +603,38 @@ function App() {
     </If>
     <If when={error()}><Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{error()}</Text></If>
     <View class="flex-1 flex-row gap-3 pr-3">
-      <If when={sidebar() && !focus()}>
-        <View class="w-[212px] ml-3 -mr-3 gap-4 p-[13px]" style={glass}>
-          <Input class={input} placeholder="搜索任务" value={filter()} onChange={e=>filter.set(e.value)}/>
-          <View class="flex-row justify-between items-center">
-            <Text class={sub}>{"后台任务    "+tasks().length}</Text>
-            <If when={!!group()}><View role="button" onPress={()=>group.set("")}><Text class={sub}>清除分组 ×</Text></View></If>
-          </View>
-          <Scroll class="flex-1">
-            <View class="gap-1">
-              <Each of={filtered()} key={t=>t.id}>{t=>
-                <View class="flex-row items-center px-2 py-3 rounded-[20px] gap-2" style={{backgroundColor:t().id===primary()?"#ffffffdd":"#ffffff40"}}
-                  dragValue={t().id} onDrop={e=>{if(typeof e.value==="string")move(e.value,t().id);}}>
-                  <View class="flex-1 flex-row items-center gap-2" onPress={()=>openTask(t().id)} role="button"><Badge name={t().engine} size={28}/><View class="flex-1 gap-1">
-                    <Text style={{numberOfLines:1}} class="text-[#111111] text-[13px]">{title(t())}</Text>
-                    <Text style={{numberOfLines:1,fontSize:11,color:color(t())}}>{engineInfo(t().engine)[1]+"   ·   "+states[t().state]}</Text>
-                  </View></View>
-                  <If when={page()==="terminal" && t().id!==primary()}>
-                    <View onPress={()=>split(t().id)} role="button" accessibilityLabel="分屏">
-                      <Text class="p-1 text-[15px] text-[#202020]">{secondary()===t().id?"×":"◫"}</Text>
-                    </View>
-                  </If>
-                </View>}
-              </Each>
+      <If when={!focus()}>
+        <View class="flex-row justify-end overflow-hidden" style={{width:rail()}}>
+          <View class="w-[212px] shrink-0 gap-4 p-[13px]" style={glass} accessibilityElementsHidden={!sidebar()}>
+            <Input class={input} focusable={sidebar()} placeholder="搜索任务" value={filter()} onChange={e=>filter.set(e.value)}/>
+            <View class="flex-row justify-between items-center">
+              <Text class={sub}>{"后台任务    "+tasks().length}</Text>
+              <If when={!!group()}><View role="button" onPress={()=>group.set("")}><Text class={sub}>清除分组 ×</Text></View></If>
             </View>
-          </Scroll>
-          <If when={page()!=="new"}><Button label="API 设置" run={()=>go("settings")}/></If>
-          <Button label="命令面板" run={()=>palette.set(true)}/>
+            <Scroll class="flex-1">
+              <View class="gap-1">
+                <Each of={filtered()} key={t=>t.id}>{t=>
+                  <View class="flex-row items-center px-2 py-3 rounded-[20px] gap-2" style={{backgroundColor:t().id===primary()?"#ffffffdd":"#ffffff40"}}
+                    dragValue={t().id} onDrop={e=>{if(typeof e.value==="string")move(e.value,t().id);}}>
+                    <View class="flex-1 flex-row items-center gap-2" onPress={()=>openTask(t().id)} role="button"><Badge name={t().engine} size={28}/><View class="flex-1 gap-1">
+                      <Text style={{numberOfLines:1}} class="text-[#111111] text-[13px]">{title(t())}</Text>
+                      <Text style={{numberOfLines:1,fontSize:11,color:color(t())}}>{engineInfo(t().engine)[1]+"   ·   "+stateLabel(t())}</Text>
+                    </View></View>
+                    <If when={page()==="terminal" && t().id!==primary()}>
+                      <View onPress={()=>split(t().id)} role="button" accessibilityLabel="分屏">
+                        <Text class="p-1 text-[15px] text-[#202020]">{secondary()===t().id?"×":"◫"}</Text>
+                      </View>
+                    </If>
+                  </View>}
+                </Each>
+              </View>
+            </Scroll>
+            <If when={page()!=="new"}><Button label="API 设置" run={()=>go("settings")}/></If>
+            <Button label="命令面板" run={()=>palette.set(true)}/>
+          </View>
+          <SidebarHandle expanded={sidebar()} toggle={toggleSidebar}/>
         </View>
       </If>
-      <If when={!focus()}><SidebarHandle expanded={sidebar()} toggle={toggleSidebar}/></If>
       <If when={page()==="keys"}>
         <Shortcuts bindings={bindings()} back={back} save={values=>{
           const used=Object.values(values).filter(Boolean);

@@ -7,6 +7,18 @@ import serialize from "@xterm/addon-serialize";
 const sessions = new Map();
 let watched = new Set();
 
+// Batch all lanes in this host, including hidden terminals. No PTY text leaves here.
+const pulses = new Map();
+let pulseTimer;
+function pulse(slot, length) {
+  pulses.set(slot.id, Math.min(4096, (pulses.get(slot.id) || 0) + length));
+  if (!pulseTimer) pulseTimer = setTimeout(() => {
+    pulseTimer = null;
+    if (pulses.size) send("", "pulse", { lanes: Object.fromEntries(pulses) });
+    pulses.clear();
+  }, 400);
+}
+
 // The wall reads the already-rendered screen. It never attaches to or resizes a PTY.
 function preview(slot) {
   if (!watched.has(slot.id) || slot.previewTimer || !slot.live) return;
@@ -72,6 +84,7 @@ function destroy(slot) {
   dispose(slot.live);
   watched.delete(slot.id);
   clearTimeout(slot.previewTimer);
+  pulses.delete(slot.id);
   sessions.delete(slot.id);
 }
 
@@ -130,6 +143,7 @@ function spawn(slot, cmd) {
       if (slot.pending === t) {
         if (!t.timer) t.timer = setTimeout(() => activate(slot, t), 120);
       } else if (!t.closed && slot.live === t) {
+        pulse(slot, data.length);
         preview(slot);
         activity(slot,t);
         if (slot.attached && slot.ready) send(slot.id, "data", { data });

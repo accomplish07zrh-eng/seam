@@ -6,7 +6,7 @@ const label="text-[13px] text-[#303030]";
 const field="h-[44px] text-[14px] text-[#161616] rounded-[17px] bg-[#ffffffcc] px-4";
 export const keys:Record<string,string>={
   palette:"ctrl+shift+p",new:"ctrl+shift+t",studio:"ctrl+shift+o",sidebar:"ctrl+shift+b",recent:"ctrl+tab",
-  image:"ctrl+shift+v",find:"ctrl+shift+f",focus:"ctrl+shift+enter",left:"alt+left",right:"alt+right",
+  help:"ctrl+shift+j",image:"ctrl+shift+v",find:"ctrl+shift+f",focus:"ctrl+shift+enter",left:"alt+left",right:"alt+right",
   ...Object.fromEntries(Array.from({length:9},(_,i)=>["slot"+i,"alt+"+(i+1)]))
 };
 export const commands:Record<string,string>={

@@ -412,7 +412,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
         if self.task["state"] not in ("starting", "failed", "queued"):
             self.task["state"] = stage
         self.task.update(title=self.session_title, model=self.session_model, effort=self.session_effort,
-                         attention=attention, http=t.last_status_code, inputTokens=t.total_input_tokens,
+                         attention=attention, inFlight=bool(t.in_flight), http=t.last_status_code, inputTokens=t.total_input_tokens,
                          outputTokens=t.total_output_tokens, ready=not self._pending_requirement(),
                          **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
                          tokens=t.last_input_tokens, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
@@ -444,6 +444,8 @@ class Broker:
         self.supervisors = {}
         self.clients = {}
         self.watchers = {}
+        self.pulse_clients = set()
+        self.pulses = {}
         self.previews = {}
         self.node = None
         self.hosts = []
@@ -592,6 +594,12 @@ class Broker:
             async for line in host.stdout:
                 msg = json.loads(line)
                 tid, kind = msg["id"], msg["type"]
+                if kind == "pulse":
+                    now = time.monotonic()
+                    for lane, length in msg["lanes"].items():
+                        if self.owners.get(lane) is host:
+                            self.pulses[lane] = (now, length)
+                    continue
                 task = self.tasks.get(tid)
                 if not task or self.owners.get(tid) is not host:
                     continue
@@ -672,8 +680,16 @@ class Broker:
                 if sup:
                     await sup.close()
 
+    def recent_output(self, now):
+        # Independent of the supervisor's stall timer. Drop old hosts and stopped lanes.
+        self.pulses = {k:v for k,v in self.pulses.items()
+                       if k in self.owners and now - v[0] < 2}
+        return {k: 3 if n >= 1024 else 2 if n >= 128 else 1
+                for k, (_, n) in self.pulses.items()}
+
     async def publish(self):
         prev = {}
+        previous_output = {}
         while True:
             m = memory()
             if m:
@@ -702,6 +718,7 @@ class Broker:
                 self.last_active = time.monotonic()
             elif time.monotonic() - self.last_active > (240 if self.services else 90):
                 self.done.set()
+            output = self.recent_output(time.monotonic())
             for ws in list(self.clients):
                 if not ws.closed and raw != prev.get(ws):
                     try:
@@ -709,6 +726,13 @@ class Broker:
                         prev[ws] = raw
                     except (asyncio.TimeoutError, RuntimeError, ConnectionError):
                         await ws.close()
+                if ws in self.pulse_clients and not ws.closed and output != previous_output.get(ws, {}):
+                    try:
+                        await asyncio.wait_for(ws.send_json(dict(type="pulse", lanes=output)), 2)
+                        previous_output[ws] = output
+                    except (asyncio.TimeoutError, RuntimeError, ConnectionError):
+                        await ws.close()
+            previous_output = {w:r for w,r in previous_output.items() if w in self.pulse_clients}
             prev = {w: r for w, r in prev.items() if w in self.clients}
             await asyncio.sleep(.35)
 
@@ -810,6 +834,7 @@ class Broker:
         if tid in self.owners:
             with contextlib.suppress(ConnectionError):
                 await self.send(tid, type="stop")
+            self.pulses.pop(tid, None)
             self.owners.pop(tid,None)
         sup = self.supervisors.pop(tid, None)
         if sup:
@@ -1260,6 +1285,8 @@ class Broker:
             await ws.send_json(dict(type="defaults",fleet=True, settings=desktop_defaults(self.home), studio=True,
                                     shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
+            if hello.get("pulse"):
+                self.pulse_clients.add(ws)
             if self.studio.sessions:
                 await self.recovery(ws)
             async for frame in ws:
@@ -1284,6 +1311,7 @@ class Broker:
         except (asyncio.TimeoutError, ValueError, TypeError, ConnectionError):
             pass
         finally:
+            self.pulse_clients.discard(ws)
             self.scopes.pop(ws,None)
             self.searches.pop(ws,None)
             if ws in self.clients:
