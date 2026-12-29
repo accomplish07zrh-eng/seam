@@ -4,7 +4,7 @@ import { Palette, Shortcuts, Finder, commands, keys, type Hit } from "./Tools";
 import { Backdrop, Button, Badge, Choice, glass, Mark, Nav, SidebarHandle, spring } from "./Flow";
 import { Clipboard, Image, LayoutAnimation, Animated, AnimatedValue, Canvas, cleanup, computed, createMotion, effect, keymap, mount, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input, Terminal, type TerminalRef } from "nsh/base";
-import { Application, Window } from "nsh/desktop";
+import { Application, FileDialog, Window } from "nsh/desktop";
 import process from "process";
 import { Wall, type Tile } from "./Wall";
 import { nextAlert, type Output } from "./islandState";
@@ -461,6 +461,24 @@ function App() {
   }
 
   function NewTask() {
+    function setDirectory(path:string){
+      if(path!==cwd()){
+        cwd.set(path);
+        armCommand.set("");
+      }
+    }
+    async function chooseDirectory(){
+      const path=cwd().trim();
+      try{
+        const selected=await FileDialog.openFolder({
+          title:"选择工作目录",buttonLabel:"选择文件夹",
+          directory:/^(?:[a-z]:[\\/]|\\\\)/i.test(path)?path:null
+        });
+        if(selected)setDirectory(selected);
+      }catch{
+        error.set("无法打开文件夹选择器，请直接输入或粘贴工作目录。");
+      }
+    }
     const motion=createMotion({enter:"fadeInUp",duration:270});
     return <Scroll class="flex-1">
       <View class="items-center px-5 py-3">
@@ -477,7 +495,23 @@ function App() {
             </Each>
           </View>
 
-          <Input accessibilityLabel="工作目录" placeholder="工作目录" class={input} value={cwd()} onChange={e=>cwd.set(e.value)}/>
+          <View class="flex-row items-center h-[46px] rounded-[18px] pr-[6px] bg-[#ffffffba] border border-[#ffffffac]">
+            <Input accessibilityLabel="工作目录" placeholder="工作目录" value={cwd()} onChange={e=>setDirectory(e.value)}
+              class="flex-1 min-w-0 h-[44px] px-4 text-[14px] text-[#111111]"/>
+            <View role="button" accessibilityLabel="选择文件夹" onPress={()=>{void chooseDirectory();}}
+              class="flex-row shrink-0 items-center h-[34px] gap-2 px-3 rounded-[13px] bg-[#0000000a] hover:bg-[#00000015] active:bg-[#00000021]"
+              style={{cursor:"pointer"}}>
+              <Canvas class="w-[18px] h-[18px]" draw={c=>{
+                c.strokeStyle="#252525";c.lineWidth=1.45;c.lineJoin="round";
+                c.beginPath();c.moveTo(1.5,5);c.quadraticCurveTo(1.5,3,3.5,3);
+                c.lineTo(7,3);c.lineTo(9,5);c.lineTo(14.5,5);c.quadraticCurveTo(16.5,5,16.5,7);
+                c.lineTo(16.5,13);c.quadraticCurveTo(16.5,15,14.5,15);
+                c.lineTo(3.5,15);c.quadraticCurveTo(1.5,15,1.5,13);c.closePath();
+                c.moveTo(1.5,7.5);c.lineTo(16.5,7.5);c.stroke();
+              }}/>
+              <Text class="text-[13px] font-medium text-[#252525]">选择文件夹</Text>
+            </View>
+          </View>
           <If when={report()?.profiles?.length || profile()}>
             <View class="flex-row gap-2 flex-wrap items-center"><Text class={sub}>API 档案</Text>
               <Each of={["",...(report()?.profiles||[])]}>{n=><Button label={n()||"默认"} hot={profile()===n()} run={()=>profile.set(n())}/>}</Each>
