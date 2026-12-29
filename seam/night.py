@@ -2,7 +2,6 @@
 import os
 import time
 from datetime import datetime
-from pathlib import Path
 import re
 import shutil
 
@@ -78,7 +77,10 @@ def profiles(home):
 
 def report(studio,tasks):
     cutoff=time.time()-86400
+    from .workflow import public_plan
     rows=[dict(id=i,**v) for i,v in studio.results.items() if v["at"]>=cutoff and i not in tasks]
+    for row in rows:
+        row["plan"] = public_plan(row.get("plan", {}))
     return dict(type="report",finished=sorted(rows,key=lambda t:-t["at"]),
                 options=options(studio.options),profiles=profiles(studio.path.parent),
                 handoffs=studio.handoffs(),at=datetime.now().strftime("%m-%d  %H:%M"))

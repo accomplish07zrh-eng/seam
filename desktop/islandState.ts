@@ -2,6 +2,18 @@ export type Row = {
   id:string; title:string; state:string; notice?:string; rss?:number; warning:boolean;
   permission?:boolean; inFlight?:boolean; conflicts?:string[]; gitError?:string;
 };
+type RequestStatus = {state:string; http?:number; notice?:string; calls?:number; limitReached?:boolean};
+
+export function sessionLimit(t?:RequestStatus) {
+  if(!t || t.state!=="error") return false;
+  // Older brokers only expose the HTTP code, request count and stop notice.
+  return t.limitReached ?? (t.http===400 && ((t.calls||0)>=100 || /上游已停止本段|本段已到上游上限/.test(t.notice||"")));
+}
+
+export function showApiSettings(t?:RequestStatus) {
+  return !!t && !sessionLimit(t) && (t.http===401 || t.http===403 || /密钥|接口权限/.test(t.notice||""));
+}
+
 export type Output = Record<string,number>;
 export type Mode = "offline"|"connecting"|"idle"|"ready"|"request"|"output"|"busy"|
   "rolling"|"permission"|"attention"|"pressure"|"paused"|"done";

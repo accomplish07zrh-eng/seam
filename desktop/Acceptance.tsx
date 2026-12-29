@@ -2,10 +2,10 @@ import { cleanup, createMotion, signal, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button, glass, spring } from "./Flow";
 
-export type Review={busy:boolean;pending:{key:string;count:number}[];rows:{id:string;root:string;title:string;cwd:string}[];
+export type Review={busy:boolean;pending:{key:string;count:number}[];rows:{id:string;root:string;title:string;cwd:string;engine:string;race?:string;head?:string;seconds?:number;changed?:number}[];
   result?:{passed:boolean;branch?:string;head?:string;cwd?:string;log:string;stat?:string;pushed?:boolean}};
 const sub="text-[13px] text-[#535353]";
-export function Acceptance(p:{data:Review;send:(type:string,v?:Record<string,unknown>)=>void;back:()=>void}){
+export function Acceptance(p:{data:Review;comparison:{id:string;text:string};compare:(id:string)=>void;send:(type:string,v?:Record<string,unknown>)=>void;back:()=>void}){
   const ids=signal<string[]>([]),cmd=signal(""),armed=signal("");
   const m=createMotion({enter:{keyframes:{translateY:[14,0],opacity:[.5,1]},spring}});
   const timer=setInterval(()=>{if(p.data.busy || p.data.pending?.length)p.send("acceptance");},1500);
@@ -32,13 +32,25 @@ export function Acceptance(p:{data:Review;send:(type:string,v?:Record<string,unk
         </View>
       </If>
       <Each of={p.data.rows} key={t=>t.id}>{t=>
-        <View class="flex-row gap-3 items-center p-4 bg-[#ffffffaf] rounded-[21px]" role="button" onPress={()=>{
-          armed.set("");ids.update(v=>v.includes(t().id)?v.filter(i=>i!==t().id):[...v,t().id]);
+        <View class="gap-1"><View class="flex-row gap-3 items-center p-4 bg-[#ffffffaf] rounded-[21px]" role="button" onPress={()=>{
+          armed.set("");ids.update(v=>v.includes(t().id)?v.filter(i=>i!==t().id):
+            [...v.filter(i=>!t().race||p.data.rows.find(row=>row.id===i)?.race!==t().race),t().id]);
         }}>
           <Text class="text-[16px] text-[#191919]">{ids().includes(t().id)?String(ids().indexOf(t().id)+1):"○"}</Text>
           <View class="flex-1 gap-1"><Text class="text-[15px] text-[#171717]">{t().title}</Text>
+            <If when={t().head}><Text class={sub}>{(t().race?"候选组 "+t().race?.slice(0,6)+"  ·  ":"")+t().engine+"  ·  通过 "+t().head?.slice(0,10)+"  ·  测试 "+t().seconds+" 秒"+(t().changed!=null?"  ·  "+t().changed+" 文件":"")}</Text></If>
             <Text class={sub}>{t().root+"   /   seam/"+t().id}</Text>
           </View>
+        </View>
+        <If when={!!t().race}>
+          <View class="flex-row gap-2 items-center px-3">
+            <Button tight label={p.comparison.id===t().id?"收起差异":"查看差异"} run={()=>p.compare(p.comparison.id===t().id?"":t().id)}/>
+            <Text class={sub}>同组只选一个方案，点击候选可以切换。</Text>
+          </View>
+          <If when={p.comparison.id===t().id}><Scroll class="max-h-[320px] bg-[#181818] rounded-[18px]">
+            <Text class="font-mono text-[12px] text-white p-3" style={{userSelect:"text"}}>{p.comparison.text}</Text>
+          </Scroll></If>
+        </If>
         </View>}
       </Each>
       <If when={!!p.data.rows.length}>

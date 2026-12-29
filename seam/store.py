@@ -539,6 +539,7 @@ class SessionStore:
                 "synthesized": packet.synthesized,
                 "transcript_path": packet.transcript_path,
                 "opening_line": packet.opening_line,
+                "snapshot": packet.snapshot,
             },
         )
         _atomic_write_text(self.root / "handoffs" / f"part-{packet.part_index:03d}.md", packet.to_markdown())

@@ -35,6 +35,25 @@ def port_for(used):
     raise ValueError("没有空闲的本机端口")
 
 
+def lane_head(home, row):
+    plan, cwd, tid = row["plan"], Path(row["cwd"]), row["id"]
+    if (cwd.resolve() != (home / "worktrees" / tid / plan["sub"]).resolve()
+            or git(cwd, "branch", "--show-current") != "seam/" + tid
+            or git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") !=
+            git(plan["root"], "rev-parse", "--path-format=absolute", "--git-common-dir")):
+        raise ValueError("请核对工作树、分支和仓库")
+    if git(cwd, "status", "--porcelain", "-uall"):
+        raise ValueError(row["title"] + " 有未提交改动，请先提交")
+    return git(cwd, "rev-parse", "HEAD")
+
+
+def delivery_head(home, row):
+    tip = lane_head(home, row)
+    if row["plan"].get("strict") and tip != row.get("verifiedHead"):
+        raise ValueError(row["title"] + " 尚未通过当前提交的单路验收，请重新验收")
+    return tip
+
+
 def inherit_commits(home, plan, parents):
     """Compute a clean starting tree without checking out or editing a parent's branch."""
     root = Path(plan["root"])
@@ -43,16 +62,9 @@ def inherit_commits(home, plan, parents):
     for row in parents:
         parent = row["plan"]
         tid = row["id"]
-        cwd = Path(row["cwd"])
-        if (parent.get("root") != plan["root"] or
-                cwd.resolve() != (home / "worktrees" / tid / parent["sub"]).resolve() or
-                git(cwd, "branch", "--show-current") != "seam/" + tid or
-                git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") !=
-                git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")):
+        if parent.get("root") != plan["root"]:
             raise ValueError("前置任务需要来自同一仓库的独立分支")
-        if git(cwd, "status", "--porcelain", "-uall"):
-            raise ValueError(row["title"] + " 有未提交改动，请先提交")
-        tip = git(cwd, "rev-parse", "HEAD")
+        tip = delivery_head(home, row)
         common = git(root, "merge-base", start, tip)
         if common == start:
             start = tip
@@ -96,22 +108,34 @@ def lane_env(home, tid, plan):
     return env
 
 
-def changes(task):
+def changes(task, top=None):
     cwd, plan = task["cwd"],task["plan"]
     base = plan.get("start", plan.get("base","HEAD"))
-    top = git(cwd,"rev-parse","--show-toplevel")
+    top = top or git(cwd,"rev-parse","--show-toplevel")
     names = set(git(top,"diff","--no-renames","--name-only","-z",base,"--").split("\0"))
     names.update(git(top,"ls-files","--others","--exclude-standard","-z","--full-name").split("\0"))
     return sorted(names-{""})
 
 
 def inspect_tasks(tasks):
-    files, errors = {}, {}
+    files, errors, details = {}, {}, {}
     for task in tasks:
         if not task.get("plan",{}).get("root") or task["state"] in ("starting","queued"):
             continue
         try:
-            files[task["id"]] = changes(task)
+            tid = task["id"]
+            root = Path(task["cwd"])
+            top = Path(git(root, "rev-parse", "--show-toplevel"))
+            files[tid] = changes(task, top)
+            status = git(root, "status", "--porcelain", "--no-renames", "-uall", "-z")
+            marks = []
+            for name in files[tid][:80]:
+                try:
+                    marks.append((name, (top/name).stat().st_mtime_ns))
+                except OSError:
+                    marks.append((name, None))
+            details[tid] = dict(dirtyCount=len(status.rstrip("\0").split("\0")) if status else 0,
+                                fingerprint=(task.get("identity"), status[:4000], marks))
         except (ValueError,OSError,subprocess.TimeoutExpired):
             errors[task["id"]] = "无法核对 Git 变更"
     owners = {}
@@ -124,7 +148,7 @@ def inspect_tasks(tasks):
         if len(ids)>1:
             for i in ids:
                 conflicts[i].append(name)
-    return {i:dict(changed=len(names), conflicts=conflicts[i][:12], filesChanged=names[:80]) for i,names in files.items()} | {
+    return {i:dict(changed=len(names), conflicts=conflicts[i][:12], filesChanged=names[:80], **details.get(i, {})) for i,names in files.items()} | {
         i:dict(gitError=v) for i,v in errors.items()}
 
 
@@ -136,17 +160,10 @@ def integrate(home, rows, command, key, env):
     base = git(root,"rev-parse","HEAD")
     tips=[]
     for row in rows:
-        cwd=Path(row["cwd"])
         plan=row["plan"]
-        tid=row["id"]
         if Path(plan["root"])!=root or plan["mode"] not in ("worktree","isolated"):
             raise ValueError("请选择同一个仓库的工作树")
-        if cwd.resolve()!=(home/"worktrees"/tid/plan["sub"]).resolve() or git(cwd,"branch","--show-current")!="seam/"+tid:
-            raise ValueError(row["title"]+" · 请核对工作树和分支")
-        status=git(cwd,"status","--porcelain","-uall")
-        if status:
-            raise ValueError(row["title"]+" · 请先提交改动\n"+status[:700])
-        tip=git(cwd,"rev-parse","HEAD")
+        tip=delivery_head(home,row)
         if tip==plan["base"]:
             raise ValueError(row["title"]+" · 尚无新提交")
         if git(root,"merge-base",plan["base"],base)!=plan["base"]:

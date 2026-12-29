@@ -1,3 +1,4 @@
+import { Workflow } from "./Workflow";
 import { BatchEditor, BatchBar, type GroupInfo } from "./BatchEditor";
 import { aiEngine, buildBatch, emptyPlan, taskCount } from "./batchPlan";
 import { Acceptance, type Review } from "./Acceptance";
@@ -9,7 +10,7 @@ import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, FileDialog, Window } from "nsh/desktop";
 import process from "process";
 import { Wall, type Tile } from "./Wall";
-import { nextAlert, type Output } from "./islandState";
+import { nextAlert, sessionLimit, showApiSettings, type Output } from "./islandState";
 import { Island, type Memory } from "./Island";
 import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
 import { islandLeft, railWidth, reorder } from "./layout";
@@ -19,8 +20,9 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
-  limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
-  inheritError?:string; plan?:{inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
+  http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
+  reviewUsed?:number; checkState?:string; checkNote?:string; repairsUsed?:number; verifiedHead?:string;
+  inheritError?:string; plan?:{reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
   calls: number; tokens: number; replies: number; tools: number; automatic: number;
@@ -32,7 +34,7 @@ const engines = [
   ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
   ["cmd", "CMD"], ["wsl", "WSL"],
 ];
-const states: Record<string,string> = { completed:"已完成",waiting: "待处理", running: "工作中", idle: "就绪", rolling: "正在交接",
+const states: Record<string,string> = { checking:"验收中",completed:"已完成",waiting: "待处理", running: "工作中", idle: "就绪", rolling: "正在交接",
   starting: "启动中", queued: "排队中", failed: "启动失败", error: "请求异常", cooldown: "等待重试" };
 const engineInfo = (e: string) => engines.find(r => r[0] === e) || [e,e];
 const isAI = (t: Task) => ["codex", "claude", "gemini"].includes(t.engine);
@@ -97,8 +99,9 @@ function App() {
   const defaults=signal<Settings>({auto:true,limit:5,goal:"",goalEnabled:false,softCalls:85,softTokens:215000});
   const setup=signal(draftOf(defaults()));
   let receivedDefaults=false,fleet=false;
-  const record=signal(""), recordTitle=signal("");
+  const record=signal(""), recordTitle=signal(""), trailId=signal(""), archivedTrail=signal(false);
   const headReview=signal<{sid:string;head:string;text:string}|null>(null);
+  const workflows=signal(false), comparison=signal({id:"",text:""});
   const plan=signal(emptyPlan()), modern=signal(false), groupsInfo=signal<GroupInfo[]>([]);
   const planning=signal(""), suggestion=signal(""), notebook=signal<string[]>([]), creating=signal(false);
   const count=computed(()=>taskCount(plan(),engine()));
@@ -131,7 +134,11 @@ function App() {
     const ai=aiEngine(engine());
     const settings=ai?parseDraft(setup()):{};
     if(typeof settings==="string"){advanced.set(true);error.set(settings);return;}
-    const command=mode()!=="shared"?testCommand().trim():"";
+    if(!workflows()&&(data.strict||data.workflow||data.rules||data.race)){
+      error.set("旧后台不支持工作流，请在任务结束后重启后台");return;
+    }
+    if(data.strict&&mode()==="shared"){error.set("单路验收需要独立工作树或独立环境");return;}
+    const command=mode()!=="shared"&&!data.race?testCommand().trim():"";
     const base={testCommand:command,engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,
       profile:ai?profile():"",mode:mode(),after:after()};
     if(!base.cwd){error.set("请先选择工作目录");return;}
@@ -142,7 +149,7 @@ function App() {
     }
     const payload=modern()?{...base,...data,inherit}:{...base,count:data.count,serial:data.serial,prompts:data.jobs.map(j=>j.prompt).join("\n")};
     const check=JSON.stringify(payload);
-    if((command||data.count>1||data.jobs[0].prompt)&&armCommand()!==check){armCommand.set(check);return;}
+    if((command||data.strict||data.count>1||data.jobs[0].prompt)&&armCommand()!==check){armCommand.set(check);return;}
     armCommand.set("");creating.set(true);send("new",payload);
   }
   const current=computed(()=>tasks().find(t=>t.id===primary()));
@@ -159,7 +166,7 @@ function App() {
   const connected=new Set<string>();
   const overview=signal(true), paused=signal(false);
   const outputs=new Map<string, Tile["output"]>();
-  const stateLabel=(t:Task)=>!online()?"已断线":t.state==="idle" && output()[t.id]?"有输出":states[t.state]||t.state;
+  const stateLabel=(t:Task)=>!online()?"已断线":sessionLimit(t)?"已达会话上限":t.state==="idle" && output()[t.id]?"有输出":states[t.state]||t.state;
   const tiles=computed<Tile[]>(()=>filtered().map(t=>{
     const detail=isAI(t)
       ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
@@ -179,7 +186,7 @@ function App() {
       if(!["watch","view","resize","layout"].includes(type)) error.set("已断线，本次操作未发送");
       return;
     }
-    const receipt=["new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
+    const receipt=["check_lane","cancel_lane","new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
       ?Date.now().toString(36)+"-"+Math.random().toString(36).slice(2):undefined;
     if(receipt) outstanding.add(receipt);
     ws.send(JSON.stringify({type,...fields,receipt}));
@@ -211,6 +218,10 @@ function App() {
     send("view",{ids});
     for (const id of ids) if (sizes.has(id)) send("resize",{id,...sizes.get(id)});
   }
+  function openTrail(id:string, archived=false){
+    trailId.set(id);archivedTrail.set(archived);recordTitle.set("执行记录");record.set("读取中…");
+    go("record");send("trail",{id});
+  }
   function openTask(id:string,x?:number,y?:number) {
     if (!id) return;
     origin=x!==undefined && y!==undefined?{x,y}:undefined;
@@ -236,7 +247,7 @@ function App() {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
-      modern.set(!!m.batchV2);fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
+      workflows.set(!!m.workflows);modern.set(!!m.batchV2);fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
       if(first)bindings.set({...keys,...m.shortcuts});
       studio.set(!!m.studio);pending.set([]);
       if(first){initial=m.layout||{};applyLayout(initial);}
@@ -250,7 +261,7 @@ function App() {
       notebook.set(m.names);
       if(m.draft){
         const d=m.draft;
-        clearPlan();plan.set(d.plan);engine.set(d.engine);cwd.set(d.cwd);name.set(d.name);
+        clearPlan();plan.set({...emptyPlan(),...d.plan});engine.set(d.engine);cwd.set(d.cwd);name.set(d.name);
         mode.set(d.mode);profile.set(d.profile);setup.set(d.setup);testCommand.set(d.command);
         advanced.set(true);draftDirty.set(true);
       }
@@ -293,6 +304,11 @@ function App() {
     } else if (m.type==="draft"){
       engine.set(m.engine);cwd.set(m.cwd);name.set(m.title+" · 接手");setup.set({...setup(),goal:m.goal,goalEnabled:true});
       clearPlan();mode.set("shared");advanced.set(true);go("new");
+    } else if(m.type==="trail"&&m.id===trailId()&&recordTitle()==="执行记录"){record.set(m.text);
+    } else if(m.type==="candidate"&&comparison().id===m.id){comparison.set(m);
+    } else if(m.type==="experience"&&m.cwd===cwd()){
+      if(m.action==="read"&&m.rules){plan.set({...plan(),rules:m.rules});draftDirty.set(true);}
+      error.set(m.message);
     } else if (m.type==="acceptance"){reviewData.set(m);
     } else if (m.type==="report"){report.set(m);
     } else if (m.type==="probe"){probe.set(m);
@@ -427,6 +443,20 @@ function App() {
       <If when={task()?.notice}><Text class="text-[#f0cc9a] px-4 py-2 text-[12px]">{task()?.notice}</Text></If>
       <If when={task()?.plan?.port}><Text class="px-4 py-1 text-[12px] text-[#cccccc]">{(task()?.branch||"准备工作树")+"    ·    PORT "+task()?.plan?.port+"    ·    "+(task()?.changed||0)+" 个文件"}</Text></If>
       <If when={task()?.conflicts?.length || task()?.gitError}><Text class="px-4 text-[12px] text-[#ffca95]">{task()?.gitError||"共同修改    "+task()?.conflicts?.join("    ")}</Text></If>
+      <If when={workflows()&&!secondary()}>
+        <View class="flex-row items-center gap-2 px-4 py-1">
+          <Button tight label="执行记录" run={()=>openTrail(id)}/>
+          <If when={task()?.plan?.strict&&!!task()?.pid}>
+            <Button tight label={task()?.state==="checking"?"取消验收":confirm()==="verify-"+id?"确认验收并消耗额度":task()?.checkState?"重新验收":"开始验收"}
+              run={()=>{
+                if(task()?.state==="checking"){send("cancel_lane",{id});return;}
+                if(task()?.plan?.reviewer&&confirm()!=="verify-"+id){confirm.set("verify-"+id);return;}
+                confirm.set("");send("check_lane",{id});
+              }}/>
+          </If>
+          <Text class="text-[12px] text-[#dedede]">{(task()?.plan?.workflow||"")+(task()?.plan?.reviewer?"   审查 "+(task()?.reviewUsed||0)+" 次":"")+(task()?.plan?.repairs?"   返工 "+(task()?.repairsUsed||0)+"/"+task()?.plan?.repairs:"")}</Text>
+        </View>
+      </If>
       <If when={task()?.inheritError}><Button label="重新核对前置提交" run={()=>send("recheck",{id})}/></If>
       <If when={task()?.state==="queued" && task()?.plan?.after?.length}><Button label={confirm()==="release-"+id?"确认跳过等待和继承":"解除前置依赖"} run={()=>{
         if(confirm()!=="release-"+id){confirm.set("release-"+id);return;}confirm.set("");send("release",{id});
@@ -437,7 +467,18 @@ function App() {
       <If when={task()?.retrySwap}>
         <View class="flex-row items-center px-4 py-1"><Button label="重试启动交接段" run={()=>send("retry_swap",{id})}/></View>
       </If>
-      <If when={(task()?.state==="error" && !task()?.limitReached) || task()?.notice?.includes("密钥")}>
+      <If when={sessionLimit(task())}>
+        <View class="flex-row items-center px-4 py-1 gap-2">
+          <Button label={confirm()==="resume-"+id+"-"+task()?.part?"确认换段并继续":"用本地交接记录续接"} run={()=>{
+            if(!sessionLimit(task()))return;
+            const key="resume-"+id+"-"+task()?.part;
+            if(confirm()!==key){confirm.set(key);return;}
+            confirm.set("");send("action",{id,name:"new_part"});
+          }}/>
+          <Text class="text-[12px] text-[#dedede]">已达会话上限，换段会启动新会话。</Text>
+        </View>
+      </If>
+      <If when={showApiSettings(task())}>
         <View class="flex-row items-center px-4 py-1"><Button label="检查 API 设置" run={()=>go("settings")}/></View>
       </If>
       <View class="flex-1 p-[12px]">
@@ -460,7 +501,7 @@ function App() {
     const t=()=>p.task;
     const armed=signal(false);
     const draft=signal(draftOf(t()));
-    const saved=computed(()=>JSON.stringify([t()?.id,t()?.auto,t()?.limit,t()?.goalEnabled,t()?.goal,t()?.softCalls,t()?.softTokens]));
+    const saved=computed(()=>JSON.stringify([t()?.id,t()?.part,t()?.auto,t()?.limit,t()?.goalEnabled,t()?.goal,t()?.softCalls,t()?.softTokens]));
     effect(()=>{saved(); untracked(()=>{if(t()) {armed.set(false);draft.set(draftOf(t()));}});});
     const dirty=computed(()=>!!t() && JSON.stringify(draft())!==JSON.stringify(draftOf(t())));
     const motion=createMotion({enter:{keyframes:{translateX:[25,0],opacity:[.4,1]},spring}});
@@ -483,7 +524,7 @@ function App() {
             <Text class={sub}>{"会话消息         "+(t().users||0)+" / 2"}</Text>
             <Text class="text-[11px] text-[#535353]">{"手动提交 "+(t().manual||0)+"   ·   自动发送 "+(t().automatic||0)}</Text>
           </View>
-          <If when={t().limitReached}>
+          <If when={sessionLimit(t())}>
             <Text class={sub}>本段已达到上游上限，可用交接记录接续。</Text>
           </If>
           <If when={t().used!==undefined}>
@@ -587,7 +628,7 @@ function App() {
           <Input accessibilityLabel="任务名称" class={input} placeholder="任务名称（可选）" value={name()} onChange={e=>name.set(e.value)}/>
           <BatchEditor plan={plan()} engine={engine()} change={v=>{plan.set(v);draftDirty.set(true);}}
             planning={!!planning()} suggestion={suggestion()} dismiss={()=>suggestion.set("")}
-            accept={()=>{plan.set({...plan(),kind:"split",text:suggestion(),engines:{},needs:{}});draftDirty.set(true);suggestion.set("");}}
+            accept={()=>{plan.set({...plan(),kind:"split",race:false,text:suggestion(),engines:{},needs:{}});draftDirty.set(true);suggestion.set("");}}
             suggest={()=>{
               if(!online()||planning())return;
               if(!modern()){error.set("请在空闲时重启后台以启用 AI 分工");return;}
@@ -612,7 +653,16 @@ function App() {
             </View>
             <Text class={sub}>{plan().inherit?"接收同一仓库的前置分支。未提交或有冲突时暂停。":"仍从创建任务时的提交开始，不带入前置改动。"}</Text>
           </If>
-          <If when={aiEngine(engine())&&plan().kind!=="manual"}>
+          <If when={aiEngine(engine())&&workflows()}>
+            <Workflow plan={plan()} count={count()} shared={mode()==="shared"} switchTree={()=>mode.set("worktree")}
+              change={v=>{plan.set({...plan(),...v});draftDirty.set(true);confirm.set("");}}
+              remember={action=>{
+                if(!cwd().trim()){error.set("请先选择工作目录");return;}
+                if(confirm()!==action+cwd()){confirm.set(action+cwd());error.set(action==="save"?"再次点击，用当前规则覆盖此目录的项目经验。空内容会删除记录。":"再次点击，用此目录的项目经验替换当前规则。");return;}
+                confirm.set("");send("experience",{cwd:cwd(),action,rules:plan().rules});
+              }}/>
+          </If>
+          <If when={!workflows()&&aiEngine(engine())&&plan().kind!=="manual"}>
             <View class="flex-row gap-2 items-center flex-wrap">
               <Button tight hot={plan().finish} label="AI 确认完成" run={()=>plan.set({...plan(),finish:true})}/>
               <Button tight hot={!plan().finish} label="手动确认" run={()=>plan.set({...plan(),finish:false})}/>
@@ -625,7 +675,7 @@ function App() {
             <If when={notebook().includes("")}><Button tight label="恢复草稿" run={()=>send("notebook",{load:true})}/></If>
           </View>
           <If when={advanced()}>
-          <If when={mode()!=="shared"}>
+          <If when={mode()!=="shared"&&!(aiEngine(engine())&&plan().race)}>
             <Input class={input} placeholder="可选 · 全部完成后自动试合并并运行的可信验收命令" value={testCommand()} onChange={e=>{testCommand.set(e.value);armCommand.set("");}}/>
             <If when={testCommand().trim()}><Text class={sub}>完成后将在集成目录以本机权限执行，关闭窗口仍会运行。可从联合验收页取消等待。</Text></If>
           </If>
@@ -664,7 +714,8 @@ function App() {
           <If when={!!armCommand()}>
             <Text class={sub}>{count()+" 路  ·  "+(count()>1?(plan().sequence==="serial"?"串行":plan().sequence==="parallel"?"并行":"依赖调度"):"单任务")+
               (aiEngine(engine())&&plan().kind!=="manual"?"  ·  启动后发送指令并消耗额度":"  ·  等待手动输入")+
-              (mode()!=="shared"&&testCommand().trim()?"  ·  全部完成后执行验收命令":"")}</Text>
+              (aiEngine(engine())&&plan().strict?"  ·  每路执行 "+plan().laneCommand.slice(0,90)+(plan().laneCommand.length>90?"…":"")+(plan().reviewer&&plan().kind!=="manual"?"  ·  发送代码给 "+plan().reviewer+" 审查":"")+(plan().kind!=="manual"?"  ·  返工上限 "+plan().repairs:""):"")+
+              (mode()!=="shared"&&testCommand().trim()&&!plan().race?"  ·  全部完成后执行验收命令":"")}</Text>
           </If>
           <View class="flex-row items-center gap-2 flex-wrap">
             <Button hot label={creating()?"正在创建…":armCommand()?"确认启动 "+count()+" 路":count()>1?"启动 "+count()+" 路任务":aiEngine(engine())&&plan().kind!=="manual"?"启动任务":"打开 "+engineInfo(engine())[1]} run={launch}/>
@@ -718,7 +769,7 @@ function App() {
       </View>
       <If when={page()==="terminal"}>
         <If when={!!current() && isAI(current()!) && !secondary()}><Button tight={tight()} label={inspector()?"收起面板":"任务面板"} run={()=>{inspector.update(v=>!v);saveLayout({inspector:inspector()});}}/></If>
-        <If when={!secondary() && !!current()?.pid}><Button tight={tight()} label={confirm()==="done-"+primary()?"确认完成并结束":"完成"} run={()=>{
+        <If when={!secondary() && !!current()?.pid && (!current()?.plan?.strict||current()?.state==="completed")}><Button tight={tight()} label={confirm()==="done-"+primary()?"确认完成并结束":"完成"} run={()=>{
           if(confirm()!=="done-"+primary())confirm.set("done-"+primary());else{send("stop",{id:primary(),completed:true});confirm.set("");}
         }}/></If>
         <Button tight={tight()} label={confirm()===primary()?"确认结束进程":secondary()?"结束左侧任务":"结束任务"} danger={confirm()===primary()} run={()=>{
@@ -727,8 +778,8 @@ function App() {
       </If>
       <Button tight={tight()} label="＋ 新建" hot run={()=>go("new")}/>
     </View>
-    <If when={warning() || (online() && (!studio() || !loggedHandoffs() || !modern()) && receivedDefaults)}>
-      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，批量调度需要新版后台。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
+    <If when={warning() || (online() && (!studio() || !loggedHandoffs() || !modern() || !workflows()) && receivedDefaults)}>
+      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，工作流与单路验收需要新版后台。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
     </If>
     <If when={pending().length>0 && (page()==="new" || page()==="history" || page()==="studio")}>
       <View class="flex-row items-center gap-3 mx-4 mb-2 rounded-full bg-[#ffffffaa] pl-4 pr-1 py-1">
@@ -814,8 +865,8 @@ function App() {
         }} back={()=>go((previous==="terminal" || previous==="record") && !current()?"studio":previous)}/>
         </View>
       </If>
-      <If when={page()==="acceptance" && reviewData()}><Acceptance data={reviewData()!} send={send} back={back}/></If>
-      <If when={page()==="night" && report()}><Night report={report()!} rows={summary()} open={openTask} back={back} save={options=>send("policy",{options})}/></If>
+      <If when={page()==="acceptance" && reviewData()}><Acceptance data={reviewData()!} comparison={comparison()} compare={id=>{comparison.set({id,text:"读取中…"});if(id)send("candidate",{id});}} send={send} back={back}/></If>
+      <If when={page()==="night" && report()}><Night trail={workflows()?id=>openTrail(id,true):undefined} report={report()!} rows={summary()} open={openTask} back={back} save={options=>send("policy",{options})}/></If>
       <If when={page()==="new"}><NewTask/></If>
       <View class="flex-row gap-3 flex-1 min-w-0" style={{display:page()==="terminal"?"flex":"none"}}>
         <Each of={visible()} key={id=>id}>{id=><TerminalPane id={id()}/>}</Each>
@@ -852,7 +903,7 @@ function App() {
       <If when={page()==="record"}>
         <View class="flex-1 gap-3 p-4">
           <View class="flex-row items-center gap-4">
-            <Button label="返回终端" run={()=>openTask(primary())}/><Text class="text-[#111111]">{recordTitle()}</Text>
+            <Button label={archivedTrail()&&recordTitle()==="执行记录"?"返回值守":"返回终端"} run={()=>archivedTrail()&&recordTitle()==="执行记录"?go("night"):openTask(primary())}/><Text class="text-[#111111]">{recordTitle()}</Text>
           </View>
           <If when={recordTitle().includes("交接卡")}>
             <View class="flex-row flex-wrap items-center gap-2"><Text class={sub}>从此段拟定接手任务，保留原会话和文件</Text>

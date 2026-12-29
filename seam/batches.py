@@ -75,7 +75,6 @@ def split_result(text):
 
 async def suggest(creds, engine, goal):
     """One explicit, text-only planning request. No tools or repository access."""
-    base, key, fmt, model = settings(creds, dict(engine=engine), saving=True)
     if not goal.strip() or len(goal) > 8000:
         raise ValueError("请填写 1 至 8000 字的项目目标")
     for secret in creds.all_secret_keys():
@@ -85,6 +84,14 @@ async def suggest(creds, engine, goal):
             "只输出任务正文，每项首行写职责，随后写修改范围、依赖和验收标准。"
             "任务内部允许换行，任务之间留一个空行。不要前言、代码围栏或项目符号，"
             "每项最多 1800 字。不要执行任务或请求密钥。\n\n" + redact_text(goal))
+    return split_result(await request_text(creds, engine, text))
+
+
+async def request_text(creds, engine, text):
+    base, key, fmt, model = settings(creds, dict(engine=engine), saving=True)
+    for secret in creds.all_secret_keys():
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
     if fmt == "auto":
         fmt = "responses" if "pirten.com" in base.lower() and model.lower().startswith("gpt-") else "messages"
     headers = {"Authorization": "Bearer " + key}
@@ -106,7 +113,7 @@ async def suggest(creds, engine, goal):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as client:
             async with client.post(base + path, headers=headers, json=body, allow_redirects=False) as resp:
                 if resp.status != 200:
-                    raise ValueError(f"分工请求失败 · HTTP {resp.status}")
+                    raise ValueError(f"模型请求失败 · HTTP {resp.status}")
                 data = json.loads(await resp.read())
         if fmt == "responses":
             result = "".join(c["text"] for m in data["output"] for c in m.get("content", [])
@@ -122,8 +129,8 @@ async def suggest(creds, engine, goal):
             raise TypeError
     except (KeyError, TypeError, IndexError, AttributeError, json.JSONDecodeError, aiohttp.ClientError,
             TimeoutError, UnicodeError) as e:
-        raise ValueError("分工请求超时或未返回可用的文本") from e
+        raise ValueError("模型请求超时或未返回可用的文本") from e
     for secret in creds.all_secret_keys():
         if secret:
             result = result.replace(secret, "[REDACTED]")
-    return split_result(redact_text(result))
+    return redact_text(result).strip()

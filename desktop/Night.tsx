@@ -8,7 +8,7 @@ type Row={id:string;title:string;state:string;rss?:number;cpu?:number;children?:
   notice?:string;attempts?:number;errors?:number;cost?:number;warning:boolean;manual?:number;users?:number;ready?:boolean;loop?:boolean};
 const muted="text-[12px] text-[#555555]", dark="text-[14px] text-[#191919]";
 const fields=[["reserve","预留内存 · MiB"],["disk","磁盘下限 · MiB"],["retries","异常恢复上限"],["perInput","每百万输入单价"],["perOutput","每百万输出单价"],["budget","当前用量提醒金额"]];
-export function Night(p:{report:Report;rows:Row[];open:(id:string)=>void;save:(options:Policy)=>void;back:()=>void}){
+export function Night(p:{trail?:(id:string)=>void;report:Report;rows:Row[];open:(id:string)=>void;save:(options:Policy)=>void;back:()=>void}){
   const m=createMotion({enter:{keyframes:{translateY:[13,0],opacity:[.6,1]},spring}});
   const prefs=signal({...p.report.options});
   const done=computed(()=>p.report.finished.filter(t=>t.status==="completed").length+p.rows.filter(t=>t.state==="completed").length);
@@ -52,6 +52,6 @@ export function Night(p:{report:Report;rows:Row[];open:(id:string)=>void;save:(o
         <If when={r().manual!==undefined && !r().ready}><Text class={muted}>{"交接准备中    会话消息 "+(r().users||0)+" / 2，需满足 16 次回复与工具调用"}</Text></If>
       </View>}
     </Each>
-    <Each of={p.report.finished}>{t=><Text class={muted}>{new Date(t().at*1000).toLocaleTimeString()+"    "+(t().status==="completed"?"完成":"关闭")+"    "+t().title}</Text>}</Each>
+    <Each of={p.report.finished}>{t=><View class="flex-row gap-2 items-center"><Text class={muted+" flex-1"}>{new Date(t().at*1000).toLocaleTimeString()+"    "+(t().status==="completed"?"完成":"关闭")+"    "+t().title}</Text><If when={!!p.trail}><Button tight label="执行记录" run={()=>p.trail?.(t().id)}/></If></View>}</Each>
   </View></Scroll>;
 }

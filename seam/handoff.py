@@ -44,14 +44,16 @@ class HandoffPacket:
     synthesized: bool = False
     transcript_path: str | None = None
     opening_line: str = ""
+    snapshot: str = ""
 
     def to_markdown(self) -> str:
+        snapshot = f"- Seam · {self.snapshot}\n" if self.snapshot else ""
         tline = f"- Prior transcript: {self.transcript_path}\n" if self.transcript_path else ""
         return (
             f"# Checkpoint — Part {self.part_index} ({self.status})\n\n"
             f"- Reason: {self.reason}\n"
             f"- Synthesized fallback: {self.synthesized}\n"
-            f"{tline}"
+            f"{tline}{snapshot}"
             f"- Redacted secret rules: {', '.join(self.redacted_rules) or 'none'}\n\n"
             f"```xml\n{self.raw_xml}\n```\n"
         )
@@ -154,6 +156,8 @@ def build_invisible_rollover_instructions(
             "- 读取代码时基于 <anchors> 精准按行号切片，避免整文件重复盲读。",
             "- 严格遵守 <ruled_out> 中的约束，不要重复踩已排除的坑。",
         ]
+        if packet.snapshot:
+            rules.append(f"- 本机快照（继续前核对当前版本） {packet.snapshot}")
         if packet.transcript_path:
             rules.append(
                 f"- 如需查阅上一段更详细的命令输出或排查细节，可按需读取脱敏轨迹：`{packet.transcript_path}`。"

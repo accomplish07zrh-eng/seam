@@ -2,6 +2,27 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { buildBatch, emptyPlan, splitTasks, taskCount } from "../desktop/batchPlan.ts";
 
+test("strict delivery uses explicit budgets and requires a local gate",()=>{
+  const p={...emptyPlan(),kind:"same" as const,text:"api",strict:true,reviewer:"claude",repairs:"2"};
+  assert.equal(typeof buildBatch(p,"codex"),"string");
+  const passed=buildBatch({...p,laneCommand:"npm test"},"codex");
+  assert.ok(typeof passed!=="string" && passed.finish && passed.repairs===2 && passed.reviewLimit===3);
+  assert.equal(typeof buildBatch({...p,laneCommand:"npm test",repairs:"11"},"codex"),"string");
+  const shell=buildBatch({...p,laneCommand:"echo oops"},"cmd");
+  assert.ok(typeof shell!=="string" && !shell.strict && !shell.laneCommand && !shell.reviewer && !shell.repairs);
+});
+test("candidate groups require a common brief and parallel scheduling",()=>{
+  const p={...emptyPlan(),kind:"same" as const,text:"api",strict:true,laneCommand:"npm test",count:"2",race:true};
+  assert.equal(typeof buildBatch(p,"gemini"),"object");
+  assert.equal(typeof buildBatch({...p,sequence:"serial"},"gemini"),"string");
+  assert.equal(typeof buildBatch({...p,kind:"split"},"gemini"),"string");
+});
+test("custom workflow cannot launch without instructions",()=>{
+  const p={...emptyPlan(),kind:"same" as const,text:"api",workflow:"自定义"};
+  assert.equal(typeof buildBatch(p,"codex"),"string");
+  const plan=buildBatch({...p,rules:" first verify "},"codex");
+  assert.ok(typeof plan!=="string" && plan.rules==="first verify");
+});
 test("blank lines delimit tasks, not hard returns or wrapped text",()=>{
   assert.deepEqual(splitTasks("\r\n A\r\nB  \r\n \t \r\n\r\nC\nD \n\n"),["A\nB","C\nD"]);
   assert.deepEqual(splitTasks(" \n\n\t "),[]);

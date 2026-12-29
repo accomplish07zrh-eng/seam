@@ -107,6 +107,8 @@ def test_caps_pause_and_backfill(tmp_path, monkeypatch):
             await b.dispatch(c, shell_request(tmp_path, count=16, parallelism=6, jobs=[{}] * 16))
             await b.queue.join()
             rows = list(b.tasks.values())
+            # Queue completion precedes the asynchronous PTY started event on busy hosts.
+            await until(lambda: all(t.get("pid") for t in rows[:6]))
             assert sum(bool(t.get("pid")) for t in rows) == 6
             group = rows[0]["plan"]["batch"]
             await b.dispatch(c, dict(type="batch", batch=group, action="pause"))

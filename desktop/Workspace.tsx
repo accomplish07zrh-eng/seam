@@ -2,7 +2,7 @@ import { computed, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button, Badge } from "./Flow";
 
-export type Candidate={sid:string;engine:string;title:string;cwd:string;branch:string|null;part:number;reason:string};
+export type Candidate={sid:string;engine:string;title:string;cwd:string;branch:string|null;part:number;reason:string;snapshot?:string};
 export type SavedLayout={sidebar?:boolean;inspector?:boolean;compact?:boolean;quietWave?:boolean;paused?:boolean;overview?:boolean;
   primary?:string;secondary?:string;pin?:string;order?:string[];groups?:Record<string,string>;terminal?:boolean};
 const panel="rounded-[24px] bg-[#ffffff99] px-4 py-3 gap-3 flex-row items-center";
@@ -31,6 +31,7 @@ export function Recovery(p:{inspect:(sid:string)=>void;rows:Candidate[];back:()=
               <Text class={title} style={{numberOfLines:1}}>{(r().reason?"跳过   ":selected().includes(r().sid)?"✓   ":"未选   ")+r().title}</Text>
               <Text class={sub} style={{numberOfLines:1}}>{(r().branch||"本地")+"   ·   第 "+r().part+" 段   ·   "+r().cwd}</Text>
               <Text class={sub}>{r().sid}</Text>
+              <If when={r().snapshot}><Text class={sub}>{r().snapshot}</Text></If>
               <If when={r().reason}><Text class="text-[12px] text-[#a14a27]">{r().reason}</Text></If>
             </View>
           </View>

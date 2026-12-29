@@ -1,12 +1,10 @@
 """Recovery and live failure tests use temp folders and local mock terminals only."""
 import asyncio
-import json
 import os
 import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 import aiohttp
 import pytest
@@ -177,7 +175,9 @@ def test_alerts_never_resubmit(tmp_path):
     asyncio.run(run())
 
 
-def test_failed_swap_retry_is_single_use(tmp_path):
+def test_failed_swap_retry_is_single_use(tmp_path, monkeypatch):
+    memory = {"free": 4096, "available": 512}
+    monkeypatch.setattr(desktop, "memory", lambda: memory)
     async def run():
         broker = Broker(tmp_path)
         fake = BinaryInfo("codex", "fake","0","mock")
@@ -198,6 +198,10 @@ def test_failed_swap_retry_is_single_use(tmp_path):
             with pytest.raises(ValueError):
                 await broker.dispatch(None,msg)
             sup.proxy.telemetry.in_flight = 0
+            with pytest.raises(ValueError, match="内存"):
+                await broker.dispatch(None,msg)
+            assert task["retrySwap"] and len(sent) == 2
+            memory["available"] = 4096
             await asyncio.gather(broker.dispatch(None,msg),broker.dispatch(None,msg))
             assert len(sent)==3 and sent[-1]["part_index"]==sent[-2]["part_index"]==2
             assert sup.part_index==2 and task["state"]=="starting" and not task["retrySwap"]

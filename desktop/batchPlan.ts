@@ -2,11 +2,12 @@ export type Distribution = "manual" | "same" | "split";
 export type Plan = {
   kind:Distribution; text:string; count:string; sequence:"parallel"|"serial"|"custom";
   concurrency:"smart"|"fixed"|"all"; slots:string; inherit:boolean; finish:boolean;
+  workflow:string; rules:string; strict:boolean; laneCommand:string; repairs:string; reviewer:string; reviewLimit:string; race:boolean;
   engines:Record<number,string>; needs:Record<number,string>;
 };
 export function emptyPlan():Plan {
   return {kind:"manual",text:"",count:"1",sequence:"parallel",concurrency:"smart",slots:"4",
-    inherit:true,finish:true,engines:{},needs:{}};
+    inherit:true,finish:true,engines:{},needs:{},workflow:"",rules:"",strict:false,laneCommand:"",repairs:"0",reviewLimit:"3",reviewer:"",race:false};
 }
 export function splitTasks(input:string) {
   return input.replace(/\r\n?/g,"\n").trim().split(/\n(?:[^\S\n]*\n)+/).map(t=>t.trim()).filter(Boolean);
@@ -35,5 +36,16 @@ export function buildBatch(plan:Plan, engine:string){
     if(needs.some(n=>!Number.isInteger(n)||n<1||n>=i))return "第 "+i+" 路只能等待编号更小的任务";
     jobs.push({engine:ai&&count>1?plan.engines[i]||engine:engine,prompt,needs:[...new Set(needs)]});
   }
-  return {count,jobs,serial,parallelism,finish:kind!=="manual"&&plan.finish};
+  const assigned=kind!=="manual", strict=!!plan.strict && ai;
+  const race=assigned && !!plan.race;
+  if(race&&(!strict||kind!=="same"||count<2||plan.sequence!=="parallel"))return "多方案对比需要统一指令、至少两路并行和单路验收";
+  if(strict&&!plan.laneCommand.trim())return "请填写单路验收命令";
+  if(strict&&assigned&&!/^(?:[0-9]|10)$/.test(plan.repairs))return "每路自动返工次数应为 0 至 10";
+  if(strict&&assigned&&plan.reviewer&&(!/^\d+$/.test(plan.reviewLimit)||!Number.isSafeInteger(Number(plan.reviewLimit))))return "自动审查上限应为非负整数";
+  if(assigned&&plan.workflow==="自定义"&&!plan.rules.trim())return "请输入或导入工作流规则";
+  if(assigned&&[...plan.rules].length>6000)return "工作流规则最多 6000 字";
+  return {count,jobs,serial,parallelism,finish:assigned&&(strict||plan.finish),
+    workflow:assigned?plan.workflow:"",rules:assigned?plan.rules.trim():"",strict,race,
+    laneCommand:strict?plan.laneCommand.trim():"",repairs:strict&&assigned?Number(plan.repairs):0,
+    reviewLimit:strict&&assigned&&plan.reviewer?Number(plan.reviewLimit):0,reviewer:strict&&assigned?plan.reviewer:""};
 }

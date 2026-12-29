@@ -1882,8 +1882,12 @@ class WorkspaceSupervisor:
             existing = self.store.load_handoff_for_part(old_part)
             if existing and not existing.synthesized:
                 return existing
+        pkt.snapshot = self._handoff_snapshot()
         self.store.save_handoff(pkt)
         return pkt
+
+    def _handoff_snapshot(self) -> str:
+        return ""
 
     async def _can_archive_part(self, reason: str, is_auto: bool) -> bool:
         return True

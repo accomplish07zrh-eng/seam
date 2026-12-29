@@ -23,6 +23,7 @@ export function BatchEditor(p:{
       if(Object.keys(d().engines).length||Object.keys(d().needs).length)note.set("任务数量或分工方式已变化，请重新核对引擎和依赖。");
       next.engines={};next.needs={};
     }
+    if(next.kind!=="same"||taskCount(next,p.engine)<2)next.race=false;
     p.change(next);
   }
   const indexes=computed(()=>Array.from({length:details()||d().sequence==="custom"?n():0},(_,i)=>i+1));
@@ -64,8 +65,8 @@ export function BatchEditor(p:{
       <View class={row}>
         <Text class={sub}>执行顺序</Text>
         <Button tight label="并行" hot={d().sequence==="parallel"} run={()=>patch({sequence:"parallel"})}/>
-        <Button tight label="串行" hot={d().sequence==="serial"} run={()=>patch({sequence:"serial"})}/>
-        <Button tight label="自定义依赖" hot={d().sequence==="custom"} run={()=>patch({sequence:"custom"})}/>
+        <Button tight label="串行" hot={d().sequence==="serial"} run={()=>patch({sequence:"serial",race:false})}/>
+        <Button tight label="自定义依赖" hot={d().sequence==="custom"} run={()=>patch({sequence:"custom",race:false})}/>
       </View>
       <If when={d().sequence==="serial"}><Text class={sub}>从第 1 路开始。前一路完成才启动下一路，失败或关闭会暂停后续任务。</Text></If>
       <If when={d().sequence!=="serial"}>
@@ -110,14 +111,14 @@ export function BatchEditor(p:{
   </View>;
 }
 
-export type GroupInfo={batch:string;title:string;total:number;queued:number;done:number;retry:number;tokens:number;cost:number;paused:boolean};
+export type GroupInfo={batch:string;title:string;total:number;queued:number;done:number;checking:number;blocked:number;repairing:number;retry:number;tokens:number;cost:number;paused:boolean};
 export function BatchBar(p:{groups:GroupInfo[];action:(batch:string,action:string)=>void}){
   const confirm=signal("");
   return <Scroll class="max-h-[116px]"><Each of={p.groups} key={g=>g.batch}>{g=>
     <View class="flex-row items-center mx-4 my-1 px-3 py-1 gap-2 rounded-[20px] bg-[#ffffff99]">
       <View class="flex-1">
         <Text class="text-[13px] font-medium text-[#151515]">{g().title+"   ·   完成 "+g().done+" / "+g().total+"   ·   排队 "+g().queued}</Text>
-        <Text class={sub}>{"累计输入与输出 "+g().tokens+" tokens"+(g().cost?"   ·   估算 "+g().cost:"")}</Text>
+        <Text class={sub}>{(g().checking?"验收中 "+g().checking+"   ":"")+(g().blocked?"待处理 "+g().blocked+"   ":"")+(g().repairing?"返工 "+g().repairing+"   ":"")+g().tokens+" tokens"+(g().cost?"   ·   估算 "+g().cost:"")}</Text>
       </View>
       <If when={g().retry>0}><Button tight label={confirm()===g().batch?"确认重试":"重试 "+g().retry+" 路"} run={()=>{
         if(confirm()!==g().batch){confirm.set(g().batch);return;}

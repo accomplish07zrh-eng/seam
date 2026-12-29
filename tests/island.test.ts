@@ -1,6 +1,21 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { nextAlert, status, wave, type Mode, type Row } from "../desktop/islandState.ts";
+import { nextAlert, sessionLimit, showApiSettings, status, wave, type Mode, type Row } from "../desktop/islandState.ts";
+
+test("distinguishes session exhaustion on legacy brokers from auth and request errors",()=>{
+  const old={state:"error",http:400,calls:103,notice:"上游已停止本段，请检查进度和交接条件"};
+  assert.ok(sessionLimit(old));
+  assert.ok(sessionLimit({...old,calls:60}));
+  assert.ok(sessionLimit({...old,notice:""}));
+  assert.ok(!showApiSettings(old));
+  assert.ok(!sessionLimit({...old,limitReached:false}));
+  assert.ok(!sessionLimit({...old,state:"running",limitReached:true}));
+  assert.ok(!sessionLimit({...old,calls:3,notice:"HTTP 400"}));
+  assert.ok(!showApiSettings({...old,calls:3,notice:"HTTP 400"}));
+  assert.ok(showApiSettings({...old,http:401,notice:"请检查密钥"}));
+  assert.ok(showApiSettings({state:"waiting",notice:"尚未配置此引擎的密钥"}));
+  assert.ok(!showApiSettings({...old,http:503,notice:"请稍后重试"}));
+});
 
 const base={online:true,connecting:false,items:[] as Row[],output:{},pending:0,paused:false,night:false,joined:false};
 const row=(id:string,state="idle",warning=false)=>({id,title:id,state,warning});
