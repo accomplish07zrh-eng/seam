@@ -16,7 +16,7 @@ if (-not $ReuseUI) {
 $dist = Join-Path $PSScriptRoot 'dist'
 $build = Join-Path $PSScriptRoot 'target'
 $out = Join-Path $dist 'SeamDesktop'
-python -m PyInstaller --noconfirm --onedir --windowed --exclude-module numpy --exclude-module PIL --exclude-module pydantic --exclude-module matplotlib --exclude-module IPython --exclude-module scipy --name SeamDesktop --paths . --log-level WARN --workpath $build --specpath $build --distpath $dist --icon "$dist/Seam/nsh/icon.ico" desktop/launcher.py
+python -m PyInstaller --noconfirm --log-level WARN --workpath $build --distpath $dist desktop/portable.spec
 Assert-BuildSuccess
 New-Item -ItemType Directory -Path "$out/desktop/dist","$out/host-node/node_modules/@lydell","$out/host-node/node_modules/@xterm" -Force | Out-Null
 Copy-Item -LiteralPath "$dist/Seam" -Destination "$out/desktop/dist" -Recurse -Exclude '*.map','bundle.js'
@@ -30,4 +30,5 @@ foreach ($module in '@lydell/node-pty','@lydell/node-pty-win32-x64','@xterm/head
 $nshRoot = Split-Path (Split-Path (Get-Command nsh.exe).Source)
 Copy-Item -LiteralPath "$nshRoot/LICENSE-APACHE" -Destination "$out/NSH-LICENSE.txt"
 Copy-Item -LiteralPath desktop/README.md -Destination "$out/README.md"
+Copy-Item -LiteralPath desktop/shared-control.md -Destination "$out/shared-control.md"
 Compress-Archive -Path $out -DestinationPath "$dist/SeamDesktop-win-x64.zip" -Force

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, shared
 from .config import EngineName, HandoffThresholds, SeamSessionConfig
 from .isolation import default_seam_home
 from .orchestrator import DualEngineOrchestrator, OrchestratorHooks
@@ -175,6 +175,8 @@ class SeamMcpServer:
         self._codex_cmd = codex_cmd
         self._claude_cmd = claude_cmd
         self._gemini_cmd = gemini_cmd
+        self.desktop_only = False
+        self.actor = "agent"
         self._sessions: dict[str, _ManagedSession] = {}
         self._write_lock = asyncio.Lock()
 
@@ -186,6 +188,7 @@ class SeamMcpServer:
 
     async def run_stdio(self) -> None:
         loop = asyncio.get_running_loop()
+        waiting = set()
         try:
             while True:
                 line = await loop.run_in_executor(None, sys.stdin.buffer.readline)
@@ -200,7 +203,16 @@ class SeamMcpServer:
                     continue
                 if not isinstance(msg, dict):
                     continue
-                await self._handle_message(msg)
+                params = msg.get("params") or {}
+                if msg.get("method")=="tools/call" and isinstance(params,dict) and params.get("name") in (
+                        "seam_desktop_events","seam_desktop_wait"):
+                    job=asyncio.create_task(self._handle_message(msg))
+                    waiting.add(job)
+                    job.add_done_callback(waiting.discard)
+                else:
+                    await self._handle_message(msg)
+            if waiting:
+                await asyncio.gather(*waiting)
         finally:
             for ms in list(self._sessions.values()):
                 await ms.orch.close()
@@ -212,6 +224,7 @@ class SeamMcpServer:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         if method == "initialize":
+            self.actor = str((params.get("clientInfo") or {}).get("name") or "agent")[:40]
             await self._send(
                 {
                     "jsonrpc": "2.0",
@@ -230,7 +243,7 @@ class SeamMcpServer:
             await self._send({"jsonrpc": "2.0", "id": rid, "result": {}})
             return
         if method == "tools/list":
-            await self._send({"jsonrpc": "2.0", "id": rid, "result": {"tools": _MCP_TOOLS}})
+            await self._send({"jsonrpc": "2.0", "id": rid, "result": {"tools": shared.TOOLS if self.desktop_only else shared.TOOLS + _MCP_TOOLS}})
             return
         if method == "tools/call":
             name = str(params.get("name") or "")
@@ -271,6 +284,10 @@ class SeamMcpServer:
         return ms
 
     async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name.startswith("seam_desktop_"):
+            return await shared.mcp_call(self.seam_home, self.actor, name, args)
+        if self.desktop_only:
+            raise ValueError("Use seam_desktop_* for shared tasks")
         if name == "seam_start_session":
             raw_eng = str(args.get("engine") or "codex")
             engine: EngineName = raw_eng if raw_eng in ("codex", "claude", "gemini") else "codex"  # type: ignore[assignment]
@@ -428,7 +445,8 @@ class SeamMcpServer:
         raise ValueError(f"Unknown MCP tool: {name}")
 
 
-def run_mcp_server_cli(seam_home: Path | None = None) -> int:
+def run_mcp_server_cli(seam_home: Path | None = None, desktop_only=False) -> int:
     srv = SeamMcpServer(seam_home=seam_home)
+    srv.desktop_only = desktop_only
     asyncio.run(srv.run_stdio())
     return 0

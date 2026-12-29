@@ -203,7 +203,10 @@ function handle(cmd) {
     slot = { id, cols: cmd.cols || 100, rows: cmd.rows || 30, past: "", attached: cmd.attached || false };
     sessions.set(id, slot);
   }
-  if (!slot) return;
+  const acknowledge = ok => {
+    if (cmd.token) send(id, "submitted", { token: cmd.token, ok });
+  };
+  if (!slot) return acknowledge(false);
   const t = slot.live;
   switch (cmd.type) {
     case "spawn_pty": spawn(slot, cmd); break;
@@ -223,13 +226,34 @@ function handle(cmd) {
         term.proc.resize(slot.cols, slot.rows);
       }
       break;
+    case "screen": {
+      if (!t) break;
+      const buffer = t.screen.buffer.active, lines = [];
+      for (let i=buffer.length-1; i>=0 && lines.length<cmd.lines; --i) {
+        const text=buffer.getLine(i)?.translateToString(true) || "";
+        if (text || lines.length) lines.unshift(text);
+      }
+      send(slot.id,"screen",{token:cmd.token,text:lines.join("\n").slice(-40000)});
+      break;
+    }
     case "send_pty_input":
-      if (t && !slot.pending) t.proc.write(cmd.text);
+      if (!t || t.closed || slot.pending) return acknowledge(false);
+      t.proc.write(cmd.text);
+      acknowledge(true);
       break;
     case "submit_pty_prompt":
-      if (!t || slot.pending) break;
-      t.proc.write("\x1b[200~" + cmd.text.replace(/[\r\n]+/g, " ") + "\x1b[201~");
-      setTimeout(() => { if (!t.closed && slot.live === t) t.proc.write("\r"); }, 350);
+      if (!t || t.closed || slot.pending || (cmd.token && (t.permission || t.loop))) return acknowledge(false);
+      t.proc.write("\x1b[200~" + (cmd.multiline ? cmd.text : cmd.text.replace(/[\r\n]+/g, " ")) + "\x1b[201~");
+      setTimeout(() => {
+        if (t.closed || slot.live !== t || slot.pending || (cmd.token && (t.permission || t.loop))) return acknowledge(false);
+        try {
+          t.proc.write("\r");
+          acknowledge(true);
+        } catch (e) {
+          if (cmd.token) acknowledge(false);
+          else send(id, "error", {message:e.message});
+        }
+      }, 350);
       break;
     case "stop": destroy(slot); break;
   }

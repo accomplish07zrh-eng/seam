@@ -25,6 +25,7 @@ from .redact import redact_text
 from .store import list_all_sessions, list_trashed, move_session
 from .providers import connection_url, settings as provider_settings, check_provider
 from . import batches, projects, night, workflow, budget, skills, reviewer, outcomes
+from .control import Control
 from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay
 from .workspace_host import WorkspaceSupervisor
@@ -409,6 +410,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 self.task["state"] = "starting"
             if kind == "submit_pty_prompt":
                 if self.task.get("permission") or self.task.get("loop"):
+                    if payload.get("token"):
+                        raise ValueError("终端状态已变化，请检查授权或错误提示")
                     self.handoff_blocked="需要人工核对，已取消自动提交"
                     self._second_turn_sent=False
                     self._cooldown_resume_at=0
@@ -452,6 +455,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
         missing = self._pending_requirement() if near and self.auto_enabled and not exhausted else ""
         notice = self.notice
         attention = False
+        self.task["_noProgress"] = False
         if not self.creds.connection(self.engine)[1]:
             notice = "尚未配置此引擎的密钥，请打开 API 设置，保存后重新打开任务。"
             attention = True
@@ -470,8 +474,9 @@ class DesktopSupervisor(WorkspaceSupervisor):
         elif self.task.get("loop"):
             stage,notice="waiting","检测到重复错误，请核对终端后继续"
         elif self.handoff_blocked:
-            stage, notice = "waiting", self.handoff_blocked
+            stage, notice, attention = "waiting", self.handoff_blocked, True
         elif t.in_flight and t.last_activity_ts and time.time()-t.last_activity_ts >= 180:
+            self.task["_noProgress"] = True
             attention = True
             notice = f"请求仍在进行，已 {int((time.time()-t.last_activity_ts)//60)} 分钟没有响应数据，未打断"
         elif self._part_confirmed_complete:
@@ -496,6 +501,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
         elif t.last_response_has_tool_call and not t.in_flight and t.last_activity_ts and time.time()-max(
                 t.last_activity_ts, self.task.get("outputAt", 0), self._last_user_input_ts) >= 300:
             attention = not self.task.get("cpu")
+            self.task["_noProgress"] = attention
             notice = "子进程仍有 CPU 活动，继续等待" if not attention else "工具调用后 5 分钟没有新输出，请检查命令或授权提示"
         elif notice.startswith("上游 HTTP ") and t.last_status_code == 200:
             self.notice = notice = ""
@@ -558,6 +564,7 @@ class Broker:
             with contextlib.suppress(ValueError,OSError):
                 self.integration=json.loads(reveal(json.loads(self.review_log.read_text(encoding="utf8"))))
         self.verifying = False
+        self.review_ids = []
         self.lane_checks = {}
         self.key = secrets.token_urlsafe(32)
         self.tasks = {}
@@ -585,6 +592,7 @@ class Broker:
         self.done = asyncio.Event()
         self.jobs = []
         self.host_lost = False
+        self.control = Control(self)
 
     async def start(self):
         node = str(ROOT / "node.exe") if FROZEN else shutil.which("node")
@@ -767,6 +775,10 @@ class Broker:
                             lines = self.sanitize(tid,"\n".join(msg["lines"])).splitlines()
                             with contextlib.suppress(ConnectionError,RuntimeError,asyncio.TimeoutError):
                                 await asyncio.wait_for(ws.send_json(dict(type="matches", id=tid, lines=lines)),2)
+                elif kind in ("screen","submitted"):
+                    future = self.control.receipts.get(msg["token"])
+                    if future and not future.done():
+                        future.set_result(msg["text"] if kind=="screen" else msg["ok"])
                 elif kind == "activity":
                     task.update(outputAt=time.time(), loop=bool(msg.get("loop")), permission=bool(msg.get("permission")))
                 elif kind == "exit":
@@ -791,6 +803,8 @@ class Broker:
                     if task.get("swapping") and sup and sup.last_rollover_summary and not sup.proxy.telemetry.api_calls:
                         task["retrySwap"] = True
                 elif kind == "started":
+                    task.pop("_typing", None)
+                    task.pop("_submittedUntil", None)
                     if task.pop("swapping", False):
                         self.studio.handoffs(True)
                     task.update(state="idle", part=msg["part"], pid=msg["pid"], permission=False, outputAt=time.time())
@@ -1088,9 +1102,14 @@ class Broker:
                         t["budgetStep"] = meter.limit.get(t["budgetKey"], 0)
                 t["cost"] = round((t.get("lifetimeInput",0)*self.prefs["perInput"]+t.get("lifetimeOutput",0)*self.prefs["perOutput"])/1e6,4)
             self.maybe_review()
+            activity = self.control.activity
+            activity.observe(self.tasks)
+            self.control.watches.tick()
+            activity.flush()
             rows = [{k:v for k,v in t.items() if k not in ("firstPrompt", "expected", "plan") and not k.startswith("_")}
                     | {"plan": workflow.public_plan(t["plan"])} for t in self.tasks.values()]
-            raw = json.dumps(dict(type="tasks", tasks=rows, batches=self.batch_report(), memory=m, warning=self.studio.warning,
+            raw = json.dumps(dict(type="tasks", tasks=rows, activityCursor=activity.cursor,
+                                  notifications=sum(r["state"]!="waiting" for r in self.control.watches.rows.values()), batches=self.batch_report(), memory=m, warning=self.studio.warning,
                                   today=self.studio.handoffs(),night=self.prefs["night"],pausedQueue=self.prefs["paused"]),
                              ensure_ascii=False)
             if rows or self.clients or self.verifying:
@@ -1250,6 +1269,7 @@ class Broker:
             self.lane_checks[tid].cancel()
             await asyncio.gather(self.lane_checks[tid], return_exceptions=True)
         if status:
+            self.control.activity.emit("system","Seam","closed","任务已退出",task)
             if task["state"]=="completed":
                 status="completed"
             if status!="completed":
@@ -1288,6 +1308,7 @@ class Broker:
                 await asyncio.wait_for(host.wait(), 3)
         for guard in self.host_guards.values():
             guard.close()
+        self.control.activity.flush()
         self.host_guards.clear()
         self.guard.close()
 
@@ -1321,6 +1342,9 @@ class Broker:
         self.tasks[tid] = dict(id=tid, engine=engine, cwd=str(cwd.resolve()), sid=sid,
                                title=msg.get("title") or (row["title"] if sid else cwd.name or engine),
                                label=msg.get("title", ""), state="queued", part=1, goal=msg.get("goal", ""), settings=settings)
+        if saved or queued_id:
+            origin = saved or msg
+            self.tasks[tid].update({k:origin[k] for k in ("creator","lastActor","agentTurns","revision") if k in origin})
         self.tasks[tid]["firstPrompt"]=msg.get("firstPrompt","") if not sid else ""
         self.tasks[tid]["plan"] = (saved or msg).get("plan", {}).copy()
         plan = self.tasks[tid]["plan"]
@@ -1364,6 +1388,7 @@ class Broker:
                     r["reason"] = str(exc)
             remaining.append(r)
         await ws.send_json(dict(type="recovery", rows=remaining, started=started, layout=self.studio.layouts.get(self.scopes.get(ws),self.studio.layout)))
+        return started
 
     async def watch(self, ws, ids):
         # Preview access never grants input/resize access. Share one screen reader across windows.
@@ -1400,6 +1425,7 @@ class Broker:
         if self.verifying:
             raise ValueError("正在验收，请等待本次结果")
         self.verifying=True
+        self.review_ids=[row["id"] for row in rows]
         self.integration=None
         async def verify():
             try:
@@ -1409,7 +1435,9 @@ class Broker:
                 self.integration=dict(passed=False,log=redact_text(str(e)))
             finally:
                 self.verifying=False
+            self.integration["ids"] = self.review_ids
             self.save_review()
+            self.control.watches.tick()
         self.jobs.append(asyncio.create_task(verify()))
 
     def save_review(self):
@@ -1501,7 +1529,7 @@ class Broker:
             return
         if op in ("report","policy"):
             if op=="policy":
-                self.prefs=night.options(msg["options"])
+                self.prefs=night.options({**self.prefs, **msg["options"]})
                 self.studio.options.update(self.prefs)
                 self.studio.save()
             await ws.send_json(night.report(self.studio,self.tasks))
@@ -1563,8 +1591,7 @@ class Broker:
                 if any(t.get("sid") == msg["sid"] for t in self.tasks.values()):
                     raise ValueError("任务仍在运行")
                 self.studio.mark(msg["sid"], "completed" if msg.get("completed") else "discarded")
-            await self.recovery(ws, set(msg["sids"]) if op == "restore" else ())
-            return
+            return await self.recovery(ws, set(msg["sids"]) if op == "restore" else ())
         if op in ("connections", "save_connection"):
             profile = msg.get("profile","")
             path = night.profile_path(self.home,profile)
@@ -1667,7 +1694,7 @@ class Broker:
                     raise ValueError("恢复任务需要单独选择一个会话")
                 tid = self.add(dict(sid=msg["sid"]))
                 await ws.send_json(dict(type="created", id=tid))
-                return
+                return [tid]
             jobs = batches.assignments(msg, AI)
             count = len(jobs)
             mode = msg.get("mode", "shared")
@@ -1754,7 +1781,7 @@ class Broker:
             for tid in batch:
                 self.queue.put_nowait(tid)
             await ws.send_json(dict(type="created", batch=True) if count > 1 else dict(type="created", id=batch[0]))
-            return
+            return batch
         if op == "watch":
             await self.watch(ws, msg["ids"])
             return
@@ -1942,7 +1969,7 @@ class Broker:
                 self.scopes[ws]=scope
                 if not self.studio.layouts:
                     self.studio.layouts[scope]=self.studio.layout.copy()
-            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, batchV2=True, workflows=True, engineering=True, settings=desktop_defaults(self.home), studio=True,
+            await ws.send_json(dict(type="defaults",sharedControl=True,fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, batchV2=True, workflows=True, engineering=True, settings=desktop_defaults(self.home), studio=True,
                                     shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
             if hello.get("pulse"):
@@ -1964,7 +1991,7 @@ class Broker:
                             self.receipts[seq] = True
                             if len(self.receipts)>2048:
                                 self.receipts.pop(next(iter(self.receipts)))
-                        await self.dispatch(ws, msg)
+                        await self.control.dispatch(ws, msg)
                         if seq:
                             await ws.send_json(dict(type="ack", receipt=seq))
                     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -2036,8 +2063,14 @@ async def serve(home):
         if broker.done.is_set():
             raise web.HTTPServiceUnavailable()
         return await broker.connect(request)
+    async def control(request):
+        if broker.done.is_set():
+            raise web.HTTPServiceUnavailable()
+        return await broker.control.handle(request)
+
     app = web.Application()
     app.router.add_get("/desktop", connect)
+    app.router.add_post("/control", control)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     state = home / "desktop.json"
@@ -2045,7 +2078,7 @@ async def serve(home):
         await broker.start()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
-        info = dict(pid=os.getpid(), port=runner.addresses[0][1], key=broker.key)
+        info = dict(pid=os.getpid(), port=runner.addresses[0][1], key=broker.key, sharedControl=True)
         atomic_write_text(state, json.dumps(info))
         state.chmod(0o600)
         restarted = None

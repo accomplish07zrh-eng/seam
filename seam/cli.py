@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--soft-calls", type=int, default=None, help="Soft rollover call threshold (default: saved pref or 85)")
     p.add_argument("--soft-tokens", type=int, default=None, help="Soft rollover input token threshold (default: 215000)")
-    p.add_argument("command", nargs="?", default=None, help="Subcommand: desktop | codex | claude | gemini | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
+    p.add_argument("command", nargs="?", default=None, help="Subcommand: control | desktop | codex | claude | gemini | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
     p.add_argument("args", nargs=argparse.REMAINDER, help="Subcommand arguments")
     return p
 
@@ -186,6 +186,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     seam_home = (ns.seam_home or default_seam_home()).expanduser().resolve()
     cmd = (ns.command or "").lower()
     sub_args: list[str] = list(ns.args or [])
+    if cmd in ("control", "ctl"):
+        from .shared import cli
+        return cli(seam_home, ns.cwd.resolve(), sub_args)
     if cmd == "desktop":
         from .desktop import launch
         return launch(seam_home, ns.cwd.resolve(), sub_args)
@@ -254,7 +257,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"已清理 {n} 个空会话。")
         return 0
     if cmd in ("mcp-server", "mcp"):
-        return run_mcp_server_cli(seam_home=seam_home)
+        return run_mcp_server_cli(seam_home=seam_home, desktop_only="--desktop" in sub_args)
     if cmd == "acp":
         eng: EngineName = "gemini" if "--gemini" in sub_args else ("claude" if "--claude" in sub_args else "codex")
         return run_acp_server_cli(seam_home=seam_home, default_engine=eng)

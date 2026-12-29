@@ -8,4 +8,4 @@ Seam 为限制单次会话上下文长度或调用次数的公益 AI 中转站�
 
 支持 Codex、Claude Code 和 Gemini CLI，可以并行跑多个任务。
 
-[桌面版使用与构建说明](desktop/README.md)
+[外部 Agent 接入指南](desktop/shared-control.md) · [桌面版使用与构建说明](desktop/README.md)

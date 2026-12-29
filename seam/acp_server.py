@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, shared
 from .config import EngineName, HandoffThresholds, SeamSessionConfig
 from .isolation import default_seam_home
 from .orchestrator import DualEngineOrchestrator, OrchestratorHooks
@@ -33,6 +33,7 @@ class SeamAcpServer:
         self._codex_cmd = codex_cmd
         self._claude_cmd = claude_cmd
         self._gemini_cmd = gemini_cmd
+        self.actor = "agent"
         self._sessions: dict[str, DualEngineOrchestrator] = {}
         self._write_lock = asyncio.Lock()
 
@@ -53,6 +54,7 @@ class SeamAcpServer:
 
     async def run_stdio(self) -> None:
         loop = asyncio.get_running_loop()
+        pending = set()
         try:
             while True:
                 line = await loop.run_in_executor(None, sys.stdin.buffer.readline)
@@ -66,7 +68,12 @@ class SeamAcpServer:
                 except Exception:
                     continue
                 if isinstance(msg, dict):
-                    asyncio.create_task(self._handle_message(msg))
+                    job = asyncio.create_task(self._handle_message(msg))
+                    if msg.get("method") == "_seam/control":
+                        pending.add(job)
+                        job.add_done_callback(pending.discard)
+            if pending:
+                await asyncio.gather(*pending)
         finally:
             for orch in list(self._sessions.values()):
                 await orch.close()
@@ -78,7 +85,14 @@ class SeamAcpServer:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         try:
+            if method == "_seam/control":
+                value = await shared.call(self.seam_home, "acp", params.get("actor",self.actor),
+                                          params["operation"], params.get("params",{}))
+                if rid is not None:
+                    await self._send({"jsonrpc":"2.0","id":rid,"result":value})
+                return
             if method == "initialize":
+                self.actor = str((params.get("clientInfo") or {}).get("name") or "agent")[:40]
                 await self._send(
                     {
                         "jsonrpc": "2.0",
@@ -91,6 +105,7 @@ class SeamAcpServer:
                                 "promptCapabilities": {"embeddedContext": True, "image": False, "audio": False},
                             },
                             "authMethods": [],
+                            "_meta": {"seamSharedControl":"_seam/control"},
                         },
                     }
                 )

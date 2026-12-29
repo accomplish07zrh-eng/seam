@@ -1,4 +1,4 @@
-"""Windowless entry point for the Windows portable distribution."""
+"""GUI and console entry points for the Windows portable distribution."""
 import asyncio
 import ctypes
 import sys
@@ -11,6 +11,10 @@ if __name__ == "__main__":
     ctypes.windll.kernel32.SetDllDirectoryW(None)
     if sys.argv[1:2] == ["--broker"]:
         asyncio.run(serve(Path(sys.argv[2])))
+    elif getattr(sys, "frozen", False) and Path(sys.executable).stem.lower() == "seam":
+        from seam.cli import main
+
+        sys.exit(main())
     else:
         try:
             launch(default_seam_home(), Path.cwd(), sys.argv[1:])

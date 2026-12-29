@@ -8,4 +8,4 @@ As a session nears either limit, Seam asks the agent to summarize its progress a
 
 Run multiple tasks in parallel with Codex, Claude Code, or Gemini CLI.
 
-[Desktop guide (in Chinese)](desktop/README.md)
+[Control shared terminals and wait for results from another agent](desktop/shared-control.md) · [Desktop guide (in Chinese)](desktop/README.md)

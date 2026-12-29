@@ -114,6 +114,7 @@ class Studio:
     def enqueue(self, task, *, save=True):
         from .vault import seal
         data = {k: task[k] for k in ("id","engine","cwd","title","settings","goal","plan","firstPrompt")}
+        data.update({k:task[k] for k in ("creator","lastActor","agentTurns","revision") if k in task})
         self.queue[task["id"]] = seal(json.dumps(data,ensure_ascii=False))
         if save:
             self.save()
@@ -141,6 +142,7 @@ class Studio:
         entry.update(identity=task.get("identity"), plan=task.get("plan", {}), repairsUsed=task.get("repairsUsed", 0),
                      lastFailure=task.get("lastFailure"), reviewUsed=task.get("reviewUsed", 0),
                      snapshot=summary({k:v for k,v in task.items() if k != "calls"}))
+        entry.update({k:task[k] for k in ("creator","lastActor","agentTurns","revision") if k in task})
         if self.sessions.get(sid) != entry:
             self.sessions[sid] = entry
             self.save()

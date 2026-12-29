@@ -1,3 +1,4 @@
+import { Activity, type Feed } from "./Activity";
 import { Workflow } from "./Workflow";
 import { BatchEditor, BatchBar, type GroupInfo } from "./BatchEditor";
 import { aiEngine, buildBatch, emptyPlan, taskCount } from "./batchPlan";
@@ -20,15 +21,16 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
+  revision?:number;creator?:string;lastActor?:string;agentTurns?:number;
   reviewId?:string;reviewOf?:string;budgetKey?:string;budgetSummary?:string;budgetStep?:number;http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
   reviewUsed?:number; checkState?:string; checkNote?:string; repairsUsed?:number; verifiedHead?:string;
-  inheritError?:string; plan?:{reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
+  inheritError?:string; plan?:{batch?:string;reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
   calls: number; tokens: number; cachedTokens?:number|null; cacheRate?:number|null; replies: number; tools: number; automatic: number;
   manual: number; users: number; model: string; effort: string;
 };
-type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night" | "acceptance";
+type Page = "activity" | "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night" | "acceptance";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
   ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
@@ -201,6 +203,10 @@ function App() {
   const joining=signal("");
   let ws: WebSocket|undefined, retry=0, closed=false, first=true, joinTimer=0;
 
+  const shared=signal(false), activityTarget=signal("");
+  const feed=signal<Feed>({rows:[],cursor:0,persisted:true,watches:[]});
+  const notifications=signal(0);
+  function activity(id=""){activityTarget.set(id);go("activity");send("activity");}
   const outstanding=new Set<string>();
   function send(type:string, fields:Record<string,unknown>={}) {
     if (ws?.readyState!==1 || (type!=="hello" && !online())) {
@@ -210,7 +216,9 @@ function App() {
     const receipt=["extend_budget","check_lane","cancel_lane","new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
       ?Date.now().toString(36)+"-"+Math.random().toString(36).slice(2):undefined;
     if(receipt) outstanding.add(receipt);
-    ws.send(JSON.stringify({type,...fields,receipt}));
+    const target=fields.id&&["stop","action","check_lane","extend_budget","retry_swap"].includes(type)
+      ?tasks().find(t=>t.id===fields.id):undefined;
+    ws.send(JSON.stringify({type,revision:target?.revision,part:target?.part,...fields,receipt}));
   }
   function saveLayout(fields:SavedLayout){
     if(studio())send("layout",fields);
@@ -269,6 +277,7 @@ function App() {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
+      shared.set(!!m.sharedControl);
       engineering.set(!!m.engineering);workflows.set(!!m.workflows);modern.set(!!m.batchV2);fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
       if(first)bindings.set({...keys,...m.shortcuts});
       studio.set(!!m.studio);pending.set([]);
@@ -291,7 +300,11 @@ function App() {
       planning.set("");if(m.error)error.set(m.error);else suggestion.set(m.text);
     } else if(m.type==="pulse"){
       output.set(m.lanes);
+    } else if(m.type==="activity"){feed.set(m);
+    } else if(m.type==="wakeups"){send("activity");
     } else if (m.type==="tasks") {
+      notifications.set(m.notifications||0);
+      if(shared()&&page()==="activity"&&m.activityCursor!==feed().cursor)send("activity");
       const ids=new Set(m.tasks.map((t:Task)=>t.id));
       for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
       for(const t of m.tasks) if(!outputs.has(t.id)) outputs.set(t.id,signal(""));
@@ -478,6 +491,7 @@ function App() {
       <If when={task()?.conflicts?.length || task()?.gitError}><Text class="px-4 text-[12px] text-[#ffca95]">{task()?.gitError||"共同修改    "+task()?.conflicts?.join("    ")}</Text></If>
       <If when={workflows()&&!secondary()}>
         <View class="flex-row items-center gap-2 px-4 py-1">
+          <If when={shared()}><Button tight label="协作" run={()=>activity(id)}/></If>
           <If when={!task()?.reviewOf}><Button tight label="执行记录" run={()=>openTrail(id)}/></If>
           <If when={task()?.reviewId}><Button tight label="查看审查终端" run={()=>openTask(task()!.reviewId!)}/></If>
           <If when={task()?.reviewOf}><Button tight label="返回开发任务" run={()=>openTask(task()!.reviewOf!)}/>
@@ -552,13 +566,29 @@ function App() {
     const armed=signal(false);
     const draft=signal(draftOf(t()));
     const saved=computed(()=>JSON.stringify([t()?.id,t()?.part,t()?.auto,t()?.limit,t()?.goalEnabled,t()?.goal,t()?.softCalls,t()?.softTokens]));
-    effect(()=>{saved(); untracked(()=>{if(t()) {armed.set(false);draft.set(draftOf(t()));}});});
+    const conflict=signal(false);
+    let baseline=JSON.stringify(draft()), editingId=t().id;
+    function refreshDraft(){
+      const next=draftOf(t());
+      baseline=JSON.stringify(next);editingId=t().id;
+      draft.set(next);conflict.set(false);
+    }
+    effect(()=>{saved(); untracked(()=>{
+      if(!t())return;
+      armed.set(false);
+      const local=JSON.stringify(draft()), remote=JSON.stringify(draftOf(t()));
+      if(t().id!==editingId||local===baseline||local===remote)refreshDraft();
+      else conflict.set(remote!==baseline);
+    });});
     const dirty=computed(()=>!!t() && JSON.stringify(draft())!==JSON.stringify(draftOf(t())));
     const motion=createMotion({enter:{keyframes:{translateX:[25,0],opacity:[.4,1]},spring}});
     return <Scroll class="w-[254px]" style={{...glass,...motion.style}}>
       <View class="gap-4 p-4">
         <Text class={sub}>当前任务</Text>
         <Text style={{numberOfLines:2}} class="text-[17px] text-[#111111] font-semibold">{title(t())}</Text>
+        <If when={!!t().lastActor}><View role="button" onPress={()=>activity(t().id)}>
+          <Text class={sub} style={{numberOfLines:2}}>{"最近操作   "+t().lastActor+"   ›"}</Text>
+        </View></If>
         <Text style={{fontSize:13,color:color(t())}}>{"●  "+stateLabel(t())}</Text>
         <If when={isAI(t())}>
           <View class="flex-row items-center gap-3">
@@ -575,6 +605,7 @@ function App() {
             <Text class={sub}>{"回复 + 工具     "+((t().replies||0)+(t().tools||0))+" / 16"}</Text>
             <Text class={sub}>{"会话消息         "+(t().users||0)+" / 2"}</Text>
             <Text class="text-[11px] text-[#535353]">{"手动提交 "+(t().manual||0)+"   ·   自动发送 "+(t().automatic||0)}</Text>
+            <If when={!!t().agentTurns}><Text class={sub}>{"外部下发         "+t().agentTurns+" 次"}</Text></If>
           </View>
           <If when={sessionLimit(t())}>
             <Text class={sub}>本段已达到上游上限，可用交接记录接续。</Text>
@@ -582,14 +613,15 @@ function App() {
           <If when={t().used!==undefined}>
             <Continuation value={draft()} change={v=>draft.set(v)} live={t()}/>
             <If when={dirty()}>
+              <If when={conflict()}><Text class={sub}>协作者已更改设置。草稿已保留，可载入最新值或用草稿覆盖。</Text></If>
               <View class="flex-row gap-2">
-                <Button hot label="应用设置" run={()=>{
+                <Button hot label={conflict()?"覆盖设置":"应用设置"} run={()=>{
                   const arg=parseDraft(draft());
                   if(typeof arg==="string"){error.set(arg);return;}
                   error.set("");
                   send("action",{id:t().id,name:"configure",arg});
                 }}/>
-                <Button label="撤销" run={()=>{error.set("");draft.set(draftOf(t()));}}/>
+                <Button label={conflict()?"载入最新":"撤销"} run={()=>{error.set("");refreshDraft();}}/>
               </View>
             </If>
           </If>
@@ -925,6 +957,7 @@ function App() {
         }} back={()=>go((previous==="terminal" || previous==="record") && !current()?"studio":previous)}/>
         </View>
       </If>
+      <If when={page()==="activity"}><Activity feed={feed()} target={activityTarget()} tasks={tasks()} send={send} open={openTask} back={back}/></If>
       <If when={page()==="acceptance" && reviewData()}><Acceptance data={reviewData()!} comparison={comparison()} compare={id=>{comparison.set({id,text:"读取中…"});if(id)send("candidate",{id});}} send={send} back={back}/></If>
       <If when={page()==="night" && report()}><Night trail={workflows()?id=>openTrail(id,true):undefined} report={report()!} rows={summary()} open={openTask} back={back} save={options=>send("policy",{options})}/></If>
       <If when={page()==="new"}><NewTask/></If>
@@ -1010,6 +1043,7 @@ function App() {
       <View role="button" onPress={()=>palette.set(true)}><Text class={sub}>{"命令   "+(bindings().palette||"").toUpperCase()}</Text></View>
       <If when={page()==="terminal"}><View role="button" onPress={()=>pick("focus")}><Text class={sub}>{focus()?"退出专注":"专注"}</Text></View></If>
       <View class="flex-1"/>
+      <If when={shared()}><View role="button" onPress={()=>activity()}><Text class={sub}>{"协作动态"+(notifications()?"  ● "+notifications():"")}</Text></View></If>
       <View role="button" onPress={()=>go("acceptance")}><Text class={sub}>联合验收</Text></View>
       <View role="button" onPress={()=>go("night")}><Text class={sub}>{(queuePaused()?"排队已暂停   ":"")+(night()?"● 夜间值守":"值守与摘要")}</Text></View>
       <If when={memory().ram>0}><Text class={sub}>{"物理内存 "+memory().ram+"%       提交量 "+memory().commit+"%"}</Text></If>
