@@ -162,6 +162,19 @@ function handle(cmd) {
     }
     return;
   }
+  if (cmd.type === "search") {
+    const query = cmd.query.toLowerCase();
+    for (const slot of sessions.values()) {
+      const term = slot.live;
+      if (!term) continue;
+      const b = term.screen.buffer.active;
+      const lines = slot.past.split("\r\n");
+      for (let i = 0; i < b.length; ++i) lines.push(b.getLine(i)?.translateToString(true) || "");
+      const matches = lines.filter(x => x.trim() && x.toLowerCase().includes(query)).slice(-40);
+      if (matches.length) send(slot.id,"matches",{token:cmd.token, lines:matches});
+    }
+    return;
+  }
   const id = cmd.id;
   let slot = sessions.get(id);
   if (!slot && cmd.type === "spawn_pty") {
