@@ -110,8 +110,16 @@ function App() {
   const joining=signal("");
   let ws: WebSocket|undefined, retry=0, closed=false, first=true, joinTimer=0;
 
+  const outstanding=new Set<string>();
   function send(type:string, fields:Record<string,unknown>={}) {
-    if (ws?.readyState===1) ws.send(JSON.stringify({type,...fields}));
+    if (ws?.readyState!==1) {
+      if(!["watch","view","resize","layout"].includes(type)) error.set("已断线，本次操作未发送");
+      return;
+    }
+    const receipt=["new","restore","action","stop","retry","retry_swap","integrate"].includes(type)
+      ?Date.now().toString(36)+"-"+Math.random().toString(36).slice(2):undefined;
+    if(receipt) outstanding.add(receipt);
+    ws.send(JSON.stringify({type,...fields,receipt}));
   }
   function saveLayout(fields:SavedLayout){
     if(studio())send("layout",fields);
@@ -157,6 +165,7 @@ function App() {
   }
   function message(raw:string) {
     const m=JSON.parse(raw);
+    if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
       studio.set(!!m.studio);pending.set([]);
       if(first){initial=m.layout||{};applyLayout(initial);}
@@ -226,7 +235,7 @@ function App() {
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
     ws.onclose=()=>{online.set(false); subscribed=""; connected.clear();first=true;
-      if(!closed) { error.set("正在重连，当前画面已暂停。若后台已退出，请重新打开 Seam 核对工作区。"); retry=setTimeout(connect,2000); }
+      if(!closed) { error.set((outstanding.size?"有操作尚未确认，请核对，未自动重发。":"")+"正在重连，当前画面已暂停。若后台已退出，请重新打开 Seam 核对工作区。"); retry=setTimeout(connect,2000); }
     };
   }
   effect(()=>{visible();subscribe();});
@@ -275,6 +284,7 @@ function App() {
           palette={{background:"#111111",foreground:"#ededed"}} scrollback={4300}
           onData={({data})=>{
             // xterm/headless is the canonical responder to device-status queries.
+            if(!connected.has(id)){error.set("终端未连接，本次输入未发送");return;}
             if (connected.has(id) && !/^\x1b\[(?:\??\d+;\d+R|[?>][\d;]*c|0n)$/.test(data))
               send("input",{id,text:data});
           }}

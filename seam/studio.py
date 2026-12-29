@@ -27,6 +27,20 @@ def branch_at(cwd):
     return None
 
 
+def identity(cwd):
+    if not any((p / ".git").exists() for p in (Path(cwd), *Path(cwd).parents)):
+        return ""
+    try:
+        p = subprocess.run(["git","-C",str(cwd),"rev-parse","--path-format=absolute","--git-common-dir","HEAD"],
+                           capture_output=True, timeout=5, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
+                           env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")})
+        if p.returncode == 0:
+            return p.stdout.decode("utf8","replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def check_resume(saved, row, branch):
     if not row or row["session_id"] != saved["sid"] or row["engine"] != saved["engine"]:
         return "找不到对应的原会话"
@@ -39,6 +53,8 @@ def check_resume(saved, row, branch):
         return "无法核对 Git 分支"
     if saved["branch"] != branch:
         return "分支已改变，当前为 " + (branch or "非 Git 目录")
+    if saved.get("identity") and identity(cwd) != saved["identity"]:
+        return "仓库或提交已变化，请先核对 " + saved["identity"].splitlines()[-1][:10]
     thread = row["latest_thread_id"]
     if not thread or thread.startswith("pending_") or row["latest_status"] != "active":
         return "没有可接回的原生会话"
@@ -53,11 +69,19 @@ class Studio:
         self.warning = ""
         self.readonly = False
         self.daily = {}
+        self.queue = {}
+        self.options = {}
+        self.results = {}
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             self.sessions = raw["sessions"]
             self.layout = raw["layout"]
             self.daily = raw.get("daily", {})
+            self.queue = raw.get("queue", {})
+            self.options = raw.get("options", {})
+            self.results = raw.get("results", {})
+            if not all(isinstance(v,dict) for v in (self.queue,self.options,self.results,self.daily)):
+                raise ValueError
             if not isinstance(self.sessions, dict) or not isinstance(self.layout, dict):
                 raise ValueError
             for sid, item in self.sessions.items():
@@ -75,11 +99,25 @@ class Studio:
         if self.readonly:
             return
         try:
-            atomic_write_text(self.path, json.dumps(dict(sessions=self.sessions, layout=self.layout, daily=self.daily),
+            atomic_write_text(self.path, json.dumps(dict(sessions=self.sessions, layout=self.layout, daily=self.daily, queue=self.queue, options=self.options, results=self.results),
                                                     ensure_ascii=False))
             self.warning = ""
         except OSError:
             self.warning = "工作区保存失败，请检查可用磁盘空间和目录权限"
+
+    def enqueue(self, task):
+        from .vault import seal
+        data = {k: task[k] for k in ("id","engine","cwd","title","settings","goal","plan")}
+        self.queue[task["id"]] = seal(json.dumps(data,ensure_ascii=False))
+        self.save()
+
+    def dequeue(self, tid):
+        if self.queue.pop(tid,None) is not None:
+            self.save()
+
+    def drafts(self):
+        from .vault import reveal
+        return [json.loads(reveal(item)) for item in self.queue.values()]
 
     def handoffs(self, increment=False):
         day = date.today().isoformat()
@@ -92,6 +130,7 @@ class Studio:
         sid = task["sid"]
         entry = dict(sid=sid, id=task["id"], engine=task["engine"], cwd=task["cwd"],
                      branch=task.get("branch"), part=part, thread=thread, status="completed" if completed else "pending")
+        entry.update(identity=task.get("identity"), plan=task.get("plan", {}))
         if self.sessions.get(sid) != entry:
             self.sessions[sid] = entry
             self.save()

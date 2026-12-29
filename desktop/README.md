@@ -1,4 +1,4 @@
-# Seam Desktop 0.2.4 预览版
+# Seam Desktop 0.2.5 预览版
 
 Windows x64 便携版解压后双击顶层 SeamDesktop.exe。源码版在项目目录运行 `seam desktop`。当前目录会出现在新建页，可改为任意本地工作目录。打开后在原生终端输入任务。AI 引擎沿用 Seam 的本机配置、密钥、代理和执行权限，可能直接修改工作目录，请仅选择可信项目。便携包不含 AI 引擎和凭据。Codex、Claude Code 需在本机安装，Gemini 支持 Seam 的独立运行时。WSL 需提前安装发行版。
 
@@ -6,7 +6,7 @@ Windows x64 便携版解压后双击顶层 SeamDesktop.exe。源码版在项目�
 
 新建页或左侧栏打开「API 设置」。分别选择 Codex、Claude Code、Gemini，填写接口根地址与密钥后单独保存。接口使用 HTTPS 或本机 HTTP，地址不含 /v1、/v1beta 或查询参数。更改地址需要重新输入对应密钥。清除密钥需要二次确认。配置用于之后启动或恢复的任务，已启动的进程保持原连接。
 
-三种引擎不互借密钥。升级时旧的通用密钥归 Codex，Claude Code 需另外配置，Gemini 沿用自己的密钥和原接口。Claude 转接到 Responses 时仍使用 Claude 的配置。密钥以本地明文 JSON 存在 Seam 数据目录的 secrets.json，窗口不会读取已保存的密钥值。请妥善保护该目录。
+三种引擎不互借密钥。升级时旧的通用密钥归 Codex，Claude Code 需另外配置，Gemini 沿用自己的密钥和原接口。Claude 转接到 Responses 时仍使用 Claude 的配置。Windows 后台启动时将原有明文密钥迁移为当前 Windows 用户的 DPAPI 密文。请事先保存自己的密钥，换机、换账号或回退旧版需要重新配置。其他系统仍使用本地权限保护的 JSON。请妥善保护该目录。
 
 ## 运行时遇到问题
 

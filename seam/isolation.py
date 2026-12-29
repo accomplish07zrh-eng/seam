@@ -192,7 +192,8 @@ def load_credentials(seam_home: Path | None = None) -> SeamCredentials:
     base = str(raw.get("upstream_url") or os.environ.get("SEAM_UPSTREAM_URL") or DEFAULT_UPSTREAM_URL).rstrip("/")
     # Empty explicit slots remain cleared, even if an environment variable exists.
     def key(name: str) -> str:
-        return str(raw.get(name, os.environ.get("SEAM_" + name.upper())) or "")
+        from .vault import reveal
+        return str(reveal(raw.get(name, os.environ.get("SEAM_" + name.upper()))) or "")
 
     return SeamCredentials(
         upstream_url=base,
@@ -216,7 +217,8 @@ def save_credentials(creds: SeamCredentials, seam_home: Path | None = None) -> P
     home = seam_home or default_seam_home()
     home.mkdir(parents=True, exist_ok=True)
     p = secrets_path(home)
-    atomic_write_text(p, json.dumps(creds.to_dict(), ensure_ascii=False, indent=2))
+    from .vault import write_config
+    write_config(p, creds.to_dict())
     try:
         os.chmod(p, 0o600)
     except OSError:
