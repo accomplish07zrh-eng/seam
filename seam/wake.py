@@ -8,6 +8,8 @@ import time
 def problem(t, prefs):
     """Return reason and required continuous duration, or nothing for normal work."""
     state = t.get("state", t.get("status"))
+    if t.get("instructionError"):
+        return "undelivered", 0
     if state == "closed":
         return "closed", 0
     if state == "failed":
@@ -93,9 +95,16 @@ class Watches:
             batch=batch,
             state="waiting",
             created=int(time.time()),
+            resultCommand="seam control result "
+            + ("--batch " + batch if batch else tid),
         )
         if self.review_pending(ids):
             row["reviewExpected"] = True
+        ref = all_rows[ids[0]].get("plan", {}).get("ref")
+        if ref:
+            row["resultCommand"] = "seam control result " + (
+                ref.split("/")[0] if batch else ref
+            )
         self.rows[key] = row
         try:
             self.save()
@@ -166,7 +175,12 @@ class Watches:
             issues = []
             for tid in row["ids"]:
                 t = self.b.tasks.get(tid) or self.b.studio.results.get(tid)
-                if t and self.b.delivered(t):
+                if (
+                    t
+                    and self.b.delivered(t)
+                    and not t.get("instructionError")
+                    and not t.get("pendingInstruction")
+                ):
                     done += 1
                     continue
                 issue = problem(t, self.b.prefs) if t else ("disconnected", 5)
@@ -214,7 +228,7 @@ class Watches:
                         row["reviewExpected"] = True
                         dirty = True
                     continue
-                report = self.b.integration or {}
+                report = self.b.control.runs.review(row["ids"])
                 if set(row["ids"]) == set(report.get("ids", [])):
                     if not report.get("passed"):
                         issues.append(

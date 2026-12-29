@@ -21,10 +21,11 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
+  pendingInstruction?:{actor:string;chars:number;expires:number};instructionError?:string;
   revision?:number;creator?:string;lastActor?:string;agentTurns?:number;
   reviewId?:string;reviewOf?:string;budgetKey?:string;budgetSummary?:string;budgetStep?:number;http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
   reviewUsed?:number; checkState?:string; checkNote?:string; repairsUsed?:number; verifiedHead?:string;
-  inheritError?:string; plan?:{batch?:string;reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
+  inheritError?:string; plan?:{batch?:string;ref?:string;reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
   calls: number; tokens: number; cachedTokens?:number|null; cacheRate?:number|null; replies: number; tools: number; automatic: number;
@@ -216,7 +217,7 @@ function App() {
     const receipt=["extend_budget","check_lane","cancel_lane","new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
       ?Date.now().toString(36)+"-"+Math.random().toString(36).slice(2):undefined;
     if(receipt) outstanding.add(receipt);
-    const target=fields.id&&["stop","action","check_lane","extend_budget","retry_swap"].includes(type)
+    const target=fields.id&&["stop","action","check_lane","extend_budget","retry_swap","withdraw"].includes(type)
       ?tasks().find(t=>t.id===fields.id):undefined;
     ws.send(JSON.stringify({type,revision:target?.revision,part:target?.part,...fields,receipt}));
   }
@@ -589,6 +590,12 @@ function App() {
         <If when={!!t().lastActor}><View role="button" onPress={()=>activity(t().id)}>
           <Text class={sub} style={{numberOfLines:2}}>{"最近操作   "+t().lastActor+"   ›"}</Text>
         </View></If>
+        <If when={!!t().pendingInstruction||!!t().instructionError}>
+          <View class={panel+" gap-2 p-3"}>
+            <Text class={sub}>{t().instructionError||("待发送   "+t().pendingInstruction?.actor+"   ·   "+t().pendingInstruction?.chars+" 字")}</Text>
+            <Button tight label={t().instructionError?"知道了":"撤回补充指令"} run={()=>send("withdraw",{id:t().id})}/>
+          </View>
+        </If>
         <Text style={{fontSize:13,color:color(t())}}>{"●  "+stateLabel(t())}</Text>
         <If when={isAI(t())}>
           <View class="flex-row items-center gap-3">

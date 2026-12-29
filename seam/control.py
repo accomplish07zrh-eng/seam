@@ -18,9 +18,12 @@ from .isolation import atomic_write_text
 from .redact import redact_text
 from .vault import reveal, seal
 from .wake import Watches
+from .runs import Runs, BULK
 
 LABELS = {
     "new": "创建任务",
+    "steer": "排入补充指令",
+    "withdraw": "撤回补充指令",
     "submit": "下发指令",
     "input": "提交终端输入",
     "image": "粘贴图片",
@@ -52,6 +55,9 @@ LABELS = {
 }
 READ = {
     "list",
+    "status",
+    "result",
+    "runs",
     "get",
     "events",
     "screen",
@@ -73,9 +79,11 @@ OPS = (
     {"watch", "wait", "inbox", "unwatch"}
     | READ
     | set(LABELS)
-    | {"configure", "new_part"}
+    | {"configure", "new_part", "dispatch", "apply"}
 ) - {"input", "image", "relay"}
 TASK_OPS = {
+    "steer",
+    "withdraw",
     "submit",
     "interrupt",
     "stop",
@@ -255,8 +263,10 @@ class Control:
         self.b = broker
         self.activity = Activity(broker.home)
         self.watches = Watches(broker)
+        self.runs = Runs(self)
         self.requests = {}
         self.receipts = {}
+        self.deliveries = set()
         self.locks = {}
 
     def describe(self, task, detail=False):
@@ -264,13 +274,17 @@ class Control:
             "id engine title cwd state sid part pid model effort revision creator lastActor calls tokens "
             "cachedTokens cacheRate manual automatic agentTurns users tools replies inFlight notice "
             "permission loop stalled attention checkState checkNote budgetKey budgetSummary branch http "
-            "verifiedHead reviewOf reviewId auto limit softCalls softTokens goalEnabled label"
+            "verifiedHead reviewOf reviewId auto limit softCalls softTokens goalEnabled label pendingInstruction instructionError"
         )
         data = {k: task[k] for k in fields.split() if k in task}
         data["revision"] = task.get("revision", 0)
         data["draftPending"] = bool(task.get("_typing"))
         plan = task.get("plan", {})
-        data.update(batch=plan.get("batch"), after=plan.get("after", []))
+        data.update(
+            batch=plan.get("batch"),
+            after=plan.get("after", []),
+            ref=plan.get("ref", task["id"]),
+        )
         if detail:
             data["goal"] = task.get("goal", "")
             data["plan"] = workflow.public_plan(plan)
@@ -325,6 +339,122 @@ class Control:
         finally:
             self.receipts.pop(token, None)
 
+    @staticmethod
+    def prompt(text):
+        text = text.strip().replace("\r\n", "\n")
+        if (
+            not text
+            or len(text) > 32000
+            or any(ord(c) < 32 and c != "\n" for c in text)
+        ):
+            raise ValueError("请输入 1–32000 字的纯文本指令")
+        return text
+
+    def steer(self, t, msg, source, actor):
+        """An unsent prompt belongs to this live PTY only. Never replay on reattach."""
+        sup = self.b.supervisors.get(t["id"])
+        ttl = msg.get("ttl", 900)
+        if type(ttl) != int or not 1 <= ttl <= 86400:
+            raise ValueError("补充指令有效期为 1–86400 秒")
+        if (
+            not sup
+            or not t.get("pid")
+            or t.get("reviewOf")
+            or t.get("swapping")
+            or t.get("pendingInstruction")
+        ):
+            raise ValueError("需要已启动且没有待发指令的 AI 终端")
+        if (
+            t.get("_typing")
+            or t.get("permission")
+            or t.get("loop")
+            or t.get("budgetKey")
+            or t["state"] not in ("idle", "waiting", "running")
+            or t.get("checkState") in ("checking", "requested", "repair")
+        ):
+            raise ValueError("终端有草稿或需先处理当前状态")
+        text = self.prompt(msg["text"])
+        t["_steer"] = dict(
+            text=text,
+            part=t["part"],
+            pid=t["pid"],
+            source=source,
+            deadline=time.monotonic() + ttl,
+        )
+        t["pendingInstruction"] = dict(
+            actor=actor, expires=int(time.time()) + ttl, chars=len(text)
+        )
+
+    def drop(self, t, reason=None):
+        t.pop("_steer", None)
+        pending = t.pop("pendingInstruction", None)
+        if pending and reason:
+            t["instructionError"] = reason
+            self.activity.emit(
+                "system", "Seam", "undelivered", pending["actor"] + " · " + reason, t
+            )
+
+    def delivery_ready(self, t):
+        job = t.get("_steer")
+        lock = self.locks.get(t["id"])
+        if not job or (lock and lock.locked()):
+            return False
+        sup = self.b.supervisors.get(t["id"])
+        if time.monotonic() >= job["deadline"]:
+            self.drop(t, "补充指令超时，未发送")
+        elif (
+            not sup
+            or job["part"] != t["part"]
+            or job["pid"] != t.get("pid")
+            or t.get("swapping")
+            or t.get("_typing")
+            or t["state"] in ("rolling", "failed", "completed", "checking")
+            or t.get("checkState") in ("checking", "requested", "repair")
+        ):
+            self.drop(t, "终端已变化，补充指令未发送")
+        elif t["state"] in ("idle", "waiting") and not (
+            sup.entered
+            or t.get("inFlight")
+            or t.get("permission")
+            or t.get("loop")
+            or t.get("budgetKey")
+            or time.monotonic() < t.get("_submittedUntil", 0)
+        ):
+            tel = sup.proxy.telemetry
+            return not (
+                tel.in_flight
+                or tel.last_response_has_tool_call
+                or sup._second_turn_sent
+                or sup._rolling_lock.locked()
+                or sup._pending_safe_stop
+                or sup._closing_interrupt_in_progress
+                or time.time() - tel.last_activity_ts < 1
+            )
+        return False
+
+    async def deliver(self, t):
+        if not self.delivery_ready(t):
+            return
+        job = t["_steer"]
+        actor = t["pendingInstruction"]["actor"]
+        try:
+            await self.dispatch(
+                Reply(),
+                dict(type="submit", id=t["id"], part=job["part"], text=job["text"]),
+                job["source"],
+                actor,
+                queued=job,
+            )
+        except (OSError, ValueError, RuntimeError, TimeoutError):
+            self.drop(t, "补充指令未能确认送达，请核对终端")
+
+    def pump(self):
+        for t in self.b.tasks.values():
+            if self.delivery_ready(t):
+                job = asyncio.create_task(self.deliver(t))
+                self.deliveries.add(job)
+                job.add_done_callback(self.deliveries.discard)
+
     async def submit(self, task, msg):
         tid = task["id"]
         sup = self.b.supervisors.get(tid)
@@ -335,13 +465,7 @@ class Control:
             await self.write_terminal(task, "\x03")
             task.pop("_typing", None)
             return
-        text = msg["text"].strip().replace("\r\n", "\n")
-        if (
-            not text
-            or len(text) > 32000
-            or any(ord(c) < 32 and c != "\n" for c in text)
-        ):
-            raise ValueError("请输入 1–32000 字的纯文本指令")
+        text = self.prompt(msg["text"])
         if (
             time.monotonic() < task.get("_submittedUntil", 0)
             or task.get("_typing")
@@ -369,12 +493,16 @@ class Control:
         await self.b.prepare_input(task, text)
         if sup:
             await self.write_terminal(task, text, sup)
+            # Do not accept a stale completion marker before this new turn reaches the native log.
+            sup._checked_turn = (sup.part_index, sup.part_user_turns)
             task["agentTurns"] = task.get("agentTurns", 0) + 1
             task["_submittedUntil"] = time.monotonic() + 2
         else:
             await self.write_terminal(task, text + "\r")
 
-    async def dispatch(self, ws, msg, source="desktop", actor="桌面"):
+    async def dispatch(
+        self, ws, msg, source="desktop", actor="桌面", *, run=None, queued=None
+    ):
         op = msg["type"]
         if op in ("watch_wakeup", "remove_wakeup"):
             if op == "watch_wakeup":
@@ -464,8 +592,22 @@ class Control:
                 raise ValueError("当前没有失败的交接")
             if op in ("release", "recheck") and task["state"] != "queued":
                 raise ValueError("当前任务未在排队")
-            if op == "submit" or op == "interrupt":
+            if op == "steer":
+                self.steer(task, msg, source, actor)
+                task.pop("instructionError", None)
+            elif op == "withdraw":
+                if not task.get("pendingInstruction") and not task.get(
+                    "instructionError"
+                ):
+                    raise ValueError("当前没有待发指令")
+                self.drop(task)
+                task.pop("instructionError", None)
+            elif op == "submit" or op == "interrupt":
+                if op == "submit" and task.get("_steer") is not queued:
+                    raise ValueError("有待发指令，请先核对或撤回")
                 await self.submit(task, msg)
+                self.drop(task)
+                task.pop("instructionError", None)
             elif op == "note":
                 if not msg.get("text", "").strip() or (tid and not task):
                     raise ValueError("请检查留言和任务编号")
@@ -476,7 +618,11 @@ class Control:
                     launch, self.b.home, Path(msg.get("cwd") or Path.cwd()), []
                 )
             else:
-                result = await self.b.dispatch(ws, msg)
+                result = (
+                    await self.b.dispatch(ws, msg, run=run)
+                    if run
+                    else await self.b.dispatch(ws, msg)
+                )
                 if op in ("new", "restore"):
                     if source != "desktop" and op == "new" and result:
                         ws.result.update(
@@ -502,6 +648,12 @@ class Control:
                         self.b.studio.save()
                     return
             label = LABELS[op]
+            if (
+                task
+                and op in ("input", "image", "relay")
+                and (op != "input" or tid in self.b.clients.get(ws, ()))
+            ):
+                self.drop(task, "收到桌面输入，补充指令已撤销")
             if op == "input":
                 if not task or tid not in self.b.clients.get(ws, ()):
                     return
@@ -558,6 +710,29 @@ class Control:
         op = msg["type"]
         if op not in OPS:
             raise ValueError("不支持该操作，请查看 capabilities")
+        if (
+            "check" in msg
+            and op not in ("dispatch", "apply")
+            or "notify" in msg
+            and op != "dispatch"
+        ):
+            raise ValueError("check 仅用于 dispatch 或 apply，notify 仅用于 dispatch")
+        if op == "dispatch":
+            return await self.runs.launch(msg, source, actor, Reply())
+        if op == "runs":
+            return dict(
+                runs=[
+                    dict(name=k, batch=r["batch"], lanes=r["lanes"])
+                    for k, r in self.runs.registry.items()
+                ]
+            )
+        if op in ("status", "result"):
+            return self.runs.report(msg)
+        if op == "apply":
+            return await self.runs.apply(msg, source, actor)
+        if msg.get("id") and msg.get("batch") and op != "events":
+            raise ValueError("请指定名称或批次之一")
+        self.runs.target(msg)
         tid = msg.get("id", "")
         task = self.b.tasks.get(tid)
         if op in TASK_OPS and not task:
@@ -583,6 +758,7 @@ class Control:
             return dict(
                 version=__version__,
                 operations=sorted(OPS),
+                bulk=list(BULK),
                 settings=desktop_defaults(self.b.home),
             )
         if op == "list":
@@ -590,7 +766,8 @@ class Control:
                 tasks=[
                     self.describe(t)
                     for t in self.b.tasks.values()
-                    if not msg.get("batch") or t["plan"].get("batch") == msg["batch"]
+                    if (not tid or t["id"] == tid)
+                    and (not msg.get("batch") or t["plan"].get("batch") == msg["batch"])
                 ],
                 cursor=self.activity.cursor,
             )
@@ -638,6 +815,8 @@ class Control:
         value = sink.result or {"ok": True}
         if task:
             value.update(id=tid, revision=task.get("revision", 0))
+            if op == "steer":
+                value.update(state="queued", pending=task["pendingInstruction"])
         return self.clean(tid, value)
 
     async def handle(self, request):
@@ -659,7 +838,11 @@ class Control:
                 raise ValueError("请提供简短的操作者名称")
             actor = source.upper() + " · " + redact_text(actor.strip())
             key = data.pop("requestId", None)
-            if key and data["type"] not in READ | {"wait", "inbox"}:
+            if (
+                key
+                and not data.get("check")
+                and data["type"] not in READ | {"wait", "inbox"}
+            ):
                 fingerprint = hashlib.sha256(
                     json.dumps(data, sort_keys=True).encode()
                 ).digest()

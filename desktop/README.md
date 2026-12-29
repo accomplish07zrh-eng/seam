@@ -1,6 +1,26 @@
-# Seam Desktop 0.2.21 预览版
+# Seam Desktop 0.2.22 预览版
 
 Windows x64 便携版解压后双击顶层 SeamDesktop.exe。源码版在项目目录运行 `seam desktop`。新建页默认显示当前目录。点路径框右边的「选择文件夹」打开系统选择器，也可以直接输入或粘贴路径。取消选择会保留原路径。打开后在原生终端输入任务。AI 引擎沿用 Seam 的本机配置、密钥、代理和执行权限，可能直接修改工作目录，请仅选择可信项目。便携包不含 AI 引擎和凭据。Codex、Claude Code 需在本机安装，Gemini 支持 Seam 的独立运行时。WSL 需提前安装发行版。
+
+## 按名字派工
+
+用 `seam control schema` 查看示例，便携版用户在解压目录将 `seam` 换成 `.\seam.exe`。一条指令也能启动一个命名任务。
+
+```powershell
+.\seam.exe control dispatch audit --engine codex --prompt "只读检查测试覆盖，汇总缺口。" --follow
+```
+
+让 Agent 宿主在后台运行这条命令，平时没有输出，完成或遇到需要处理的问题时返回一行结果。去掉 `--follow` 就会立即返回任务编号。可选 `--notify` 登记一次性关注，稍后再等待。按名字重复相同的派工可以找回原任务，重做请用新名字。
+
+多路分工可命名为 `build/api`、`build/tests`。在「协作动态」按名字找任务、复制命令。在终端详情可以查看和撤回待发的补充指令。补充指令仅在当前 AI 终端、当前段空闲时发送，默认保存 15 分钟，换段、手动输入或后台退出都不会重放。命名或受关注任务的答复摘要与文件清单会在本地单独保留，Windows 使用当前用户加密保护。
+
+```powershell
+.\seam.exe control status build
+.\seam.exe control steer build/api --text "补测空输入边界"
+.\seam.exe control result build
+```
+
+[多路分工、批量操作和 MCP 示例](shared-control.md)
 
 ## 与外部 Agent 协作
 

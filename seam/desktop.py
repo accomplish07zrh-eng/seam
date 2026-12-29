@@ -719,6 +719,13 @@ class Broker:
                 sup.native_thread_id or sup.proxy.telemetry.api_calls or task["sid"] in self.studio.sessions):
             marker = (sup.part_index, task["state"] if task["state"] in ("completed","failed","rolling") else "")
             if marker != task.get("_lastMarker"):
+                if task.get("plan",{}).get("ref") and not task["plan"].get("strict"):
+                    if self.delivered(task):
+                        self.control.runs.capture(task)
+                        self.studio.results[tid]=self.result_row(task,"completed")
+                        self.studio.save()
+                    elif tid in self.studio.results:
+                        self.forget_pass(task)
                 if marker[1] or task.get("_lastMarker", (None,))[0] != marker[0]:
                     self.trail(task, {"completed":"已完成", "failed":"异常结束", "rolling":"开始交接"}.get(marker[1], "接入会话"))
                 task["_lastMarker"] = marker
@@ -873,6 +880,7 @@ class Broker:
 
     def forget_pass(self, task):
         task.pop("verifiedHead", None)
+        self.control.runs.answers.pop(task["id"],None)
         if self.studio.results.pop(task["id"], None) is not None:
             self.studio.save()
 
@@ -976,6 +984,7 @@ class Broker:
                 task.update(verifiedHead=head, checkState="passed", checkNote=note, notice=note,
                             state="completed", attention=False)
                 self.trail(task, note, evidence)
+                self.control.runs.capture(task)
                 self.studio.results[tid] = self.result_row(task, "completed")
                 self.studio.save()
                 if self.studio.warning or self.studio.readonly:
@@ -1102,6 +1111,7 @@ class Broker:
                         t["budgetStep"] = meter.limit.get(t["budgetKey"], 0)
                 t["cost"] = round((t.get("lifetimeInput",0)*self.prefs["perInput"]+t.get("lifetimeOutput",0)*self.prefs["perOutput"])/1e6,4)
             self.maybe_review()
+            self.control.pump()
             activity = self.control.activity
             activity.observe(self.tasks)
             self.control.watches.tick()
@@ -1251,6 +1261,7 @@ class Broker:
     @staticmethod
     def result_row(task, status):
         return dict(status=status, title=task["title"], at=time.time(), cwd=task["cwd"],
+                    **{k:task[k] for k in ("part","branch","revision","checkState","sid","calls","tokens","lastActor","instructionError") if k in task},
                     verifiedHead=task.get("verifiedHead"), checkNote=task.get("checkNote"),
                     metric=task.get("metric"), checkSeconds=task.get("checkSeconds"), changed=task.get("changed"),
                     plan=task.get("plan", {}), engine=task["engine"],
@@ -1268,12 +1279,14 @@ class Broker:
         if tid in self.lane_checks:
             self.lane_checks[tid].cancel()
             await asyncio.gather(self.lane_checks[tid], return_exceptions=True)
+        self.control.drop(task,"终端已关闭，补充指令未发送")
         if status:
             self.control.activity.emit("system","Seam","closed","任务已退出",task)
             if task["state"]=="completed":
                 status="completed"
             if status!="completed":
                 self.studio.plans={k:p for k,p in self.studio.plans.items() if tid not in p["ids"]}
+            self.control.runs.capture(task)
             self.trail(task, "已完成" if status == "completed" else "已结束")
             self.studio.results[tid] = self.result_row(task, status)
             self.studio.dequeue(tid)
@@ -1295,6 +1308,9 @@ class Broker:
             await sup.close()
 
     async def close(self):
+        for job in list(self.control.deliveries):
+            job.cancel()
+        await asyncio.gather(*self.control.deliveries,return_exceptions=True)
         for job in self.jobs:
             job.cancel()
         await asyncio.gather(*self.jobs, return_exceptions=True)
@@ -1427,6 +1443,8 @@ class Broker:
         self.verifying=True
         self.review_ids=[row["id"] for row in rows]
         self.integration=None
+        # If this broker exits before verification returns, never report the run as passed.
+        self.control.runs.mark_review_started(self.review_ids)
         async def verify():
             try:
                 self.integration=await asyncio.to_thread(projects.integrate,self.home,rows,command,
@@ -1437,6 +1455,10 @@ class Broker:
                 self.verifying=False
             self.integration["ids"] = self.review_ids
             self.save_review()
+            try:
+                self.control.runs.record_review(self.integration)
+            except (ValueError,OSError):
+                self.studio.warning="联合验收摘要保存失败"
             self.control.watches.tick()
         self.jobs.append(asyncio.create_task(verify()))
 
@@ -1473,7 +1495,7 @@ class Broker:
         with contextlib.suppress(ConnectionError, RuntimeError):
             await ws.send_json(dict(type="probe", requestId=msg.get("requestId"), **result))
 
-    async def dispatch(self, ws, msg):
+    async def dispatch(self, ws, msg, *, run=None, preview=False):
         op = msg["type"]
         if op == "candidate":
             rows = self.review_rows()
@@ -1498,7 +1520,9 @@ class Broker:
             return
         if op in ("acceptance","integrate","push_verified","open_integration","cancel_review"):
             if op=="cancel_review":
-                self.studio.plans.pop(msg["key"],None)
+                cancelled=self.studio.plans.pop(msg["key"],None)
+                if cancelled:
+                    self.control.runs.record_review(dict(ids=cancelled["ids"],passed=False,log="已取消联合验收"))
                 self.studio.save()
             eligible = self.review_rows()
             if op=="integrate":
@@ -1696,6 +1720,13 @@ class Broker:
                 await ws.send_json(dict(type="created", id=tid))
                 return [tid]
             jobs = batches.assignments(msg, AI)
+            if run:
+                folder=Path(msg["cwd"])
+                if not folder.is_absolute() or not folder.is_dir():
+                    raise ValueError("工作目录不存在，请提供绝对路径")
+                validate_settings(msg.get("settings",{}))
+                if msg["engine"] not in AI:
+                    shell_spec(msg["engine"],folder)
             count = len(jobs)
             mode = msg.get("mode", "shared")
             after = list(dict.fromkeys(msg.get("after", [])))
@@ -1748,6 +1779,13 @@ class Broker:
             command = msg.get("testCommand", "").strip()
             if command and mode == "shared":
                 raise ValueError("自动验收需要独立工作树")
+            if preview:
+                return dict(run=run["name"],check=True,mode=mode,lanes=[
+                    dict(ref=run["name"]+"/"+label,engine=engine,
+                         needs=[run["labels"][d-1] for d in deps],promptChars=len(text))
+                    for label,(engine,text,deps) in zip(run["labels"],jobs)],
+                    parallelism=msg.get("parallelism",0),laneCheck=bool(plan.get("strict")),
+                    integration=bool(command),budget=options["budget"],started=False)
             if count > 1:
                 plan.update(batch=secrets.token_hex(8), total=count, parallelism=msg.get("parallelism", 0))
             base = msg.get("title") or Path(msg.get("cwd", "")).name or msg["engine"]
@@ -1762,16 +1800,24 @@ class Broker:
                     if lane["reviewer"]:
                         lane["brief"] = seal(redact_text(text))
                     item = dict(msg, plan=lane, engine=engine, firstPrompt=text)
-                    if count > 1:
+                    if run:
+                        label=run["labels"][i-1]
+                        lane["ref"]=run["name"]+"/"+label
+                        item["title"]=f"{base} · {label}" if count>1 else base
+                    elif count > 1:
                         item["title"] = f"{base} · {i:02d}"
                     tid = self.add(item, staged=True)
                     batch.append(tid)
+                if run:
+                    self.control.runs.register(run,batch)
                 if command:
                     self.studio.plans[batch[0]] = dict(ids=batch, command=seal(command))
                 self.studio.save()
                 if self.studio.warning or self.studio.readonly:
                     raise ValueError("任务队列未保存，本批未启动")
             except Exception:
+                if run:
+                    self.control.runs.registry.pop(run["name"],None)
                 if batch:
                     self.studio.plans.pop(batch[0], None)
                 for i in set(self.tasks) - original:

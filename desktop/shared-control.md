@@ -2,6 +2,40 @@
 
 Use the local Seam Desktop broker to work alongside a person and other agents. All clients can see and operate the same terminals. No client owns a task. Windows and stdio clients may disconnect while the broker keeps working. Use a trusted local account and the same Seam home. The broker can run commands and spend model credits.
 
+## Named runs
+
+For shared work start with `seam control schema` or `seam control schema dispatch`. Schema discovery works offline. Use a unique, stable name for each run. The same name and plan recover existing IDs even after reconnecting. Reusing a name with changed work is rejected. Use `runs` to recover names. Keep names free of secrets.
+
+Save the following plan as `plan.json` in a Git repository. The second lane starts after the first one delivers. With `inherit` enabled the second worktree includes the first lane's commits. Leave out `needs` for independent parallel work. Preview validates the plan, selected engines and repository without starting its tasks. It does not run tests or contact models.
+
+```json
+{
+  "engine":"codex",
+  "mode":"worktree",
+  "inherit":true,
+  "jobs":[
+    {"name":"api","prompt":"Fix the parser and run its tests."},
+    {"name":"tests","engine":"claude","needs":["api"],"prompt":"Add regression coverage for the parser."}
+  ],
+  "laneCommand":"python -m pytest -q",
+  "testCommand":"python -m pytest -q"
+}
+```
+
+```sh
+seam control dispatch build --json "@plan.json" --check
+seam control dispatch build --json "@plan.json" --notify
+seam control status build
+seam control steer build/api --text "Also cover empty input." --ttl 600
+seam control result build
+```
+
+- Omit `--notify` to launch without a watch. With it, the reply includes a watch ID and background command. For a single host-managed background command use `seam control dispatch build --json "@plan.json" --follow` instead. It stays quiet and returns one JSON line with the watch state and a current `result` snapshot on completion or attention. `wait --follow` also accepts an existing watch. A timeout leaves the watch intact. Repeating dispatch reuses an existing watch for the same actor. Register a new watch after handling an issue.
+- Use `status build/api` for one lane or `status --targets build/api build/tests` for a subset. `status` shows live symptoms immediately. Quiet watches apply grace periods. `result` includes available answers, reported file paths, branch, verification and usage. These are observations. Check `state` and `verifiedHead` before relying on delivery. Read a single lane for a longer answer when `truncated` is true. On Windows Seam protects saved answer excerpts and file lists with DPAPI for named or watched tasks. Their local summaries can outlive the terminal and the original session history.
+- Use `submit` for immediate input. Use `steer` for one pending instruction per live AI terminal. The broker waits for an idle opportunity, checks for tools, authorization prompts and drafts, and requires a write receipt. Default expiry is 900 seconds. A segment or process change, manual input or completion cancels pending input. It is kept in memory and never replayed after restart. Use `withdraw build/api` to cancel or dismiss an undelivered instruction. See `pendingInstruction`, `instructionError` and the activity feed for the outcome.
+- Use `apply build --action configure --json '{"settings":{"auto":true,"limit":4}}'` for all lanes or `apply --targets build/api build/tests --action note --text "QA started"` for a subset. Use `--check` to preview targets. Send the returned `targets` array as `guards` on the actual request to detect intervening changes. Execution returns an individual outcome per lane. Retry only failures. Bulk text submission is limited to live AI terminals.
+- MCP tools use the same field names. Start with `seam_desktop_dispatch` with an absolute `cwd` and run name in `id`. Use `seam_desktop_status`, `seam_desktop_steer`, `seam_desktop_apply` and `seam_desktop_result`. ACP supports these operations via `_seam/control`. Long-running `--follow` is a CLI feature.
+
 ## Quick start
 
 Use `seam` from an installed checkout or the full path to the portable `seam.exe`. Run `control open` only when you want a new visible window. Other commands can run with no window. They start the broker if needed, which may resume its saved queue. An older running broker must exit naturally before the shared interface is available.

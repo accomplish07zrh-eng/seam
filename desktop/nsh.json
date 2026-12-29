@@ -1,8 +1,8 @@
 {
   "name": "Seam",
   "id": "dev.seam.studio",
-  "version": "0.2.21",
-  "build": 22,
+  "version": "0.2.22",
+  "build": 23,
   "icon": "icon.svg",
   "capabilities": {
     "windows": true,
