@@ -9,7 +9,7 @@ const panel="rounded-[24px] bg-[#ffffff99] px-4 py-3 gap-3 flex-row items-center
 const heading="text-[23px] font-semibold text-[#111111]";
 const sub="text-[12px] text-[#535353]";
 const title="text-[14px] text-[#191919] font-medium";
-export function Recovery(p:{rows:Candidate[];back:()=>void;restore:(ids:string[])=>void;archive:(sid:string,completed:boolean)=>void;refresh:()=>void}){
+export function Recovery(p:{inspect:(sid:string)=>void;rows:Candidate[];back:()=>void;restore:(ids:string[])=>void;archive:(sid:string,completed:boolean)=>void;refresh:()=>void}){
   const skip=signal<string[]>([]),armed=signal("");
   const selected=computed(()=>p.rows.filter(r=>!r.reason && !skip().includes(r.sid)).map(r=>r.sid));
   return <View class="flex-1 gap-3 p-4">
@@ -34,6 +34,7 @@ export function Recovery(p:{rows:Candidate[];back:()=>void;restore:(ids:string[]
               <If when={r().reason}><Text class="text-[12px] text-[#a14a27]">{r().reason}</Text></If>
             </View>
           </View>
+          <If when={r().reason?.includes("提交已变化")}><Button label="查看变化" run={()=>p.inspect(r().sid)}/></If>
           <Button label="已完成" run={()=>p.archive(r().sid,true)}/>
           <Button label={armed()===r().sid?"确认废弃":"废弃"} danger={armed()===r().sid}
             run={()=>armed()===r().sid?p.archive(r().sid,false):armed.set(r().sid)}/>

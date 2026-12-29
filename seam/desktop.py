@@ -24,7 +24,7 @@ from .isolation import (
 from .redact import redact_text
 from .store import list_all_sessions
 from . import projects, night
-from .vault import migrate, write_config
+from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay, process_memory
 from .workspace_host import WorkspaceSupervisor
 
@@ -207,6 +207,10 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 self.store.release_ownership()
                 self.store = None
             raise ValueError("原生会话已改变，已取消恢复")
+        if not options.get("resume_native_id") and not options.get("seamless_swap") and self.part_index==1:
+            prompt=self.task.pop("firstPrompt","")
+            if prompt:
+                options["visible_prompt"]=prompt
         await super()._spawn_native_pty(**options)
 
     def settings(self):
@@ -345,6 +349,11 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 self.task["sid"] = payload["session_id"]
                 self.task["state"] = "starting"
             if kind == "submit_pty_prompt":
+                if self.task.get("permission") or self.task.get("loop"):
+                    self.handoff_blocked="需要人工核对，已取消自动提交"
+                    self._second_turn_sent=False
+                    self._cooldown_resume_at=0
+                    return
                 self._sync_native_jsonl_metadata()
                 self.entered = False
             await self.send(self.task["id"], **payload)
@@ -416,9 +425,20 @@ class Broker:
     def __init__(self, home):
         self.home = Path(home)
         self.studio = Studio(self.home)
-        self.prefs = night.options(self.studio.options)
+        try:
+            self.prefs = night.options(self.studio.options)
+        except ValueError:
+            self.prefs = night.options(dict(paused=True))
+            self.studio.options.update(self.prefs)
+            self.studio.warning = "运行设置异常，已暂停启动，请重新保存设置"
         self.previous = {}
         self.services = {}
+        self.integration = None
+        self.review_log = self.home / "review.json"
+        if self.review_log.exists():
+            with contextlib.suppress(ValueError,OSError):
+                self.integration=json.loads(reveal(json.loads(self.review_log.read_text(encoding="utf8"))))
+        self.verifying = False
         self.key = secrets.token_urlsafe(32)
         self.tasks = {}
         self.supervisors = {}
@@ -427,9 +447,11 @@ class Broker:
         self.previews = {}
         self.node = None
         self.hosts = []
+        self.host_guards = {}
         self.owners = {}
         self.receipts = {}
         self.searches = {}
+        self.scopes = {}
         self.spawn_lock = asyncio.Lock()
         self.blocked = set()
         self.guard = WindowsProcessJobGuard()
@@ -448,7 +470,10 @@ class Broker:
         try:
             await asyncio.to_thread(migrate, self.home)
             for draft in self.studio.drafts():
-                self.add(draft, queued_id=draft["id"])
+                try:
+                    self.add(draft, queued_id=draft["id"])
+                except ValueError as e:
+                    self.studio.warning = "队列中有任务无法启动 · "+str(e)
         except (ValueError, OSError, KeyError):
             self.studio.warning = "无法迁移旧配置或恢复队列，请检查 Windows 用户和数据目录"
         self.node = await self.new_host()
@@ -459,7 +484,12 @@ class Broker:
         host = await asyncio.create_subprocess_exec(
             node, str(HOST), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             limit=16 << 20, creationflags=NO_WINDOW, env=clean_env())
-        self.guard.assign_pid(host.pid)
+        guard = WindowsProcessJobGuard()
+        if not guard.assign_pid(host.pid):
+            guard.close()
+            self.guard.assign_pid(host.pid)
+        else:
+            self.host_guards[host] = guard
         self.hosts.append(host)
         self.jobs.append(asyncio.create_task(self._run_job(lambda: self.read_host(host))))
         return host
@@ -484,7 +514,16 @@ class Broker:
 
     async def audit(self):
         while True:
-            reports = await asyncio.to_thread(projects.inspect_tasks, [t.copy() for t in self.tasks.values()])
+            snapshots=[t.copy() for t in self.tasks.values()]
+            reports = await asyncio.to_thread(projects.inspect_tasks, snapshots)
+            for snapshot in snapshots:
+                if snapshot.get("sid") and snapshot.get("identity") and snapshot.get("pid"):
+                    cwd=snapshot["cwd"]
+                    head=await asyncio.to_thread(identity,cwd)
+                    task=self.tasks.get(snapshot["id"])
+                    if task and head and head!=snapshot["identity"] and head.splitlines()[0]==snapshot["identity"].splitlines()[0]:
+                        if await asyncio.to_thread(branch_at,cwd)==snapshot.get("branch") and task.get("pid")==snapshot["pid"]:
+                            task["identity"]=head
             for tid, report in reports.items():
                 task = self.tasks.get(tid)
                 if task:
@@ -526,7 +565,6 @@ class Broker:
             payload["monitor"] = self.tasks[task_id].get("engine") in AI
             payload["env"] = clean_env(payload["env"])
             payload["env"].update(projects.lane_env(self.home,task_id,self.tasks[task_id].get("plan",{})))
-            payload["attached"] = any(task_id in active for active in self.clients.values())
             payload.update(self.tasks[task_id].get("size", {}))
             async with self.spawn_lock:
                 if task_id not in self.owners:
@@ -538,6 +576,7 @@ class Broker:
                     self.tasks[task_id]["host"] = host.pid
                     if any(task_id in ids for ids in self.watchers.values()):
                         await self.send("", type="watch", ids=sorted(set().union(*self.watchers.values())))
+            payload["attached"] = any(task_id in active for active in self.clients.values())
         if payload["type"]=="watch":
             payload["slow"]=launch_delay(memory())>.12
         targets = list(self.hosts) if payload["type"] in ("watch","search") else [self.owners.get(task_id)]
@@ -560,18 +599,20 @@ class Broker:
                     for ws, token in list(self.searches.items()):
                         if token == msg["token"] and not ws.closed:
                             lines = self.sanitize(tid,"\n".join(msg["lines"])).splitlines()
-                            await ws.send_json(dict(type="matches", id=tid, lines=lines))
+                            with contextlib.suppress(ConnectionError,RuntimeError,asyncio.TimeoutError):
+                                await asyncio.wait_for(ws.send_json(dict(type="matches", id=tid, lines=lines)),2)
                 elif kind == "activity":
                     task.update(outputAt=time.time(), loop=bool(msg.get("loop")), permission=bool(msg.get("permission")))
                 elif kind == "exit":
                     if msg.get("code"):
                         self.checkpoint(tid)
                         task.pop("retryAt",None)
+                        completed = task["state"]=="completed"
                         task.update(state="failed", notice=f"终端已退出，退出码 {msg['code']}", pid=None, rss=None)
                         sup = self.supervisors.pop(tid, None)
                         if sup:
                             await sup.close()
-                            task["retry"] = task.get("sid") in self.studio.sessions
+                            task["retry"] = not completed and task.get("sid") in self.studio.sessions
                     else:
                         await self.stop(tid, "completed" if task["state"]=="completed" else "closed")
                 elif kind == "error":
@@ -606,11 +647,16 @@ class Broker:
         except asyncio.CancelledError:
             raise
         else:
-            if len(self.hosts) == 1 and not self.studio.options.get("night"):
+            if len(self.hosts) == 1 and not self.studio.options.get("night") and not self.verifying:
                 self.host_lost = True
                 self.done.set()
                 return
+            if host not in self.hosts:
+                return
             self.hosts.remove(host)
+            guard = self.host_guards.pop(host,None)
+            if guard:
+                guard.close()
             self.node = self.hosts[0] if self.hosts else None
             for tid, owner in list(self.owners.items()):
                 if owner is not host:
@@ -621,7 +667,7 @@ class Broker:
                     continue
                 self.checkpoint(tid)
                 task.update(state="failed", notice="本组终端已断开，其他组不受影响", pid=None, rss=None,
-                            retry=task.get("sid") in self.studio.sessions)
+                            retry=task.get("sid") in self.studio.sessions and task["state"]!="completed")
                 sup = self.supervisors.pop(tid, None)
                 if sup:
                     await sup.close()
@@ -647,11 +693,12 @@ class Broker:
                         t.update(attempts=n+1,expected=self.studio.sessions[t["sid"]].copy(),retry=False,state="queued")
                         self.queue.put_nowait(t["id"])
                 t["cost"] = round((t.get("inputTokens",0)*self.prefs["perInput"]+t.get("outputTokens",0)*self.prefs["perOutput"])/1e6,4)
-            rows = list(self.tasks.values())
+            self.maybe_review()
+            rows = [{k:v for k,v in t.items() if k!="firstPrompt"} for t in self.tasks.values()]
             raw = json.dumps(dict(type="tasks", tasks=rows, memory=m, warning=self.studio.warning,
                                   today=self.studio.handoffs(),night=self.prefs["night"],pausedQueue=self.prefs["paused"]),
                              ensure_ascii=False)
-            if rows or self.clients:
+            if rows or self.clients or self.verifying:
                 self.last_active = time.monotonic()
             elif time.monotonic() - self.last_active > (240 if self.services else 90):
                 self.done.set()
@@ -692,6 +739,8 @@ class Broker:
                         continue
                     task["branch"] = "seam/" + tid
                 self.studio.dequeue(tid)
+                if task.get("firstPrompt") and (self.studio.readonly or self.studio.warning):
+                    raise ValueError("无法核对队列状态，已阻止自动发送首条指令")
                 engine, cwd = task["engine"], Path(task["cwd"])
                 if engine in AI:
                     if self.binaries is None:
@@ -745,6 +794,8 @@ class Broker:
         if status:
             if task["state"]=="completed":
                 status="completed"
+            if status!="completed":
+                self.studio.plans={k:p for k,p in self.studio.plans.items() if tid not in p["ids"]}
             self.studio.results[tid] = dict(status=status, title=task["title"],at=time.time(),cwd=task["cwd"],
                                              plan=task.get("plan",{}),engine=task["engine"])
             self.studio.dequeue(tid)
@@ -776,6 +827,9 @@ class Broker:
             host.stdin.close()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(host.wait(), 3)
+        for guard in self.host_guards.values():
+            guard.close()
+        self.host_guards.clear()
         self.guard.close()
 
     def history(self):
@@ -808,14 +862,21 @@ class Broker:
         self.tasks[tid] = dict(id=tid, engine=engine, cwd=str(cwd.resolve()), sid=sid,
                                title=msg.get("title") or (row["title"] if sid else cwd.name or engine),
                                label=msg.get("title", ""), state="queued", part=1, goal=msg.get("goal", ""), settings=settings)
+        self.tasks[tid]["firstPrompt"]=msg.get("firstPrompt","") if not sid else ""
         self.tasks[tid]["plan"] = (saved or msg).get("plan", {}).copy()
         plan = self.tasks[tid]["plan"]
         if plan.get("mode") in ("worktree","isolated"):
             used = {t.get("plan",{}).get("port") for i,t in self.tasks.items() if i!=tid}
             if not plan.get("port") or plan["port"] in used:
                 plan["port"] = projects.port_for(used)
+        if sid:
+            plan["after"]=[]
         if not sid and not queued_id:
             self.studio.enqueue(self.tasks[tid])
+            if self.tasks[tid]["firstPrompt"] and (self.studio.readonly or self.studio.warning):
+                self.tasks.pop(tid)
+                self.studio.queue.pop(tid,None)
+                raise ValueError("请修复队列文件后再设置自动首条指令")
         if saved:
             self.tasks[tid]["expected"] = saved.copy()
         self.queue.put_nowait(tid)
@@ -836,7 +897,7 @@ class Broker:
                 except ValueError as exc:
                     r["reason"] = str(exc)
             remaining.append(r)
-        await ws.send_json(dict(type="recovery", rows=remaining, started=started, layout=self.studio.layout))
+        await ws.send_json(dict(type="recovery", rows=remaining, started=started, layout=self.studio.layouts.get(self.scopes.get(ws),self.studio.layout)))
 
     async def watch(self, ws, ids):
         # Preview access never grants input/resize access. Share one screen reader across windows.
@@ -861,11 +922,80 @@ class Broker:
         for tid in old - self.clients[ws]:
             if not any(tid in others for others in self.clients.values()):
                 await self.send(tid, type="detach")
-        for tid in self.clients[ws]:
+        for tid in self.clients[ws] - old:
             await self.send(tid, type="attach")
+
+    def review_rows(self):
+        rows = {**self.studio.results,**self.tasks}
+        return {i:dict(t,id=i) for i,t in rows.items() if t.get("plan",{}).get("root")
+                and t.get("state",t.get("status"))=="completed"}
+
+    def begin_review(self, rows, command):
+        if self.verifying:
+            raise ValueError("正在验收，请等待本次结果")
+        self.verifying=True
+        self.integration=None
+        async def verify():
+            try:
+                self.integration=await asyncio.to_thread(projects.integrate,self.home,rows,command,
+                                                          secrets.token_hex(6),clean_env())
+            except (OSError,ValueError,subprocess.SubprocessError) as e:
+                self.integration=dict(passed=False,log=redact_text(str(e)))
+            finally:
+                self.verifying=False
+            self.save_review()
+        self.jobs.append(asyncio.create_task(verify()))
+
+    def save_review(self):
+        try:
+            atomic_write_text(self.review_log,json.dumps(seal(json.dumps(self.integration,ensure_ascii=False))))
+        except (OSError,ValueError):
+            self.studio.warning="验收报告未保存，请检查磁盘和 Windows 账号"
+
+    def maybe_review(self):
+        if self.verifying or not self.studio.plans or self.studio.readonly:
+            return
+        eligible=self.review_rows()
+        for key, plan in list(self.studio.plans.items()):
+            if all(i in eligible for i in plan["ids"]):
+                command=reveal(plan["command"])
+                del self.studio.plans[key]
+                self.studio.save()
+                if self.studio.readonly or self.studio.warning:
+                    self.studio.plans[key]=plan
+                    return
+                self.begin_review([eligible[i] for i in plan["ids"]],command)
+                break
 
     async def dispatch(self, ws, msg):
         op = msg["type"]
+        if op in ("acceptance","integrate","push_verified","open_integration","cancel_review"):
+            if op=="cancel_review":
+                self.studio.plans.pop(msg["key"],None)
+                self.studio.save()
+            eligible = self.review_rows()
+            if op=="integrate":
+                if not isinstance(msg.get("command"),str) or not msg.get("ids"):
+                    raise ValueError("请先选择验收任务")
+                if self.verifying:
+                    raise ValueError("正在验收，请等待本次结果")
+                selected = list(dict.fromkeys(msg["ids"]))
+                if any(i not in eligible for i in selected):
+                    raise ValueError("任务列表有变化，请刷新后重试")
+                self.begin_review([eligible[i] for i in selected],msg["command"])
+            if op=="push_verified":
+                result=self.integration
+                if not result or result.get("head")!=msg["head"] or result.get("branch")!=msg["branch"]:
+                    raise ValueError("验收结果已经变化，请刷新")
+                await asyncio.to_thread(projects.push_verified,result)
+                result["pushed"]=True
+                self.save_review()
+            if op=="open_integration" and self.integration and self.integration.get("cwd"):
+                await asyncio.to_thread(open_editor,self.integration["cwd"],"","code")
+            await ws.send_json(dict(type="acceptance",pending=[dict(key=k,count=len(v["ids"])) for k,v in self.studio.plans.items()],busy=self.verifying,result=self.integration,
+                                    rows=[dict(id=i,title=t["title"],root=t["plan"]["root"],cwd=t["cwd"])
+                                          for i,t in eligible.items()]))
+            return
         if op in ("report","policy"):
             if op=="policy":
                 self.prefs=night.options(msg["options"])
@@ -892,6 +1022,16 @@ class Broker:
             self.studio.options["shortcuts"] = {k:v for k,v in msg["values"].items() if isinstance(v,str)}
             self.studio.save()
             return
+        if op=="relay":
+            target=msg["id"]
+            task=self.tasks.get(target)
+            if not task or task["engine"] not in AI or task["state"] not in ("idle","waiting") or task.get("permission"):
+                raise ValueError("请选择已就绪且无需授权的 AI 终端")
+            text=msg["text"]
+            if not text.strip() or any(ord(c)<32 for c in text):
+                raise ValueError("只能传递单行文本")
+            await self.send(target,type="send_pty_input",text=text)
+            return
         if op == "search":
             query = msg["query"].strip().lower()
             token = self.searches[ws] = secrets.token_hex(8)
@@ -905,8 +1045,24 @@ class Broker:
                     if rows:
                         await ws.send_json(dict(type="matches",id=tid,lines=self.sanitize(tid,rows).splitlines()))
             return
+        if op=="inspect_head":
+            saved=self.studio.sessions[msg["sid"]]
+            cwd=saved["cwd"]
+            now=await asyncio.to_thread(identity,cwd)
+            old=saved.get("identity")
+            if not old or not now or old.splitlines()[0]!=now.splitlines()[0] or saved["branch"]!=await asyncio.to_thread(branch_at,cwd):
+                raise ValueError("仓库或分支不一致，不能放行")
+            if msg.get("head")==now and saved["status"]=="pending":
+                saved["identity"]=now
+                self.studio.save()
+                await self.recovery(ws)
+            else:
+                stat=await asyncio.to_thread(projects.git,cwd,"diff","--stat",old.splitlines()[-1],"HEAD")
+                dirty=await asyncio.to_thread(projects.git,cwd,"status","--short","-uall")
+                await ws.send_json(dict(type="inspect_head",sid=msg["sid"],head=now,text=(stat+"\n"+dirty)[:5000]))
+            return
         if op == "layout":
-            self.studio.update_layout(msg, self.tasks)
+            self.studio.update_layout(msg, self.tasks, self.scopes.get(ws,""))
             return
         if op in ("recovery", "restore", "archive"):
             if op == "archive":
@@ -938,20 +1094,30 @@ class Broker:
             if not msg.get("sid") and mode!="shared":
                 plan.update(await asyncio.to_thread(projects.project,msg["cwd"]))
             msg = dict(msg,plan=plan)
+            command=msg.get("testCommand","").strip()
+            if command and (mode=="shared" or msg.get("sid")):
+                raise ValueError("自动验收需要独立工作树")
+            prompts=[line.strip() for line in msg.get("prompts","").splitlines() if line.strip()]
+            if prompts and (len(prompts)!=count or msg.get("engine") not in AI or msg.get("sid") or
+                            any(len(p)>1800 or p.startswith("-") for p in prompts)):
+                raise ValueError("请每路填写一行首条指令，最多 1800 字且不能以减号开头")
+            batch=[]
             if count == 1:
-                tid = self.add(msg)
-                await ws.send_json(dict(type="created", id=tid))
+                tid = self.add(dict(msg,firstPrompt=prompts[0] if prompts else ""))
+                batch.append(tid)
             else:
                 base = msg.get("title") or Path(msg["cwd"]).name or msg["engine"]
                 for i in range(count):
-                    if ws.closed:
-                        break
-                    latest = self.add(dict(msg, title=f"{base} · {i+1:02d}"))
+                    latest = self.add(dict(msg, firstPrompt=prompts[i] if prompts else "",title=f"{base} · {i+1:02d}"))
+                    batch.append(latest)
                     if msg.get("serial"):
                         plan = msg["plan"] = dict(plan,after=[latest])
                     if i % 32 == 31:
                         await asyncio.sleep(.05)
-                await ws.send_json(dict(type="created", batch=True))
+            if command:
+                self.studio.plans[batch[0]] = dict(ids=batch,command=seal(command))
+                self.studio.save()
+            await ws.send_json(dict(type="created", batch=True) if count>1 else dict(type="created",id=batch[0]))
             return
         if op == "watch":
             await self.watch(ws, msg["ids"])
@@ -969,6 +1135,36 @@ class Broker:
         if tid not in self.tasks:
             return
         task, sup = self.tasks[tid], self.supervisors.get(tid)
+        if op=="image" and tid in self.clients[ws]:
+            import base64
+            if task["state"] in ("starting","queued","failed") or task.get("permission"):
+                raise ValueError("请等待终端就绪")
+            data=base64.b64decode(msg["data"],validate=True)
+            if len(data)>8*1024*1024 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("请使用不超过 8 MiB 的 PNG 截图")
+            dest=self.home/"attachments"/tid/(secrets.token_hex(8)+".png")
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            await asyncio.to_thread(dest.write_bytes,data)
+            await self.send(tid,type="send_pty_input",text='"'+str(dest)+'"')
+            return
+        if op=="link":
+            import webbrowser
+            value=msg["url"]
+            parsed=urlsplit(value)
+            if parsed.scheme not in ("http","https") or parsed.hostname not in ("localhost","127.0.0.1","::1") or parsed.username:
+                raise ValueError("仅支持本机开发服务")
+            await asyncio.to_thread(webbrowser.open,value)
+            return
+        if op=="fork":
+            if not sup or not sup.store or msg["engine"] not in AI:
+                raise ValueError("请从 AI 任务选择交接点")
+            part=int(msg["part"])
+            file=sup.store.root/"handoffs"/f"part-{part:03d}.md"
+            if not file.exists() or part>=sup.part_index or part<1:
+                raise ValueError("请先完成一次交接")
+            await ws.send_json(dict(type="draft",engine=msg["engine"],cwd=task["cwd"],title=task["title"],
+                                    goal=self.sanitize(tid,file.read_text(encoding="utf8"))[:16000]))
+            return
         if op == "editor":
             await asyncio.to_thread(open_editor,task["cwd"],msg.get("location",""),msg.get("editor","code"))
             return
@@ -997,6 +1193,8 @@ class Broker:
             if not task.get("sid"):
                 self.studio.enqueue(task)
         elif op == "stop":
+            if msg.get("completed") and (not task.get("pid") or task["state"] in ("failed","starting","queued")):
+                raise ValueError("任务尚未就绪")
             await self.stop(tid, "completed" if msg.get("completed") else "closed")
         elif op == "input" and tid in self.clients[ws] and task["state"] not in ("starting", "queued", "failed"):
             if sup:
@@ -1042,15 +1240,25 @@ class Broker:
     async def connect(self, request):
         if request.headers.get("Origin") and request.headers["Origin"] != "null":
             raise web.HTTPForbidden()
-        ws = web.WebSocketResponse(heartbeat=25)
+        ws = web.WebSocketResponse(heartbeat=25,max_msg_size=12*1024*1024)
         await ws.prepare(request)
         try:
             hello = await ws.receive_json(timeout=5)
             if not isinstance(hello, dict) or not secrets.compare_digest(hello.get("key", ""), self.key):
                 await ws.close(code=1008)
                 return ws
-            await ws.send_json(dict(type="defaults", settings=desktop_defaults(self.home), studio=True,
-                                    shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layout))
+            scope = str(hello.get("workspace",""))[:512]
+            if scope:
+                taken=set(self.scopes.values())
+                index=1
+                while (scope+"#"+str(index)) in taken:
+                    index+=1
+                scope+="#"+str(index)
+                self.scopes[ws]=scope
+                if not self.studio.layouts:
+                    self.studio.layouts[scope]=self.studio.layout.copy()
+            await ws.send_json(dict(type="defaults",fleet=True, settings=desktop_defaults(self.home), studio=True,
+                                    shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
             if self.studio.sessions:
                 await self.recovery(ws)
@@ -1076,6 +1284,7 @@ class Broker:
         except (asyncio.TimeoutError, ValueError, TypeError, ConnectionError):
             pass
         finally:
+            self.scopes.pop(ws,None)
             self.searches.pop(ws,None)
             if ws in self.clients:
                 await self.watch(ws, [])

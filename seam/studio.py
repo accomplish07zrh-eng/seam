@@ -1,4 +1,4 @@
-"""Desktop recovery ledger. Terminal bytes, prompts and credentials stay out of this file."""
+"""Desktop recovery ledger. Sensitive queued drafts are protected by DPAPI on Windows."""
 import json
 import os
 import subprocess
@@ -69,6 +69,8 @@ class Studio:
         self.warning = ""
         self.readonly = False
         self.daily = {}
+        self.plans = {}
+        self.layouts = {}
         self.queue = {}
         self.options = {}
         self.results = {}
@@ -76,11 +78,13 @@ class Studio:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             self.sessions = raw["sessions"]
             self.layout = raw["layout"]
+            self.plans = raw.get("plans",{})
+            self.layouts = raw.get("layouts",{})
             self.daily = raw.get("daily", {})
             self.queue = raw.get("queue", {})
             self.options = raw.get("options", {})
             self.results = raw.get("results", {})
-            if not all(isinstance(v,dict) for v in (self.queue,self.options,self.results,self.daily)):
+            if not all(isinstance(v,dict) for v in (self.plans,self.layouts,self.queue,self.options,self.results,self.daily)):
                 raise ValueError
             if not isinstance(self.sessions, dict) or not isinstance(self.layout, dict):
                 raise ValueError
@@ -92,6 +96,8 @@ class Studio:
             self.sessions, self.layout = {}, {}
         except (OSError, ValueError, TypeError, KeyError):
             self.sessions, self.layout = {}, {}
+            self.plans, self.layouts = {}, {}
+            self.queue, self.options, self.results, self.daily = {}, {}, {}, {}
             self.readonly = True
             self.warning = "工作区清单无法读取，已保留原文件。可从历史页核对会话。"
 
@@ -99,7 +105,7 @@ class Studio:
         if self.readonly:
             return
         try:
-            atomic_write_text(self.path, json.dumps(dict(sessions=self.sessions, layout=self.layout, daily=self.daily, queue=self.queue, options=self.options, results=self.results),
+            atomic_write_text(self.path, json.dumps(dict(sessions=self.sessions, layout=self.layout, layouts=self.layouts, plans=self.plans, daily=self.daily, queue=self.queue, options=self.options, results=self.results),
                                                     ensure_ascii=False))
             self.warning = ""
         except OSError:
@@ -107,7 +113,7 @@ class Studio:
 
     def enqueue(self, task):
         from .vault import seal
-        data = {k: task[k] for k in ("id","engine","cwd","title","settings","goal","plan")}
+        data = {k: task[k] for k in ("id","engine","cwd","title","settings","goal","plan","firstPrompt")}
         self.queue[task["id"]] = seal(json.dumps(data,ensure_ascii=False))
         self.save()
 
@@ -140,9 +146,10 @@ class Studio:
             self.sessions[sid]["status"] = status
             self.save()
 
-    def update_layout(self, fields, live):
+    def update_layout(self, fields, live, scope=""):
         valid = set(live) | {s["id"] for s in self.sessions.values() if s["status"] == "pending"}
-        layout = self.layout.copy()
+        previous = self.layouts.get(scope,{}) if scope else self.layout
+        layout = previous.copy()
         for name in ("sidebar", "inspector", "compact", "paused", "overview", "terminal"):
             if type(fields.get(name)) is bool:
                 layout[name] = fields[name]
@@ -154,8 +161,11 @@ class Studio:
         if isinstance(fields.get("groups"), dict):
             layout["groups"] = {i: v.strip()[:24] for i, v in fields["groups"].items()
                                 if i in valid and isinstance(v, str) and v.strip()}
-        if layout != self.layout:
-            self.layout = layout
+        if layout != previous:
+            if scope:
+                self.layouts[scope]=layout
+            else:
+                self.layout = layout
             self.save()
 
     def candidates(self, history, live):

@@ -6,11 +6,11 @@ const label="text-[13px] text-[#303030]";
 const field="h-[44px] text-[14px] text-[#161616] rounded-[17px] bg-[#ffffffcc] px-4";
 export const keys:Record<string,string>={
   palette:"ctrl+shift+p",new:"ctrl+shift+t",studio:"ctrl+shift+o",sidebar:"ctrl+shift+b",recent:"ctrl+tab",
-  find:"ctrl+shift+f",focus:"ctrl+shift+enter",left:"alt+left",right:"alt+right",
+  image:"ctrl+shift+v",find:"ctrl+shift+f",focus:"ctrl+shift+enter",left:"alt+left",right:"alt+right",
   ...Object.fromEntries(Array.from({length:9},(_,i)=>["slot"+i,"alt+"+(i+1)]))
 };
 export const commands:Record<string,string>={
-  night:"夜间值守与工作摘要",new:"新建终端",studio:"并行总览",find:"搜索终端和交接记录",recent:"上一个任务",focus:"切换专注模式",
+  image:"预览粘贴到主终端",acceptance:"联合验收与推送",night:"夜间值守与工作摘要",new:"新建终端",studio:"并行总览",find:"搜索终端和交接记录",recent:"上一个任务",focus:"切换专注模式",
   editor:"在 VS Code 打开",cursor:"在 Cursor 打开",git:"查看 Git 变更",help:"下一个待处理任务",
   recovery:"恢复工作区",settings:"API 设置",keys:"自定义快捷键",sidebar:"显示或隐藏侧栏",
   left:"聚焦左侧终端",right:"聚焦右侧终端",palette:"命令面板",
@@ -50,9 +50,10 @@ export function Shortcuts(p:{bindings:Record<string,string>;save:(v:Record<strin
 }
 
 export type Hit={id:string;line:string};
-export function Finder(p:{hits:Hit[];query:(q:string)=>void;open:(id:string)=>void;name:(id:string)=>string;
+export function Finder(p:{targets:{id:string;title:string}[];relay:(id:string,text:string)=>void;link:(id:string,url:string)=>void;hits:Hit[];query:(q:string)=>void;open:(id:string)=>void;name:(id:string)=>string;
   editor:(id:string,path:string)=>void;back:()=>void;draft:(id:string,line:string)=>void}){
-  const q=signal("");
+  const q=signal(""),relay=signal("");
+  const link=(s:string)=>s.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+(?:\/[^\s]*)?/)?.[0];
   const path=(s:string)=>s.match(/(?:[A-Za-z]:[\\/])?[\w./\\-]+\.[\w]+:\d+(?::\d+)?/)?.[0];
   return <View class="flex-1 gap-3 p-4">
     <View class="flex-row items-center gap-2">
@@ -60,11 +61,22 @@ export function Finder(p:{hits:Hit[];query:(q:string)=>void;open:(id:string)=>vo
       <Button hot label="搜索" run={()=>p.query(q())}/><Button label="返回" run={p.back}/>
     </View>
     <Text class={label}>当前结果 {String(p.hits.length)} 条，留空可查看各路末屏。选中一条可带入新任务。</Text>
+    <If when={relay()}>
+      <View class="gap-2 p-3 rounded-[20px] bg-[#ffffffcc]">
+        <Text class={label} style={{numberOfLines:2}}>{"选择目标，仅填入不提交    "+relay()}</Text>
+        <View class="flex-row gap-1 flex-wrap">
+          <Button label="取消" run={()=>relay.set("")}/>
+          <Each of={p.targets}>{t=><Button label={t().title} run={()=>{p.relay(t().id,relay());relay.set("");}}/>}</Each>
+        </View>
+      </View>
+    </If>
     <Scroll class="flex-1"><View class="gap-2">
       <Each of={p.hits}>{h=><View class="gap-2 bg-[#ffffffa0] rounded-[20px] p-3">
         <View class="flex-row gap-2 items-center">
           <Text class={"flex-1 "+label} style={{numberOfLines:1}}>{p.name(h().id)}</Text>
+          <If when={link(h().line)}><Button label="打开服务" run={()=>p.link(h().id,link(h().line)!)}/></If>
           <If when={path(h().line)}><Button label="定位文件" run={()=>p.editor(h().id,path(h().line)!)}/></If>
+          <If when={p.targets.length}><Button label="转交" run={()=>relay.set(h().line)}/></If>
           <Button label="复制" run={()=>{void Clipboard.writeText(h().line);}}/>
           <Button label="新任务" run={()=>p.draft(h().id,h().line)}/><Button label="进入" run={()=>p.open(h().id)}/>
         </View>

@@ -94,3 +94,70 @@ def inspect_tasks(tasks):
     return {i:dict(changed=len(names), conflicts=conflicts[i][:12], filesChanged=names[:80]) for i,names in files.items()} | {
         i:dict(gitError=v) for i,v in errors.items()}
 
+
+def integrate(home, rows, command, key, env):
+    """Validate all inputs before creating anything. Pin each reviewed branch tip."""
+    if not rows:
+        raise ValueError("请选择独立工作树任务")
+    root = Path(rows[0]["plan"]["root"])
+    base = git(root,"rev-parse","HEAD")
+    tips=[]
+    for row in rows:
+        cwd=Path(row["cwd"])
+        plan=row["plan"]
+        tid=row["id"]
+        if Path(plan["root"])!=root or plan["mode"] not in ("worktree","isolated"):
+            raise ValueError("请选择同一个仓库的工作树")
+        if cwd.resolve()!=(home/"worktrees"/tid/plan["sub"]).resolve() or git(cwd,"branch","--show-current")!="seam/"+tid:
+            raise ValueError(row["title"]+" · 请核对工作树和分支")
+        status=git(cwd,"status","--porcelain","-uall")
+        if status:
+            raise ValueError(row["title"]+" · 请先提交改动\n"+status[:700])
+        tip=git(cwd,"rev-parse","HEAD")
+        if tip==plan["base"]:
+            raise ValueError(row["title"]+" · 尚无新提交")
+        if git(root,"merge-base",plan["base"],base)!=plan["base"]:
+            raise ValueError("源分支已偏离任务基线，请核对")
+        tips.append((row["title"],tip))
+    dest=home/"integration"/key
+    branch="seam/integration-"+key
+    git(root,"worktree","add","-b",branch,str(dest),base,timeout=180)
+    log=[]
+    result=dict(cwd=str(dest),branch=branch,passed=False,base=base,log="",tips=tips)
+    try:
+        for title,tip in tips:
+            log.append(title+"  "+tip[:10])
+            git(dest,"merge","--no-ff","--no-edit","-m","Integrate "+tip[:10],tip,timeout=180)
+            log[-1]+="  ✓"
+        result["head"]=git(dest,"rev-parse","HEAD")
+        result["stat"]=git(dest,"diff","--stat",base,"HEAD")[:5000]
+        if command.strip():
+            import tempfile
+            with tempfile.TemporaryFile() as f:
+                run=subprocess.run(command,cwd=dest,shell=True,env=env,timeout=1800,stdin=subprocess.DEVNULL,
+                                   stdout=f,stderr=subprocess.STDOUT,creationflags=FLAGS)
+                f.seek(max(0,f.tell()-32000))
+                log.append(f.read().decode("utf8","replace"))
+                log.append("退出码 "+str(run.returncode))
+                status=git(dest,"status","--porcelain","-uall")
+                result["passed"]=run.returncode==0 and not status and result["head"]==git(dest,"rev-parse","HEAD")
+                if status:
+                    log.append("验收目录发生变化，请核对\n"+status[:1000])
+        else:
+            log.append("仅完成试合并，未执行验收命令")
+    except subprocess.TimeoutExpired:
+        log.append("超时，请核对集成目录")
+    except (ValueError,OSError) as e:
+        log.append(str(e))
+    result["log"]=redact_text("\n".join(log))
+    return result
+
+
+def push_verified(result):
+    if not result.get("passed"):
+        raise ValueError("验收通过后才能推送")
+    cwd = result["cwd"]
+    if git(cwd,"rev-parse","HEAD")!=result["head"] or git(cwd,"status","--porcelain","-uall"):
+        raise ValueError("验收后目录已变化，请重新验收")
+    git(cwd,"push","origin",result["head"]+":refs/heads/"+result["branch"],timeout=120)
+

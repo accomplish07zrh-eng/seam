@@ -79,7 +79,7 @@ export function Continuation(p:{value:Draft;change:(v:Draft)=>void;live?:Setting
       </View>
     </View>
     <If when={d().goalEnabled}>
-      <Input class={field} accessibilityLabel="任务目标" placeholder="每次续接都要保留的目标" value={d().goal} onChange={e=>patch({goal:e.value})}/>
+      <Input multiline style={{height:d().goal.length>55?112:42}} class={field} accessibilityLabel="任务目标" placeholder="每次续接都要保留的目标" value={d().goal} onChange={e=>patch({goal:e.value})}/>
     </If>
     <View class="flex-row flex-wrap gap-2 justify-between">
       <Text class={sub}>{p.live?"已连续续接 "+p.live.used+" / "+(p.live.limit<0?"∞":p.live.limit)+" 次"+(p.live.auto?"":"  ·  已关闭"):

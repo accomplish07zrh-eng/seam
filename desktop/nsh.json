@@ -1,11 +1,12 @@
 {
   "name": "Seam",
   "id": "dev.seam.studio",
-  "version": "0.2.8",
-  "build": 5,
+  "version": "0.2.9",
+  "build": 10,
   "icon": "icon.svg",
   "capabilities": {
     "windows": true,
+    "clipboard": true,
     "network": { "hosts": ["127.0.0.1"] },
     "process": { "exit": true, "env": ["SEAM_DESKTOP_PORT","SEAM_DESKTOP_KEY","SEAM_DESKTOP_CWD"] }
   }
