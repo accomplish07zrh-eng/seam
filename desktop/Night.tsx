@@ -5,7 +5,7 @@ import { Button, glass, spring } from "./Flow";
 export type Policy={night:boolean;reserve:number;retries:number;paused:boolean;disk:number;perInput:number;perOutput:number;budget:number;cleanup:boolean};
 export type Report={options:Policy;finished:{id:string;title:string;status:string;at:number}[];at:string;profiles:string[];handoffs:number};
 type Row={id:string;title:string;state:string;rss?:number;cpu?:number;children?:number;programs?:string[];
-  notice?:string;attempts?:number;errors?:number;cost?:number;warning:boolean;manual?:number;ready?:boolean;loop?:boolean};
+  notice?:string;attempts?:number;errors?:number;cost?:number;warning:boolean;manual?:number;users?:number;ready?:boolean;loop?:boolean};
 const muted="text-[12px] text-[#555555]", dark="text-[14px] text-[#191919]";
 const fields=[["reserve","预留内存 · MiB"],["disk","磁盘下限 · MiB"],["retries","异常恢复上限"],["perInput","每百万输入单价"],["perOutput","每百万输出单价"],["budget","当前用量提醒金额"]];
 export function Night(p:{report:Report;rows:Row[];open:(id:string)=>void;save:(options:Policy)=>void;back:()=>void}){
@@ -49,7 +49,7 @@ export function Night(p:{report:Report;rows:Row[];open:(id:string)=>void;save:(o
           <Text class={muted}>{(r().rss||0)+" MiB    CPU "+(r().cpu||0)+"%    "+(r().children||0)+" 子进程"}</Text>
         </View>
         <Text class={muted}>{r().loop?"疑似重复报错，请核对":r().notice||r().programs?.join("   ")||"等待采样"}</Text>
-        <If when={r().manual!==undefined && !r().ready}><Text class={muted}>{"交接准备中    手动提交 "+r().manual+" / 2，需满足 16 次回复与工具调用"}</Text></If>
+        <If when={r().manual!==undefined && !r().ready}><Text class={muted}>{"交接准备中    会话消息 "+(r().users||0)+" / 2，需满足 16 次回复与工具调用"}</Text></If>
       </View>}
     </Each>
     <Each of={p.report.finished}>{t=><Text class={muted}>{new Date(t().at*1000).toLocaleTimeString()+"    "+(t().status==="completed"?"完成":"关闭")+"    "+t().title}</Text>}</Each>

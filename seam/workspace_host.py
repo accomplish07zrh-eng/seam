@@ -283,6 +283,9 @@ class WorkspaceSupervisor:
             encoding="utf-8",
         )
 
+    # Desktop tasks request a card at the configured threshold even during tool loops.
+    close_during_tools = False
+
     def _auto_ready(self) -> bool:
         return True
 
@@ -522,9 +525,17 @@ class WorkspaceSupervisor:
                 if t.in_flight > 0:
                     return
 
+            if is_auto and (not self.auto_enabled or not self._has_auto_budget() or not self._auto_ready()):
+                return
+            if t.api_calls >= self.thresholds.no_extra_call_calls or t.last_input_tokens >= self.thresholds.no_extra_call_tokens:
+                await self._rollover_native_part(reason=reason, is_auto=is_auto, send_esc_first=t.last_response_has_tool_call)
+                return
             if send_esc_first and t.last_response_has_tool_call:
                 self.notice = f"到达高水位({reason})，暂停本地工具并请本段 AI 写交接卡…"
                 await self._push_hud_state()
+                if t.in_flight:
+                    self._pending_safe_stop = (reason, is_auto, False)
+                    return
                 await self._send_cmd({"type": "send_pty_input", "text": "\x1b"})
                 # Wait briefly for the CLI to return to input prompt cleanly (never aborting any new in-flight call!)
                 start_w = time.monotonic()
@@ -541,6 +552,12 @@ class WorkspaceSupervisor:
                     await self._rollover_native_part(reason=reason, is_auto=is_auto, settle_delay=0.5)
                     return
 
+            # A new request may have started while the terminal was settling.
+            if t.in_flight:
+                self._pending_safe_stop = (reason, is_auto, False)
+                return
+            if is_auto and (not self.auto_enabled or not self._has_auto_budget() or not self._auto_ready()):
+                return
             now = time.time()
             allow_complete = bool(is_auto and not send_esc_first)
             self._second_turn_sent = True
@@ -795,11 +812,14 @@ class WorkspaceSupervisor:
                         # 2. Runaway busy agent hitting hard watermark (93 calls / 235K):
                         #    NEVER abort an in-flight upstream response! Wait for `in_flight == 0` (hooked at ~ms in on_telemetry),
                         #    then cancel only local tool execution via Esc and ask closing AI for a real <handoff_packet>!
-                        elif hit_hard:
+                        elif hit_hard or (self.close_during_tools and hit_soft and (
+                            t.in_flight or t.last_response_has_tool_call
+                        )):
                             reason = (
                                 f"hard_calls={t.api_calls}/{self.thresholds.hard_calls}"
                                 if t.api_calls >= self.thresholds.hard_calls
                                 else f"hard_ctx={t.last_input_tokens // 1000}K/{self.thresholds.hard_tokens // 1000}K"
+                                if hit_hard else f"calls={t.api_calls}, ctx={t.last_input_tokens // 1000}K"
                             )
                             if self._has_auto_budget():
                                 if t.in_flight > 0:
@@ -833,7 +853,7 @@ class WorkspaceSupervisor:
                                 already_has_card = bool(
                                     self._last_jsonl_summary and self._last_jsonl_summary.has_handoff_packet
                                 )
-                                needs_two_turns = self.guard_two_turns and self.part_user_turns < 2
+                                needs_two_turns = (self.guard_two_turns or self.close_during_tools) and self.part_user_turns < 2
                                 if already_has_card and not needs_two_turns:
                                     self.stage = "rolling"
                                     asyncio.create_task(self._rollover_native_part(reason=reason, is_auto=True))
@@ -1750,6 +1770,7 @@ class WorkspaceSupervisor:
             obs_tid = self.proxy.telemetry.observed_thread_id
             if obs_tid and obs_tid != self.native_thread_id:
                 self.native_thread_id = obs_tid
+                self._last_jsonl_summary = None
                 self._bound_jsonl_path = None
                 self._jsonl_cache_key = None
             elif (
@@ -1813,6 +1834,57 @@ class WorkspaceSupervisor:
             self.notice = "检测到真人新指令，连续自动续接计数已清零"
             self._persist_session_settings()
 
+    def _save_part_handoff(self, reason: str, status: str) -> HandoffPacket:
+        """Save the current part even when switching terminals is not possible."""
+        assert self.store is not None
+        old_part = self.part_index
+        # Force fresh full-file JSONL parse so we capture the closing AI's very last <handoff_packet>!
+        self._jsonl_cache_key = None
+        sid, entries = self._sync_native_jsonl_metadata()
+        summary = self._last_jsonl_summary
+        tpath: str | None = None
+        first_user = summary.first_user_prompt if summary else ""
+        if not first_user and self.session_title not in ("", "新会话"):
+            first_user = self.session_title
+        last_user = summary.last_user_prompt if summary else ""
+        last_asst = summary.last_assistant_text if summary else ""
+        mined_cmds = summary.recent_commands if summary else []
+        mined_files = summary.touched_files if summary else []
+
+        if entries:
+            md, _ = render_sanitized_transcript(
+                part_index=old_part,
+                engine=self.engine,
+                thread_id=sid or self.native_thread_id or f"part-{old_part}",
+                reason=reason,
+                entries=entries,
+            )
+            tpath = str(self.store.save_transcript(old_part, md))
+
+        pkt = extract_or_synthesize_handoff(
+            part_index=old_part,
+            status=status,
+            reason=reason,
+            agent_text=last_asst,
+            cwd=self.store.cwd,
+            commands=mined_cmds,
+            file_changes=[],
+            last_user_prompt=last_user,
+            first_user_prompt=first_user,
+            touched_files=mined_files,
+            transcript_path=tpath,
+            previous_handoff=self._last_handoff,
+        )
+        if pkt.synthesized:
+            existing = self.store.load_handoff_for_part(old_part)
+            if existing and not existing.synthesized:
+                return existing
+        self.store.save_handoff(pkt)
+        return pkt
+
+    async def _can_archive_part(self, reason: str, is_auto: bool) -> bool:
+        return True
+
     async def _rollover_native_part(
         self,
         *,
@@ -1834,44 +1906,10 @@ class WorkspaceSupervisor:
             if settle_delay > 0:
                 await asyncio.sleep(settle_delay)
 
-            # Force fresh full-file JSONL parse so we capture the closing AI's very last <handoff_packet>!
-            self._jsonl_cache_key = None
-            sid, entries = self._sync_native_jsonl_metadata()
-            summary = self._last_jsonl_summary
-            tpath: str | None = None
-            first_user = summary.first_user_prompt if summary else ""
-            if not first_user and self.session_title not in ("", "新会话"):
-                first_user = self.session_title
-            last_user = summary.last_user_prompt if summary else ""
-            last_asst = summary.last_assistant_text if summary else ""
-            mined_cmds = summary.recent_commands if summary else []
-            mined_files = summary.touched_files if summary else []
-
-            if entries:
-                md, _ = render_sanitized_transcript(
-                    part_index=old_part,
-                    engine=self.engine,
-                    thread_id=sid or self.native_thread_id or f"part-{old_part}",
-                    reason=reason,
-                    entries=entries,
-                )
-                tpath = str(self.store.save_transcript(old_part, md))
-
-            pkt = extract_or_synthesize_handoff(
-                part_index=old_part,
-                status="error_recovery" if "400" in reason else ("hard_stop" if send_esc_first else ("clean" if is_auto else "manual")),
-                reason=reason,
-                agent_text=last_asst,
-                cwd=self.store.cwd,
-                commands=mined_cmds,
-                file_changes=[],
-                last_user_prompt=last_user,
-                first_user_prompt=first_user,
-                touched_files=mined_files,
-                transcript_path=tpath,
-                previous_handoff=self._last_handoff,
-            )
-            self.store.save_handoff(pkt)
+            if not await self._can_archive_part(reason, is_auto):
+                return
+            status = "error_recovery" if "400" in reason else ("hard_stop" if send_esc_first else ("clean" if is_auto else "manual"))
+            pkt = self._save_part_handoff(reason, status)
             self._last_handoff = pkt
             self._persist_active_part(status="archived", reason=reason)
 

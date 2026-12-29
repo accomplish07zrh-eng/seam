@@ -86,7 +86,7 @@ def test_exact_resume_with_budget(tmp_path):
             assert not sup._auto_ready()
             sup.manual = 2
             from types import SimpleNamespace
-            sup._last_jsonl_summary = SimpleNamespace(assistant_replies=8, tool_calls=7)
+            sup._last_jsonl_summary = SimpleNamespace(assistant_replies=8, tool_calls=7, total_user_turns=3)
             assert not sup._auto_ready()
             sup._last_jsonl_summary.tool_calls += 1
             assert sup._auto_ready()
@@ -275,6 +275,9 @@ def test_desktop_independent_settings_rollover_and_resume(tmp_path):
             assert first.thresholds.soft_calls == 80
             assert first.thresholds.soft_tokens == 198000
             assert "ship it" in str(sent[0]["args"])
+            from seam.handoff import NativeJsonlSummary
+            first._last_jsonl_summary = NativeJsonlSummary("original", 2, "ship it", "continue", "", False,
+                                                           [], [], [], assistant_replies=6, tool_calls=10)
             first.proxy.telemetry.api_calls = 80
             await first._rollover_native_part(reason="calls=80", is_auto=True)
             assert first.auto_used == 1 and not first._has_auto_budget()
@@ -283,8 +286,7 @@ def test_desktop_independent_settings_rollover_and_resume(tmp_path):
             first.native_thread_id = "original"
             first.proxy.telemetry.api_calls = 33
             first.manual = 2
-            from types import SimpleNamespace
-            first._last_jsonl_summary = SimpleNamespace(assistant_replies=6, tool_calls=10, touched_files=[])
+            first._last_jsonl_summary = NativeJsonlSummary("original", 2, "ship it", "continue", "", False, [], [], [], assistant_replies=6, tool_calls=10)
             first._on_proxy_error(400, "", "context")
             assert "上游已停止" in first.notice
             first._last_jsonl_summary = None

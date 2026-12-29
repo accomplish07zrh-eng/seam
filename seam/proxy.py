@@ -351,6 +351,7 @@ class SeamLoopbackProxy:
         self.telemetry.total_output_tokens += max(0, output_tokens)
         self.telemetry.last_status_code = 200
         self.telemetry.last_error = None
+        self.telemetry.last_limit_reason = None
         self.telemetry.last_activity_ts = time.time()
         self._emit_telemetry()
 
@@ -749,10 +750,13 @@ class SeamLoopbackProxy:
                                 evt = json.loads(msg.data)
                                 if isinstance(evt, dict):
                                     etype = str(evt.get("type") or "")
-                                    if etype in ("response.completed", "response.done", "response.failed", "error"):
-                                        self.telemetry.in_flight = max(0, self.telemetry.in_flight - 1)
-                                        self._emit_telemetry()
-                                    self._inspect_protocol_event(evt, anthropic_state)
+                                    try:
+                                        self._inspect_protocol_event(evt, anthropic_state)
+                                    finally:
+                                        # Publish completion only after the final tool flag and usage are known.
+                                        if etype in ("response.completed", "response.done", "response.failed", "error"):
+                                            self.telemetry.in_flight = max(0, self.telemetry.in_flight - 1)
+                                            self._emit_telemetry()
                             except Exception:
                                 pass
                             await client_ws.send_str(msg.data)

@@ -95,7 +95,7 @@ export function Continuation(p:{value:Draft;change:(v:Draft)=>void;live?:Setting
         <View class="flex-row items-center gap-2"><Text class={sub}>上下文  100–235K</Text>
           <Input class={num} accessibilityLabel="触发上下文 K" value={d().context} onChange={e=>patch({context:e.value})}/></View>
       </View>
-      <Text class={sub}>任一达到时检查交接条件。手动提交新指令会重置连续次数。</Text>
+      <Text class={sub}>任一达到且回复与工具合计满 16 次后，请求交接卡。交接指令记入会话消息。手动提交或手动换段会重置连续次数。</Text>
     </If>
   </View>;
 }

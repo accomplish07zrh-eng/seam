@@ -17,7 +17,7 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
-  loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
+  limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
   plan?:{mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
@@ -75,7 +75,7 @@ function App() {
   const connecting=signal(true), output=signal<Output>({}), quietWave=signal(true);
   const online=signal(false), error=signal(""), page=signal<Page>("new"), tasks=signal<Task[]>([]);
   const primary=signal(""), secondary=signal(""), filter=signal(""), sidebar=signal(true), inspector=signal(true);
-  const memory=signal<Memory>({ram:0,commit:0}), history=signal<HistoryPage>({rows:[],trash:false,note:""}), toolsEnabled=signal(false), confirm=signal("");
+  const memory=signal<Memory>({ram:0,commit:0}), history=signal<HistoryPage>({rows:[],trash:false,note:""}), toolsEnabled=signal(false), loggedHandoffs=signal(false), confirm=signal("");
   const pending=signal<Candidate[]>([]),warning=signal(""),today=signal(-1);
   const windowWidth=signal(1260), narrow=computed(()=>windowWidth()<1100);
   const tight=computed(()=>page()==="terminal" && windowWidth()<1240);
@@ -193,7 +193,7 @@ function App() {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
-      fleet=!!m.fleet;toolsEnabled.set(!!m.providerTools && !!m.historyTools);
+      fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
       if(first)bindings.set({...keys,...m.shortcuts});
       studio.set(!!m.studio);pending.set([]);
       if(first){initial=m.layout||{};applyLayout(initial);}
@@ -376,7 +376,7 @@ function App() {
       <If when={task()?.retrySwap}>
         <View class="flex-row items-center px-4 py-1"><Button label="重试启动交接段" run={()=>send("retry_swap",{id})}/></View>
       </If>
-      <If when={task()?.state==="error" || task()?.notice?.includes("密钥")}>
+      <If when={(task()?.state==="error" && !task()?.limitReached) || task()?.notice?.includes("密钥")}>
         <View class="flex-row items-center px-4 py-1"><Button label="检查 API 设置" run={()=>go("settings")}/></View>
       </If>
       <View class="flex-1 p-[12px]">
@@ -419,9 +419,12 @@ function App() {
           </View>
           <View class={panel+" gap-2 p-3"}>
             <Text class={sub}>{"回复 + 工具     "+((t().replies||0)+(t().tools||0))+" / 16"}</Text>
-            <Text class={sub}>{"手动提交         "+(t().manual||0)+" / 2"}</Text>
-            <Text class="text-[11px] text-[#535353]">{"本机估计   ·   自动发送 "+(t().automatic||0)+" 条"}</Text>
+            <Text class={sub}>{"会话消息         "+(t().users||0)+" / 2"}</Text>
+            <Text class="text-[11px] text-[#535353]">{"手动提交 "+(t().manual||0)+"   ·   自动发送 "+(t().automatic||0)}</Text>
           </View>
+          <If when={t().limitReached}>
+            <Text class={sub}>本段已达到上游上限，可用交接记录接续。</Text>
+          </If>
           <If when={t().used!==undefined}>
             <Continuation value={draft()} change={v=>draft.set(v)} live={t()}/>
             <If when={dirty()}>
@@ -626,8 +629,8 @@ function App() {
       </If>
       <Button tight={tight()} label="＋ 新建" hot run={()=>go("new")}/>
     </View>
-    <If when={warning() || (online() && !studio() && receivedDefaults)}>
-      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"当前连接的是旧版后台。任务结束后关闭所有窗口，等待 90 秒再打开可启用工作区恢复。"}</Text>
+    <If when={warning() || (online() && (!studio() || !loggedHandoffs()) && receivedDefaults)}>
+      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，自动交接沿用旧规则。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
     </If>
     <If when={pending().length>0 && (page()==="new" || page()==="history" || page()==="studio")}>
       <View class="flex-row items-center gap-3 mx-4 mb-2 rounded-full bg-[#ffffffaa] pl-4 pr-1 py-1">

@@ -144,6 +144,8 @@ def test_alerts_never_resubmit(tmp_path):
             assert "还需 2" in task["notice"] and task["attention"]
             t.api_calls=86
             sup.manual=1
+            from seam.handoff import NativeJsonlSummary
+            sup._last_jsonl_summary=NativeJsonlSummary("native",1,"start","start","",False,[],[],[])
             await sup._push_hud_state()
             assert task["state"]=="waiting" and "还需 1" in task["notice"]
             t.last_status_code=401

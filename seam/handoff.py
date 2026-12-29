@@ -478,15 +478,16 @@ def extract_or_synthesize_handoff(
     # Emergency synthesized fallback ONLY when closing AI couldn't emit <handoff_packet> (e.g. HTTP 400 / 97+ hard cap / timeout)
     first_clean = _clean(first_user_prompt).strip()
     last_clean = _clean(last_user_prompt).strip()
+    closing_prefixes = ("本段已到达软换段水位", "本段已到达换段水位", "本段已接近换段水位")
     is_last_short = (
         (not last_clean)
         or (last_clean.lower() in _SHORT_GENERIC_PROMPTS)
         or len(last_clean) <= 12
-        or last_clean.startswith(("本段已到达换段水位", "本段已接近换段水位"))
+        or last_clean.startswith(closing_prefixes)
     )
     if not is_last_short:
         goal = last_clean[:420]
-    elif first_clean and not first_clean.startswith(("本段已到达换段水位", "本段已接近换段水位")):
+    elif first_clean and not first_clean.startswith(closing_prefixes):
         goal = first_clean[:420]
     elif previous_handoff and previous_handoff.goal not in ("", "none", "继续当前仓库开发任务"):
         goal = previous_handoff.goal

@@ -147,11 +147,25 @@ class DesktopSupervisor(WorkspaceSupervisor):
     """Same isolated providers, telemetry and handoff as the CLI, without its TUI."""
 
     handoff_blocked = ""
+    close_during_tools = True
 
     async def _rollover_native_part(self, *, reason, is_auto, **options):
         if not self.proxy or self._rolling_lock.locked():
             return
+        await super()._rollover_native_part(reason=reason, is_auto=is_auto, **options)
+
+    async def _can_archive_part(self, reason, is_auto):
+        # Called under the rollover lock, after the terminal has settled.
         t = self.proxy.telemetry
+        if is_auto:
+            self._sync_native_jsonl_metadata()
+            if self._second_turn_sent and not t.last_limit_reason:
+                # Some native CLIs flush their user message just after the response.
+                for _ in range(10):
+                    if t.in_flight or self.task.get("permission") or not self._pending_requirement():
+                        break
+                    await asyncio.sleep(.2)
+                    self._sync_native_jsonl_metadata()
         if t.in_flight:
             self.stage = "running"
             self.notice = "当前请求尚未结束，保留原终端"
@@ -159,21 +173,24 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 self._second_turn_sent_at = time.time()
             else:
                 self._pending_safe_stop = (reason, is_auto, True)
-            return
-        # A closing prompt can get stuck at a permission dialog or fail before a request starts.
-        # Do not advance the part counter or dispose the PTY because the wait timer expired.
+            return False
+        missing = self._pending_requirement() if is_auto else ""
         if self._second_turn_sent and not t.last_limit_reason and (
             self.task.get("permission") or t.last_status_code >= 400 or
             t.api_calls <= (self._second_turn_baseline_calls or 0)
         ):
-            self._second_turn_sent = False
-            self._hard_stop_triggered = False
-            self.stage = "idle"
             self.handoff_blocked = "未收到交接回复，已保留原终端。请检查授权或接口，再点「请求交接」。"
-            await self._push_hud_state()
-            return
-        self.handoff_blocked = ""
-        await super()._rollover_native_part(reason=reason, is_auto=is_auto, **options)
+        elif is_auto and (missing or self.task.get("permission") or self.task.get("loop")):
+            self._save_part_handoff(reason, "error_recovery" if t.last_limit_reason else "idle_snapshot")
+            self.handoff_blocked = "已保存本段交接卡，未换段 · " + (missing or "请先核对终端提示")
+        else:
+            self.handoff_blocked = ""
+            return True
+        self._second_turn_sent = False
+        self._hard_stop_triggered = False
+        self.stage = "idle"
+        await self._push_hud_state()
+        return False
 
     async def _spawn_native_pty(self, **options):
         expected = self.task.pop("expected", None)
@@ -231,7 +248,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
         self.entered = False
         self.task = task
         self.send = send
-        self.guard_two_turns = False  # Never use a synthetic receipt as the second user turn.
+        self.guard_two_turns = False  # Disable the CLI's separate early-idle receipt.
         if not resume:
             fields = task.pop("settings", {})
             self.configure(fields)
@@ -276,10 +293,16 @@ class DesktopSupervisor(WorkspaceSupervisor):
             counts[str(self.part_index)] = self.manual
             self.store.update_metadata(desktop_manual=counts)
 
-    def _pending_requirement(self):
+    def _logged_turns(self):
+        # A continuation starter and a closing prompt count only once recorded
+        # by this exact native session. Keep manual input attribution separate.
+        return self._last_jsonl_summary.total_user_turns if self._last_jsonl_summary else 0
+
+    def _pending_requirement(self, *, before_prompt=False):
         s = self._last_jsonl_summary
-        if self.manual < 2:
-            return f"还需 {2-self.manual} 次手动提交"
+        turns = self._logged_turns()
+        if turns < (1 if before_prompt else 2):
+            return f"还需 {2-turns} 条会话消息"
         if not s or s.assistant_replies + s.tool_calls < 16:
             return f"回复和工具调用还差 {16-(s.assistant_replies+s.tool_calls if s else 0)} 次"
         return ""
@@ -290,7 +313,9 @@ class DesktopSupervisor(WorkspaceSupervisor):
             return False
         if t.api_calls < self.thresholds.soft_calls and t.last_input_tokens < self.thresholds.soft_tokens:
             return True
-        return not self._pending_requirement()
+        can_ask = (t.api_calls < self.thresholds.no_extra_call_calls
+                   and t.last_input_tokens < self.thresholds.no_extra_call_tokens)
+        return not self._pending_requirement(before_prompt=can_ask)
 
     def _on_proxy_error(self, status_code, body_text, limit_reason):
         self.task["errors"] = self.task.get("errors",0)+1
@@ -305,8 +330,13 @@ class DesktopSupervisor(WorkspaceSupervisor):
             self._cooldown_reason=f"HTTP {status_code}"
             self.notice="限流等待至 "+self._cooldown_label+"，输入取消续跑"
             return
+        if limit_reason:
+            self._sync_native_jsonl_metadata()
         if limit_reason and (not self.auto_enabled or not self._has_auto_budget() or self._pending_requirement()):
-            self.notice = "上游已停止本段，请检查进度和交接条件"
+            self.notice = "上游已停止本段，请使用「请求交接」"
+            if self.store and self._last_jsonl_summary and not self._rolling_lock.locked():
+                self._save_part_handoff(f"upstream_{status_code}({limit_reason})", "error_recovery")
+                self.notice = "上游已停止本段，已保存交接卡，请使用「请求交接」"
             self._schedule_hud_push()
             return
         super()._on_proxy_error(status_code, body_text, limit_reason)
@@ -357,7 +387,10 @@ class DesktopSupervisor(WorkspaceSupervisor):
         elif stage == "cooldown":
             pass
         elif stage == "error":
-            if not t.last_limit_reason:
+            if t.last_limit_reason:
+                attention = True
+                notice = self.handoff_blocked or self.notice or "本段已到上游上限，请使用「请求交接」"
+            else:
                 advice = {401:"请检查密钥", 403:"请检查接口权限", 429:"已限流，请稍后重试",
                           502:"上游连接异常，请检查网络或代理", 503:"服务暂不可用，请稍后重试"}
                 notice = f"HTTP {t.last_status_code} · " + advice.get(t.last_status_code, "打开终端查看请求错误")
@@ -376,8 +409,9 @@ class DesktopSupervisor(WorkspaceSupervisor):
             attention = True
             notice = "已达连续续接上限，可调高上限或手动提交新指令。"
         elif missing and stage != "rolling":
-            attention = True
-            notice = ("临近交接 · " if self._auto_ready() else "交接等待中 · ") + missing
+            can_ask = self._auto_ready() and self._logged_turns() == 1 and s and s.assistant_replies + s.tool_calls >= 16
+            attention = not can_ask
+            notice = "达到阈值后将自动请求交接卡" if can_ask else "交接等待中 · " + missing
             if stage == "idle" and not self._auto_ready():
                 stage = "waiting"
         elif t.last_response_has_tool_call and not t.in_flight and t.last_activity_ts and time.time()-max(
@@ -393,7 +427,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
                          outputTokens=t.total_output_tokens, ready=not self._pending_requirement(),
                          **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
                          tokens=t.last_input_tokens, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
-                         manual=self.manual, users=self.part_user_turns, automatic=self._part_auto_user_turns,
+                         manual=self.manual, users=self._logged_turns(), limitReached=bool(t.last_limit_reason), automatic=self._part_auto_user_turns,
                          replies=s.assistant_replies if s else 0, tools=s.tool_calls if s else 0,
                          files=s.touched_files if s else [])
 
@@ -1283,7 +1317,7 @@ class Broker:
                 self.scopes[ws]=scope
                 if not self.studio.layouts:
                     self.studio.layouts[scope]=self.studio.layout.copy()
-            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, settings=desktop_defaults(self.home), studio=True,
+            await ws.send_json(dict(type="defaults",fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, settings=desktop_defaults(self.home), studio=True,
                                     shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
             if hello.get("pulse"):
