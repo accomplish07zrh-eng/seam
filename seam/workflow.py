@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from . import batches, projects
+from . import batches, projects, skills
 from .isolation import WindowsProcessJobGuard
 from .redact import redact_text
 from .vault import reveal, seal
@@ -78,13 +78,15 @@ def instructions(plan):
         parts.append(name + " · " + PLAYBOOKS[name][1])
     if plan.get("rules"):
         parts.append("用户选定的项目和任务规则\n" + reveal(plan["rules"]))
+    if plan.get("skills"):
+        parts.append(skills.instructions(plan))
     if plan.get("strict"):
         parts.append("单路验收要求在本路分支提交本任务的改动，工作树保持干净。不要推送，报告验证结果后由 Seam 独立验收。")
     return "\n".join(parts)
 
 
 def public_plan(plan):
-    return {k: v for k, v in plan.items() if k not in ("brief", "rules", "laneCommand")}
+    return {k: v for k, v in plan.items() if k not in ("brief", "rules", "laneCommand", "skills")}
 
 
 def summary(task):

@@ -24,7 +24,7 @@ from .isolation import (
 from .redact import redact_text
 from .store import list_all_sessions, list_trashed, move_session
 from .providers import connection_url, settings as provider_settings, check_provider
-from . import batches, projects, night, workflow, budget
+from . import batches, projects, night, workflow, budget, skills
 from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay
 from .workspace_host import WorkspaceSupervisor
@@ -1116,6 +1116,8 @@ class Broker:
                     continue
                 task.update(state="starting", notice="")
                 plan = task["plan"]
+                if plan.get("skills"):
+                    await asyncio.to_thread(skills.bind, skills.unpack(plan))
                 if not plan.get("inherit"):
                     parents = [dict(self.tasks.get(i) or self.studio.results[i], id=i) for i in plan.get("after", [])]
                     try:
@@ -1561,6 +1563,10 @@ class Broker:
                 self.checks[ws].cancel()
             self.checks[ws] = asyncio.create_task(plan_only())
             return
+        if op == "inspect_skill":
+            skill = await asyncio.to_thread(skills.inspect, msg["path"])
+            await ws.send_json(dict(type="skill", skill=skill, token=msg["token"]))
+            return
         if op == "experience":
             folder = Path(msg["cwd"])
             if not folder.is_absolute() or not folder.is_dir():
@@ -1636,6 +1642,10 @@ class Broker:
                 raise ValueError("请重新核对前置任务和工作模式")
             profile = msg.get("profile", "").strip()
             options = workflow.configure(msg, jobs, mode, AI)
+            if msg.get("skills"):
+                if any(not text or engine not in AI for engine, text, _ in jobs):
+                    raise ValueError("技能需要 AI 任务指令")
+                options["skills"] = await asyncio.to_thread(skills.bind, msg["skills"])
             options["budget"] = budget.limits(msg.get("budget", {}), self.prefs)
             if options["budget"] and any(engine not in AI for engine, _, _ in jobs):
                 raise ValueError("只有 AI 任务可设置模型预算")

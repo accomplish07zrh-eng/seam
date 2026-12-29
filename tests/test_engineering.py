@@ -68,3 +68,22 @@ def test_budget_blocks_http_and_ws_before_forward(tmp_path):
             await server.stop()
             await b.close()
     asyncio.run(run())
+
+
+def test_skill_package_and_drift(tmp_path):
+    from seam import skills, workflow
+    folder = tmp_path / "demo"
+    (folder/"references").mkdir(parents=True)
+    (folder/"SKILL.md").write_text("---\nname: Test skill\ndescription: offline\n---\nRead references/info.md")
+    ref = folder/"references/info.md"
+    ref.write_text("first")
+    (folder/".env").write_text("ignore")
+    s = skills.inspect(folder)
+    assert s["files"] == 2 and s["name"] == "Test skill" and s["resources"] == ["references/info.md"]
+    plan = dict(skills=skills.bind([s, s]))
+    assert len(skills.unpack(plan)) == 1
+    assert str(folder/"SKILL.md") in workflow.instructions(plan)
+    assert "skills" not in workflow.public_plan(plan)
+    ref.write_text("second")
+    with pytest.raises(ValueError, match="变化"):
+        skills.bind(skills.unpack(plan))

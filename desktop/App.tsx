@@ -102,6 +102,7 @@ function App() {
   const record=signal(""), recordTitle=signal(""), trailId=signal(""), archivedTrail=signal(false);
   const headReview=signal<{sid:string;head:string;text:string}|null>(null);
   const engineering=signal(false), workflows=signal(false), comparison=signal({id:"",text:""});
+  let skillToken="";
   const plan=signal(emptyPlan()), modern=signal(false), groupsInfo=signal<GroupInfo[]>([]);
   const planning=signal(""), suggestion=signal(""), notebook=signal<string[]>([]), creating=signal(false);
   const count=computed(()=>taskCount(plan(),engine()));
@@ -113,7 +114,7 @@ function App() {
   const form=computed(()=>({plan:plan(),engine:engine(),name:name(),cwd:cwd(),mode:mode(),setup:setup(),profile:profile(),command:testCommand()}));
   let saveTimer=0;
   function clearPlan(){
-    clearTimeout(saveTimer);draftDirty.set(false);
+    skillToken="";clearTimeout(saveTimer);draftDirty.set(false);
     plan.set(emptyPlan());testCommand.set("");armCommand.set("");after.set([]);suggestion.set("");planning.set("");advanced.set(false);
   }
   effect(()=>{
@@ -134,7 +135,7 @@ function App() {
     const ai=aiEngine(engine());
     const settings=ai?parseDraft(setup()):{};
     if(typeof settings==="string"){advanced.set(true);error.set(settings);return;}
-    if(!engineering()&&Object.keys(data.budget).length){error.set("模型预算需要新版后台");return;}
+    if(!engineering()&&(data.skills.length||Object.keys(data.budget).length)){error.set("技能和预算需要新版后台");return;}
     if(!workflows()&&(data.strict||data.workflow||data.rules||data.race)){
       error.set("旧后台不支持工作流，请在任务结束后重启后台");return;
     }
@@ -307,6 +308,11 @@ function App() {
       clearPlan();mode.set("shared");advanced.set(true);go("new");
     } else if(m.type==="trail"&&m.id===trailId()&&recordTitle()==="执行记录"){record.set(m.text);
     } else if(m.type==="candidate"&&comparison().id===m.id){comparison.set(m);
+    } else if(m.type==="skill"&&m.token===skillToken){
+      skillToken="";
+      const keep=plan().skills.filter(s=>s.path!==m.skill.path);
+      if(keep.length>=12){error.set("每批最多 12 个技能");return;}
+      plan.set({...plan(),skills:[...keep,m.skill]});draftDirty.set(true);error.set("");
     } else if(m.type==="experience"&&m.cwd===cwd()){
       if(m.action==="read"&&m.rules){plan.set({...plan(),rules:m.rules});draftDirty.set(true);}
       error.set(m.message);
@@ -668,7 +674,7 @@ function App() {
             <Text class={sub}>{plan().inherit?"接收同一仓库的前置分支。未提交或有冲突时暂停。":"仍从创建任务时的提交开始，不带入前置改动。"}</Text>
           </If>
           <If when={aiEngine(engine())&&workflows()}>
-            <Workflow engineering={engineering()} plan={plan()} count={count()} shared={mode()==="shared"} switchTree={()=>mode.set("worktree")}
+            <Workflow inspect={path=>{skillToken=String(Date.now());send("inspect_skill",{path,token:skillToken});}} engineering={engineering()} plan={plan()} count={count()} shared={mode()==="shared"} switchTree={()=>mode.set("worktree")}
               change={v=>{plan.set({...plan(),...v});draftDirty.set(true);confirm.set("");}}
               remember={action=>{
                 if(!cwd().trim()){error.set("请先选择工作目录");return;}
@@ -728,6 +734,7 @@ function App() {
           <If when={!!armCommand()}>
             <Text class={sub}>{count()+" 路  ·  "+(count()>1?(plan().sequence==="serial"?"串行":plan().sequence==="parallel"?"并行":"依赖调度"):"单任务")+
               (aiEngine(engine())&&plan().kind!=="manual"?"  ·  启动后发送指令并消耗额度":"  ·  等待手动输入")+
+              (aiEngine(engine())&&plan().kind!=="manual"&&plan().skills.length?"  ·  已授权读取 "+plan().skills.length+" 个本机技能及附属文件":"")+
               (aiEngine(engine())&&plan().strict?"  ·  每路执行 "+plan().laneCommand.slice(0,90)+(plan().laneCommand.length>90?"…":"")+(plan().reviewer&&plan().kind!=="manual"?"  ·  发送代码给 "+plan().reviewer+" 审查":"")+(plan().kind!=="manual"?"  ·  返工上限 "+plan().repairs:""):"")+
               (mode()!=="shared"&&testCommand().trim()&&!plan().race?"  ·  全部完成后执行验收命令":"")}</Text>
           </If>

@@ -10,9 +10,15 @@ const sub="text-[12px] text-[#505050]";
 const input="rounded-[16px] px-3 text-[14px] text-[#151515] bg-white";
 const options=["","自动选择","功能开发","修复缺陷","代码重构","性能优化","UI 还原","测试补全","项目调查","代码审查","自定义"];
 
-export function Workflow(p:{engineering:boolean;plan:Plan; change:(v:Partial<Plan>)=>void; shared:boolean; count:number;
+export function Workflow(p:{inspect:(path:string)=>void;engineering:boolean;plan:Plan; change:(v:Partial<Plan>)=>void; shared:boolean; count:number;
   remember:(action:string)=>void; switchTree:()=>void}){
   const d=()=>p.plan, open=signal(false), limits=signal(false), hint=signal("");
+  async function selectSkill(){
+    try{
+      const folder=await FileDialog.openFolder({title:"选择含 SKILL.md 的技能目录",buttonLabel:"选择技能",directory:null});
+      if(folder)p.inspect(folder);
+    }catch{hint.set("无法打开技能目录选择器");}
+  }
   async function load(){
     try{
       const path=await FileDialog.openFile({title:"导入 Skill 或工作流说明",filters:[{name:"Markdown",extensions:["md"]}]});
@@ -49,6 +55,7 @@ export function Workflow(p:{engineering:boolean;plan:Plan; change:(v:Partial<Pla
       <View class={row}>
         <Text class={sub}>工作流</Text>
         <Button tight label={(d().workflow||"按原指令")+(open()?"  ↑":"  ↓")} run={()=>open.update(v=>!v)}/>
+        <If when={!!d().skills.length}><Text class={sub}>{"技能 "+d().skills.length}</Text></If>
         <If when={!!d().rules}><Text class={sub}>已附加规则</Text></If>
       </View>
       <If when={open()}>
@@ -59,11 +66,22 @@ export function Workflow(p:{engineering:boolean;plan:Plan; change:(v:Partial<Pla
         <Input multiline accessibilityLabel="附加工作流规则" class={input+" h-[112px] p-3"} placeholder="项目约定、验收标准或自定义步骤，最多 6000 字"
           value={d().rules} onChange={e=>p.change({rules:e.value})}/>
         <View class={row}>
-          <Button tight label="导入 SKILL.md" run={()=>{void load();}}/>
+          <If when={p.engineering}><Button tight label="添加技能目录" run={()=>{void selectSkill();}}/></If>
+          <Button tight label="仅导入正文" run={()=>{void load();}}/>
           <Button tight label="读取项目经验" run={()=>p.remember("read")}/>
           <Button tight label="保存为项目经验" run={()=>p.remember("save")}/>
-          <Button tight label="清空本次" run={()=>p.change({rules:"",workflow:""})}/>
+          <Button tight label="清空本次" run={()=>p.change({rules:"",workflow:"",skills:[]})}/>
         </View>
+        <Each of={d().skills} key={s=>s.path}>{s=>
+          <View class="gap-1">
+            <View class={row}><Text class={sub}>{s().name+"  ·  "+s().files+" 个文件"}</Text>
+              <Button tight label="移除" run={()=>p.change({skills:d().skills.filter(v=>v.path!==s().path)})}/>
+            </View>
+            <Text class={sub}>{s().description+"  ·  "+s().path}</Text>
+            <Text class={sub}>{s().resources.slice(0,5).join("   ")}</Text>
+          </View>}
+        </Each>
+        <If when={d().skills.length>0}><Text class={sub}>只选择可信目录。模型将读取 SKILL.md，可使用附属资料并按本机权限运行脚本。内容变化后需要重新选择。</Text></If>
         <Text class={sub}>{hint()||"项目经验按所选目录保存在本机，手动读取后才使用。"}</Text>
       </If>
     </If>
