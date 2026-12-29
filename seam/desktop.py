@@ -23,6 +23,7 @@ from .isolation import (
 )
 from .redact import redact_text
 from .store import list_all_sessions
+from .studio import Studio, branch_at, check_resume, launch_delay, process_memory
 from .workspace_host import WorkspaceSupervisor
 
 FROZEN = getattr(sys, "frozen", False)
@@ -166,6 +167,46 @@ def validate_settings(fields):
 class DesktopSupervisor(WorkspaceSupervisor):
     """Same isolated providers, telemetry and handoff as the CLI, without its TUI."""
 
+    handoff_blocked = ""
+
+    async def _rollover_native_part(self, *, reason, is_auto, **options):
+        if not self.proxy or self._rolling_lock.locked():
+            return
+        t = self.proxy.telemetry
+        if t.in_flight:
+            self.stage = "running"
+            self.notice = "当前请求尚未结束，保留原终端"
+            if self._second_turn_sent:
+                self._second_turn_sent_at = time.time()
+            else:
+                self._pending_safe_stop = (reason, is_auto, True)
+            return
+        # A closing prompt can get stuck at a permission dialog or fail before a request starts.
+        # Do not advance the part counter or dispose the PTY because the wait timer expired.
+        if self._second_turn_sent and not t.last_limit_reason and (
+            self.task.get("permission") or t.last_status_code >= 400 or
+            t.api_calls <= (self._second_turn_baseline_calls or 0)
+        ):
+            self._second_turn_sent = False
+            self._hard_stop_triggered = False
+            self.stage = "idle"
+            self.handoff_blocked = "未收到交接回复，已保留原终端。请检查授权或接口，再点「请求交接」。"
+            await self._push_hud_state()
+            return
+        self.handoff_blocked = ""
+        await super()._rollover_native_part(reason=reason, is_auto=is_auto, **options)
+
+    async def _spawn_native_pty(self, **options):
+        expected = self.task.pop("expected", None)
+        if expected and (not self.store or self.store.session_id != expected["sid"] or
+                         self.part_index != expected["part"] or options["resume_native_id"] != expected["thread"] or
+                         options["cwd"] != Path(expected["cwd"])):
+            if self.store:
+                self.store.release_ownership()
+                self.store = None
+            raise ValueError("原生会话已改变，已取消恢复")
+        await super()._spawn_native_pty(**options)
+
     def settings(self):
         return dict(auto=self.auto_enabled, limit=self.max_auto_rollovers,
                     softCalls=self.thresholds.soft_calls, softTokens=self.thresholds.soft_tokens)
@@ -226,6 +267,11 @@ class DesktopSupervisor(WorkspaceSupervisor):
         self._persist_session_settings()
         await self._push_hud_state()
         self._hud_task = asyncio.create_task(self._hud_ticker())
+        self._hud_task.add_done_callback(self._monitor_finished)
+
+    def _monitor_finished(self, job):
+        if not job.cancelled() and job.exception():
+            self.task.update(monitorError=True, state="error", notice="进度监测已停止，终端仍在运行。请核对会话后手动接回。")
 
     def _sync_native_jsonl_metadata(self):
         # Parallel tasks can have the same cwd. Never guess a Codex id from mtime.
@@ -238,6 +284,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
     def _on_user_turn(self):
         if not self.entered:
             return
+        self.handoff_blocked = ""
         self.manual += 1
         self.entered = False
         super()._on_user_turn()
@@ -249,13 +296,15 @@ class DesktopSupervisor(WorkspaceSupervisor):
     def _pending_requirement(self):
         s = self._last_jsonl_summary
         if self.manual < 2:
-            return "需要两次手动提交"
+            return f"还需 {2-self.manual} 次手动提交"
         if not s or s.assistant_replies + s.tool_calls < 16:
-            return "助手回复和工具调用合计未满 16"
+            return f"回复和工具调用还差 {16-(s.assistant_replies+s.tool_calls if s else 0)} 次"
         return ""
 
     def _auto_ready(self):
         t = self.proxy.telemetry
+        if self.handoff_blocked or t.last_status_code >= 400 or self.task.get("permission") or self.task["state"] == "failed":
+            return False
         if t.api_calls < self.thresholds.soft_calls and t.last_input_tokens < self.thresholds.soft_tokens:
             return True
         return not self._pending_requirement()
@@ -287,30 +336,58 @@ class DesktopSupervisor(WorkspaceSupervisor):
             await self.send(self.task["id"], **payload)
 
     async def _push_hud_state(self):
-        if not self.proxy or not self.store or self.task["state"] == "failed":
+        if not self.proxy or not self.store or self.task["state"] == "failed" or self.task.get("monitorError"):
             return
         t, s = self.proxy.telemetry, self._last_jsonl_summary
         stage = self.stage
-        if self._second_turn_sent or self._closing_interrupt_in_progress:
-            stage = "rolling"
-        elif self._cooldown_resume_at:
+        if self._cooldown_resume_at:
             stage = "cooldown"
         elif t.last_status_code >= 400:
             stage = "error"
+        elif self._second_turn_sent or self._closing_interrupt_in_progress:
+            stage = "rolling"
         exhausted = self.auto_enabled and not self._has_auto_budget()
-        awaiting = self.auto_enabled and not exhausted and not self._auto_ready() and stage != "rolling"
-        if awaiting and stage == "idle":
-            stage = "waiting"
-        if self.task["state"] not in ("starting", "failed", "queued"):
-            self.task["state"] = stage
+        near = t.api_calls >= self.thresholds.soft_calls - 10 or t.last_input_tokens >= self.thresholds.soft_tokens - 25000
+        missing = self._pending_requirement() if near and self.auto_enabled and not exhausted else ""
         notice = self.notice
+        attention = False
         if not self.creds.connection(self.engine)[1]:
             notice = "尚未配置此引擎的密钥，请打开 API 设置，保存后重新打开任务。"
+            attention = True
+        elif stage == "cooldown":
+            pass
+        elif stage == "error":
+            if not t.last_limit_reason:
+                advice = {401:"请检查密钥", 403:"请检查接口权限", 429:"已限流，请稍后重试",
+                          502:"上游连接异常，请检查网络或代理", 503:"服务暂不可用，请稍后重试"}
+                notice = f"HTTP {t.last_status_code} · " + advice.get(t.last_status_code, "打开终端查看请求错误")
+        elif self.task.get("permission"):
+            stage, notice = "waiting", "终端可能正在等待授权，请打开并核对操作"
+        elif self.handoff_blocked:
+            stage, notice = "waiting", self.handoff_blocked
+        elif t.in_flight and t.last_activity_ts and time.time()-t.last_activity_ts >= 180:
+            attention = True
+            notice = f"请求仍在进行，已 {int((time.time()-t.last_activity_ts)//60)} 分钟没有响应数据，未打断"
+        elif self._part_confirmed_complete:
+            stage, notice = "completed", "本段已确认完成"
         elif exhausted and stage == "idle":
+            attention = True
             notice = "已达连续续接上限，可调高上限或手动提交新指令。"
-        elif awaiting:
-            notice = "自动交接等待中 · " + self._pending_requirement() + "。接近上限，请检查任务。"
+        elif missing and stage != "rolling":
+            attention = True
+            notice = ("临近交接 · " if self._auto_ready() else "交接等待中 · ") + missing
+            if stage == "idle" and not self._auto_ready():
+                stage = "waiting"
+        elif t.last_response_has_tool_call and not t.in_flight and t.last_activity_ts and time.time()-max(
+                t.last_activity_ts, self.task.get("outputAt", 0), self._last_user_input_ts) >= 300:
+            attention = True
+            notice = "工具调用后 5 分钟没有新输出，请检查命令或授权提示"
+        elif notice.startswith("上游 HTTP ") and t.last_status_code == 200:
+            self.notice = notice = ""
+        if self.task["state"] not in ("starting", "failed", "queued"):
+            self.task["state"] = stage
         self.task.update(title=self.session_title, model=self.session_model, effort=self.session_effort,
+                         attention=attention,
                          **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
                          tokens=t.last_input_tokens, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
                          manual=self.manual, users=self.part_user_turns, automatic=self._part_auto_user_turns,
@@ -321,6 +398,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
 class Broker:
     def __init__(self, home):
         self.home = Path(home)
+        self.studio = Studio(self.home)
         self.key = secrets.token_urlsafe(32)
         self.tasks = {}
         self.supervisors = {}
@@ -334,6 +412,7 @@ class Broker:
         self.last_active = time.monotonic()
         self.done = asyncio.Event()
         self.jobs = []
+        self.host_lost = False
 
     async def start(self):
         node = str(ROOT / "node.exe") if FROZEN else shutil.which("node")
@@ -343,12 +422,42 @@ class Broker:
             node, str(HOST), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             limit=16 << 20, creationflags=NO_WINDOW, env=clean_env())
         self.guard.assign_pid(self.node.pid)
-        self.jobs = [asyncio.create_task(f()) for f in (self.read_host, self.publish, self.worker)]
+        self.jobs = [asyncio.create_task(self._run_job(f)) for f in
+                     (self.read_host, self.publish, self.worker, self.sample)]
+
+    async def _run_job(self, run):
+        while not self.done.is_set():
+            try:
+                await run()
+                return
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                # A failed memory sample or UI update must not take down running terminals.
+                await asyncio.sleep(1)
+
+    async def sample(self):
+        while True:
+            pids = [t["pid"] for t in self.tasks.values() if t.get("pid") and t["state"] != "failed"]
+            if pids and self.clients:
+                sizes = await asyncio.to_thread(process_memory, pids)
+                for t in self.tasks.values():
+                    t["rss"] = sizes.get(t.get("pid"))
+            await asyncio.sleep(6)
+
+    def checkpoint(self, tid):
+        sup = self.supervisors.get(tid)
+        task = self.tasks.get(tid)
+        if sup and task and task.get("sid") and not sup._host_missing and sup.store and (
+                sup.native_thread_id or sup.proxy.telemetry.api_calls or task["sid"] in self.studio.sessions):
+            self.studio.track(task, sup.part_index, sup.native_thread_id or "", sup._part_confirmed_complete)
 
     async def send(self, task_id, **payload):
         if task_id not in self.tasks and payload["type"] not in ("stop", "watch"):
             return
         if payload["type"] == "spawn_pty":
+            self.tasks[task_id]["swapping"] = bool(payload.get("seamless_swap"))
+            payload["monitor"] = self.tasks[task_id].get("engine") in AI
             payload["env"] = clean_env(payload["env"])
             payload["attached"] = any(task_id in active for active in self.clients.values())
             payload.update(self.tasks[task_id].get("size", {}))
@@ -363,18 +472,28 @@ class Broker:
                 task = self.tasks.get(tid)
                 if not task:
                     continue
-                if kind == "exit":
+                if kind == "activity":
+                    task.update(outputAt=time.time(), permission=bool(msg.get("permission")))
+                elif kind == "exit":
                     if msg.get("code"):
-                        task.update(state="failed", notice=f"终端已退出，退出码 {msg['code']}")
+                        self.checkpoint(tid)
+                        task.update(state="failed", notice=f"终端已退出，退出码 {msg['code']}", pid=None, rss=None)
                         sup = self.supervisors.pop(tid, None)
                         if sup:
                             await sup.close()
+                            task["retry"] = task.get("sid") in self.studio.sessions
                     else:
-                        await self.stop(tid)
+                        await self.stop(tid, "completed" if task["state"]=="completed" else "closed")
                 elif kind == "error":
-                    task.update(state="failed", notice=msg["message"])
+                    task.update(state="failed", notice=redact_text(msg["message"])[:220])
+                    sup = self.supervisors.get(tid)
+                    if task.get("swapping") and sup and sup.last_rollover_summary and not sup.proxy.telemetry.api_calls:
+                        task["retrySwap"] = True
                 elif kind == "started":
-                    task.update(state="idle", part=msg["part"], pid=msg["pid"])
+                    if task.pop("swapping", False):
+                        self.studio.handoffs(True)
+                    task.update(state="idle", part=msg["part"], pid=msg["pid"], permission=False, outputAt=time.time())
+                    self.checkpoint(tid)
                 elif kind in ("snapshot", "data", "preview"):
                     audience = self.clients
                     if kind == "preview":
@@ -394,15 +513,24 @@ class Broker:
                                 await asyncio.wait_for(ws.send_str(line.decode()), 2)
                             except (asyncio.TimeoutError, ConnectionError, RuntimeError):
                                 asyncio.create_task(ws.close())
-        finally:
+        except asyncio.CancelledError:
+            raise
+        else:
+            self.host_lost = True
             self.done.set()
 
     async def publish(self):
         prev = {}
         while True:
             m = memory()
+            if m:
+                m.update(pressure=pressure(m), slow=launch_delay(m) > .12)
+            for tid in self.supervisors:
+                self.checkpoint(tid)
             rows = list(self.tasks.values())
-            raw = json.dumps(dict(type="tasks", tasks=rows, memory=m), ensure_ascii=False)
+            raw = json.dumps(dict(type="tasks", tasks=rows, memory=m, warning=self.studio.warning,
+                                  today=self.studio.handoffs()),
+                             ensure_ascii=False)
             if rows or self.clients:
                 self.last_active = time.monotonic()
             elif time.monotonic() - self.last_active > 90:
@@ -422,12 +550,12 @@ class Broker:
             tid = await self.queue.get()
             try:
                 task = self.tasks.get(tid)
-                if not task:
+                if not task or task["state"] != "queued":
                     continue
-                if pressure(memory()):
+                while pressure(memory()) and self.tasks.get(tid) is task:
                     task.update(state="queued", notice="可用内存偏低，等待释放后启动")
-                    self.queue.put_nowait(tid)
                     await asyncio.sleep(1)
+                if self.tasks.get(tid) is not task:
                     continue
                 task.update(state="starting", notice="")
                 engine, cwd = task["engine"], Path(task["cwd"])
@@ -436,38 +564,54 @@ class Broker:
                         self.binaries = tuple(await asyncio.gather(
                             asyncio.to_thread(discover_codex_binary), asyncio.to_thread(discover_claude_binary),
                             asyncio.to_thread(discover_gemini_binary, self.home)))
-                    if tid not in self.tasks:
+                    if self.tasks.get(tid) is not task:
+                        continue
+                    task["branch"] = await asyncio.to_thread(branch_at, cwd)
+                    if self.tasks.get(tid) is not task:
                         continue
                     if task.get("sid"):
                         row = self.history().get(task["sid"])
-                        if not row or row["active_elsewhere"] or not Path(row["cwd"]).is_dir():
+                        if task.get("expected"):
+                            problem = check_resume(task["expected"], row, task["branch"])
+                            if problem:
+                                raise ValueError(problem)
+                        if not row or row["active_elsewhere"] or Path(row["cwd"]).resolve() != cwd or not cwd.is_dir():
                             raise ValueError("原会话已被占用，或原目录已不存在")
                     sup = DesktopSupervisor(cwd=cwd, seam_home=self.home, initial_engine=engine,
                                             binaries=self.binaries, initial_pinned_goal=task["goal"])
                     self.supervisors[tid] = sup
                     await sup.start(task, self.send, task.get("sid"))
-                    if tid not in self.tasks:
+                    if self.tasks.get(tid) is not task:
                         await sup.close()
                 else:
                     await self.send(tid, type="spawn_pty", **shell_spec(engine, cwd))
-                await asyncio.sleep(.12)
+                await asyncio.sleep(launch_delay(memory()))
             except Exception as e:
+                if self.tasks.get(tid) is not task:
+                    continue
                 sup = self.supervisors.pop(tid, None)
                 if sup:
                     await sup.close()
                 if tid in self.tasks:
-                    self.tasks[tid].update(state="failed", notice=str(e)[:220])
+                    self.tasks[tid].update(state="failed", notice=redact_text(str(e))[:220],
+                                           retry=bool(task.get("expected")))
             finally:
                 self.queue.task_done()
 
-    async def stop(self, tid):
-        if self.tasks.pop(tid, None) is None:
+    async def stop(self, tid, status="closed"):
+        task = self.tasks.pop(tid, None)
+        if task is None:
             return
+        if status and task.get("sid") and not task.get("expected"):
+            if task["state"] == "completed":
+                status = "completed"
+            self.studio.mark(task["sid"], status)
         self.previews.pop(tid, None)
         for ids in self.watchers.values():
             ids.discard(tid)
-        if self.node.returncode is None:
-            await self.send(tid, type="stop")
+        if self.node and self.node.returncode is None:
+            with contextlib.suppress(ConnectionError):
+                await self.send(tid, type="stop")
         sup = self.supervisors.pop(tid, None)
         if sup:
             await sup.close()
@@ -478,7 +622,8 @@ class Broker:
         await asyncio.gather(*self.jobs, return_exceptions=True)
         for tid in list(self.tasks):
             with contextlib.suppress(ConnectionError):
-                await self.stop(tid)
+                self.checkpoint(tid)
+                await self.stop(tid, None)
         if self.node:
             self.node.stdin.close()
             with contextlib.suppress(asyncio.TimeoutError):
@@ -488,10 +633,11 @@ class Broker:
     def history(self):
         return {r["session_id"]: r for r in list_all_sessions(self.home)}
 
-    def add(self, msg):
+    def add(self, msg, history=None):
         sid = msg.get("sid")
+        saved = self.studio.sessions.get(sid)
         if sid:
-            row = self.history().get(sid)
+            row = (self.history() if history is None else history).get(sid)
             if not row or row["active_elsewhere"] or any(t.get("sid") == sid for t in self.tasks.values()):
                 raise ValueError("该会话已打开或不存在")
             engine, cwd = row["engine"], Path(row["cwd"])
@@ -508,12 +654,33 @@ class Broker:
             raise ValueError("未知引擎")
         settings = msg.get("settings", {}) if not sid and engine in AI else {}
         validate_settings(settings)
-        tid = secrets.token_hex(10)
+        tid = saved["id"] if saved else secrets.token_hex(10)
+        if tid in self.tasks:
+            raise ValueError("该任务已在队列中")
         self.tasks[tid] = dict(id=tid, engine=engine, cwd=str(cwd.resolve()), sid=sid,
                                title=msg.get("title") or (row["title"] if sid else cwd.name or engine),
                                label=msg.get("title", ""), state="queued", part=1, goal=msg.get("goal", ""), settings=settings)
+        if saved:
+            self.tasks[tid]["expected"] = saved.copy()
         self.queue.put_nowait(tid)
         return tid
+
+    async def recovery(self, ws, requested=()):
+        history = await asyncio.to_thread(self.history)
+        live = {t.get("sid") for t in self.tasks.values()}
+        rows = await asyncio.to_thread(self.studio.candidates, history, live)
+        started = []
+        remaining = []
+        for r in rows:
+            sid = r["sid"]
+            if sid in requested and not r["reason"] and self.studio.sessions[sid]["status"] == "pending":
+                try:
+                    started.append(self.add(dict(sid=sid), history))
+                    continue
+                except ValueError as exc:
+                    r["reason"] = str(exc)
+            remaining.append(r)
+        await ws.send_json(dict(type="recovery", rows=remaining, started=started, layout=self.studio.layout))
 
     async def watch(self, ws, ids):
         # Preview access never grants input/resize access. Share one screen reader across windows.
@@ -543,6 +710,16 @@ class Broker:
 
     async def dispatch(self, ws, msg):
         op = msg["type"]
+        if op == "layout":
+            self.studio.update_layout(msg, self.tasks)
+            return
+        if op in ("recovery", "restore", "archive"):
+            if op == "archive":
+                if any(t.get("sid") == msg["sid"] for t in self.tasks.values()):
+                    raise ValueError("任务仍在运行")
+                self.studio.mark(msg["sid"], "completed" if msg.get("completed") else "discarded")
+            await self.recovery(ws, set(msg["sids"]) if op == "restore" else ())
+            return
         if op in ("connections", "save_connection"):
             if op == "save_connection":
                 await asyncio.to_thread(save_connection, self.home, msg)
@@ -574,15 +751,36 @@ class Broker:
             return
         if op == "history":
             keys = ("session_id", "title", "engine", "cwd", "latest_part_index", "updated_at", "active_elsewhere")
-            rows = [{k: row[k] for k in keys} for row in self.history().values()]
+            rows = [dict({k: row[k] for k in keys}, status=self.studio.sessions.get(sid, {}).get("status"))
+                    for sid, row in self.history().items()]
             await ws.send_json(dict(type="history", rows=rows))
             return
         tid = msg.get("id")
         if tid not in self.tasks:
             return
         task, sup = self.tasks[tid], self.supervisors.get(tid)
-        if op == "stop":
-            await self.stop(tid)
+        if op == "retry_swap" and task.get("retrySwap") and task["state"]=="failed" and sup:
+            branch = await asyncio.to_thread(branch_at, task["cwd"])
+            if self.tasks.get(tid) is not task or not task.get("retrySwap"):
+                return
+            if branch is None or task.get("branch") != branch or not Path(task["cwd"]).is_dir():
+                raise ValueError("工作目录或分支已改变，请核对后重试")
+            t = sup.proxy.telemetry
+            if t.in_flight or t.api_calls or sup._rolling_lock.locked() or not sup.last_rollover_summary:
+                raise ValueError("已发生新请求，无法安全地重复启动")
+            if pressure(memory()):
+                raise ValueError("可用内存偏低，释放后再试")
+            task.update(retrySwap=False, state="starting", notice="重新启动交接段…")
+            await sup._spawn_native_pty(cwd=sup.store.cwd, seamless_swap=True,
+                                        visible_prompt=sup.last_rollover_summary["visible_phrase"],
+                                        handoff_packet=sup._last_handoff,
+                                        divider_label=f"第 {sup.part_index} 段 · 已重新连接")
+        elif op == "retry" and task.get("retry") and task["state"] == "failed" and not sup:
+            expected = self.studio.sessions[task["sid"]]
+            task.update(expected=expected.copy(), retry=False, state="queued", notice="", permission=False)
+            self.queue.put_nowait(tid)
+        elif op == "stop":
+            await self.stop(tid, "completed" if msg.get("completed") else "closed")
         elif op == "input" and tid in self.clients[ws] and task["state"] not in ("starting", "queued", "failed"):
             if sup:
                 if msg["text"] in ("\r", "\n", "\r\n"):
@@ -599,13 +797,18 @@ class Broker:
                 raise ValueError("请等待当前终端就绪")
             if msg["name"] == "new_part" and not sup.proxy.telemetry.api_calls:
                 raise ValueError("当前还没有可交接的请求")
+            if msg["name"] == "new_part":
+                if task.get("permission"):
+                    raise ValueError("请先处理终端中的授权提示")
+                if sup._second_turn_sent or sup._rolling_lock.locked() or sup._closing_interrupt_in_progress or sup._pending_safe_stop:
+                    raise ValueError("已在等待交接，无需重复请求")
+                sup.handoff_blocked = ""
             if msg["name"] in ("configure", "toggle_auto"):
                 if sup._second_turn_sent or sup._rolling_lock.locked() or sup._closing_interrupt_in_progress:
                     raise ValueError("正在交接，请在本次交接完成后修改设置")
                 sup.configure(msg["arg"] if msg["name"] == "configure" else {"auto": not sup.auto_enabled})
                 sup._persist_session_settings()
-            elif msg["name"] != "new_part" or not (sup._second_turn_sent or sup._rolling_lock.locked()
-                                                    or sup._closing_interrupt_in_progress or sup._pending_safe_stop):
+            else:
                 await sup._handle_action(msg["name"], msg.get("arg", ""))
             await sup._push_hud_state()
         elif op == "read" and sup and sup.store:
@@ -627,8 +830,11 @@ class Broker:
             if not isinstance(hello, dict) or not secrets.compare_digest(hello.get("key", ""), self.key):
                 await ws.close(code=1008)
                 return ws
-            await ws.send_json(dict(type="defaults", settings=desktop_defaults(self.home)))
+            await ws.send_json(dict(type="defaults", settings=desktop_defaults(self.home), studio=True,
+                                    layout=self.studio.layout))
             self.clients[ws] = set()
+            if self.studio.sessions:
+                await self.recovery(ws)
             async for frame in ws:
                 if frame.type == web.WSMsgType.TEXT:
                     try:
@@ -661,8 +867,12 @@ def git_diff(cwd):
 
 async def serve(home):
     broker = Broker(home)
+    async def connect(request):
+        if broker.done.is_set():
+            raise web.HTTPServiceUnavailable()
+        return await broker.connect(request)
     app = web.Application()
-    app.router.add_get("/desktop", broker.connect)
+    app.router.add_get("/desktop", connect)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     state = home / "desktop.json"
@@ -673,10 +883,24 @@ async def serve(home):
         info = dict(pid=os.getpid(), port=runner.addresses[0][1], key=broker.key)
         atomic_write_text(state, json.dumps(info))
         state.chmod(0o600)
-        await broker.done.wait()
+        restarted = None
+        while True:
+            await broker.done.wait()
+            if not broker.host_lost or (restarted is not None and time.monotonic()-restarted < 15):
+                break
+            restarted = time.monotonic()
+            # Keep the authenticated endpoint. Reconnect windows, never replay commands or prompts.
+            for ws in list(broker.clients):
+                await ws.close(code=1012)
+            await broker.close()
+            broker = Broker(home)
+            broker.key = info["key"]
+            await broker.start()
     finally:
         if state.exists() and json.loads(state.read_text())["pid"] == os.getpid():
             state.unlink()
+        for ws in list(broker.clients):
+            await ws.close(code=1001)
         await runner.cleanup()
         await broker.close()
 

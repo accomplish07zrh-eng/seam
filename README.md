@@ -1,10 +1,12 @@
 # seam
 
-## Seam Desktop • Windows x64 预览版 0.2.3
+## Seam Desktop • Windows x64 预览版 0.2.4
 
 在仓库中运行 `seam desktop` 打开 NSH 工作室，原有 `seam` 命令仍使用字符界面。
 支持三引擎原生终端、双分屏、批量启动、后台运行和历史恢复。工作室支持最多四排实时终端预览，逐排交错轮转。新建并行任务没有固定路数上限。每路独立设置自由或任务模式、自动续接上限和触发条件。
 [构建与使用说明](desktop/README.md)
+
+0.2.4 可以核对并批量恢复中断的 AI 会话。顶部运行概况汇总待处理任务、内存排行和交接次数。并行总览支持固定、分组、拖动排序和紧凑显示。
 
 
 **Tri-engine (`Codex` + `Claude Code` + `Gemini CLI`) 100% isolated native split-pane terminal, live loopback DLP proxy, zero-flash automatic multi-Part rollover, and external AI subagent platform (MCP + ACP).**

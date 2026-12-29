@@ -4,25 +4,28 @@ import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, Window } from "nsh/desktop";
 import process from "process";
 import { Wall, type Tile } from "./Wall";
+import { Island, type Memory } from "./Island";
+import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
+import { reorder } from "./layout";
 import { Connections, type Connection } from "./Connections";
 
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
-  state: string; notice?: string; pid?: number; part: number; used: number;
+  state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
   calls: number; tokens: number; replies: number; tools: number; automatic: number;
   manual: number; users: number; model: string; effort: string;
 };
-type History = { session_id: string; engine: string; title: string; cwd: string; updated_at: string;
+type History = { session_id: string; engine: string; title: string; cwd: string; updated_at: string;status?:string;
                  latest_part_index: number; active_elsewhere: boolean };
-type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings";
+type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
   ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
   ["cmd", "CMD"], ["wsl", "WSL"],
 ];
-const states: Record<string,string> = { waiting: "待处理", running: "工作中", idle: "就绪", rolling: "正在交接",
+const states: Record<string,string> = { completed:"已完成",waiting: "待处理", running: "工作中", idle: "就绪", rolling: "正在交接",
   starting: "启动中", queued: "排队中", failed: "启动失败", error: "请求异常", cooldown: "等待重试" };
 const engineInfo = (e: string) => engines.find(r => r[0] === e) || [e,e];
 const isAI = (t: Task) => ["codex", "claude", "gemini"].includes(t.engine);
@@ -66,7 +69,12 @@ function App() {
   const env=process.env;
   const online=signal(false), error=signal(""), page=signal<Page>("new"), tasks=signal<Task[]>([]);
   const primary=signal(""), secondary=signal(""), filter=signal(""), sidebar=signal(true), inspector=signal(true);
-  const memory=signal({ram:0,commit:0}), history=signal<History[]>([]), confirm=signal("");
+  const memory=signal<Memory>({ram:0,commit:0}), history=signal<History[]>([]), confirm=signal("");
+  const pending=signal<Candidate[]>([]),warning=signal(""),today=signal(0),narrow=signal(false);
+  const order=signal<string[]>([]),pin=signal(""),compact=signal(false),groups=signal<Record<string,string>>({}),group=signal("");
+  const studio=signal(false);
+  let initial:SavedLayout={},restoreView:SavedLayout|undefined;
+  let origin:{x:number;y:number}|undefined;
   const connections=signal<Connection[]>([]), savedEngine=signal("");
   let previous:Page="new";
   const engine=signal("codex"), cwd=signal(env.SEAM_DESKTOP_CWD||""), name=signal("");
@@ -77,7 +85,14 @@ function App() {
   const batch=signal("1");
   const current=computed(()=>tasks().find(t=>t.id===primary()));
   const visible=computed(()=>page()==="terminal"?[primary(),secondary()].filter(Boolean):[]);
-  const filtered=computed(()=>tasks().filter(t=>(title(t)+t.engine+t.cwd).toLowerCase().includes(filter().toLowerCase())));
+  const ordered=computed(()=>{
+    const rank=new Map(order().map((id,i)=>[id,i]));
+    return [...tasks()].sort((a,b)=>(rank.get(a.id)??Infinity)-(rank.get(b.id)??Infinity));
+  });
+  const filtered=computed(()=>ordered().filter(t=>(title(t)+t.engine+t.cwd).toLowerCase().includes(filter().toLowerCase())
+    && (!group() || groups()[t.id]===group())));
+  const needsHelp=(t:Task)=>!!t.attention || ["waiting","error","failed"].includes(t.state);
+  const summary=computed(()=>ordered().map(t=>({...t,title:title(t),warning:needsHelp(t)})));
   const screens=new Map<string,TerminalRef>(), sizes=new Map<string,{cols:number;rows:number}>();
   const connected=new Set<string>();
   const overview=signal(true), paused=signal(false);
@@ -86,8 +101,8 @@ function App() {
     const detail=isAI(t)
       ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
       :engineInfo(t.engine)[1]+"    ·    "+(t.cwd.split(/[\\/]/).pop()||t.cwd);
-    return {id:t.id,title:title(t),engine:t.engine,state:states[t.state]||t.state,detail,
-      warning:["waiting","error","failed"].includes(t.state),
+    return {id:t.id,title:title(t),engine:t.engine,state:states[t.state]||t.state,detail:needsHelp(t)&&t.notice?t.notice:detail,
+      warning:needsHelp(t),
       fallback:t.notice||(["queued","starting"].includes(t.state)?states[t.state]:"等待终端输出…"),
       output:outputs.get(t.id)!};
   }));
@@ -98,6 +113,24 @@ function App() {
   function send(type:string, fields:Record<string,unknown>={}) {
     if (ws?.readyState===1) ws.send(JSON.stringify({type,...fields}));
   }
+  function saveLayout(fields:SavedLayout){
+    if(studio())send("layout",fields);
+  }
+  function applyLayout(s:SavedLayout){
+    sidebar.set(s.sidebar??true);inspector.set(s.inspector??true);paused.set(!!s.paused);
+    overview.set(s.overview??true);compact.set(!!s.compact);pin.set(s.pin||"");
+    order.set(s.order||[]);groups.set(s.groups||{});
+  }
+  function move(from:string,to:string){
+    const ids=ordered().map(t=>t.id);
+    const next=reorder(ids,from,to);
+    order.set(next);saveLayout({order:next});
+  }
+  function split(id:string){
+    secondary.set(secondary()===id?"":id);
+    saveLayout({primary:primary(),secondary:secondary(),terminal:true});
+  }
+  function review(){go("recovery");send("recovery");}
   function subscribe() {
     const ids=visible();
     if(!online() || ids.some(id=>!screens.has(id)) || ids.join("/")===subscribed) return;
@@ -106,9 +139,11 @@ function App() {
     send("view",{ids});
     for (const id of ids) if (sizes.has(id)) send("resize",{id,...sizes.get(id)});
   }
-  function openTask(id:string) {
+  function openTask(id:string,x?:number,y?:number) {
     if (!id) return;
+    origin=x!==undefined && y!==undefined?{x,y}:undefined;
     primary.set(id); secondary.set(""); page.set("terminal"); confirm.set(""); error.set("");
+    saveLayout({primary:id,secondary:"",terminal:true});
     setTimeout(()=>screens.get(id)?.focus(),60);
   }
   function go(next:Page) {
@@ -117,11 +152,14 @@ function App() {
       savedEngine.set("");send("connections");
     }
     confirm.set(""); error.set(""); page.set(next);
+    if(next==="studio" && !first && !restoreView && tasks().length) saveLayout({terminal:false});
     if(next==="history") send("history");
   }
   function message(raw:string) {
     const m=JSON.parse(raw);
     if (m.type==="defaults") {
+      studio.set(!!m.studio);pending.set([]);
+      if(first){initial=m.layout||{};applyLayout(initial);}
       defaults.set({...defaults(),...m.settings});
       if(!receivedDefaults) setup.set(draftOf(defaults()));
       receivedDefaults=true;
@@ -129,18 +167,39 @@ function App() {
       const ids=new Set(m.tasks.map((t:Task)=>t.id));
       for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
       for(const t of m.tasks) if(!outputs.has(t.id)) outputs.set(t.id,signal(""));
-      tasks.set(m.tasks); memory.set(m.memory);
-      if (first) { first=false; if(m.tasks.length) go("studio"); }
+      tasks.set(m.tasks); memory.set(m.memory);warning.set(m.warning||"");today.set(m.today||0);
+      if (first || restoreView) {
+        const s=restoreView||initial;
+        if(s.primary && ids.has(s.primary)){
+          primary.set(s.primary);
+          secondary.set(s.secondary && ids.has(s.secondary)?s.secondary:"");
+        }
+        if(m.tasks.length)page.set(s.terminal && primary()?"terminal":"studio");
+        first=false;restoreView=undefined;
+      }
       if (secondary() && !tasks().some(t=>t.id===secondary())) secondary.set("");
       if (primary() && !m.tasks.some((t:Task)=>t.id===primary())) {
         primary.set(""); if (page()==="terminal" || page()==="record") go(m.tasks.length?"studio":"new");
+      }
+    } else if(m.type==="recovery"){
+      pending.set(m.rows);
+      if(m.started.length){
+        applyLayout(m.layout);group.set("");filter.set("");restoreView=m.layout;
+        if(m.started.some((id:string)=>tasks().some(t=>t.id===id))){
+          const s:SavedLayout=m.layout;
+          if(s.primary && tasks().some(t=>t.id===s.primary)){
+            primary.set(s.primary);secondary.set(s.secondary && tasks().some(t=>t.id===s.secondary)?s.secondary:"");
+          }
+          page.set(s.terminal && primary()?"terminal":"studio");restoreView=undefined;
+        }
       }
     } else if (m.type==="connections") {
       connections.set(m.rows);savedEngine.set(m.saved);
     } else if (m.type==="preview") {
       outputs.get(m.id)?.set(m.text);
     } else if (m.type==="created") {
-      name.set(""); setup.set(draftOf(defaults())); batch.set("1"); if(m.batch) {overview.set(true);filter.set("");go("studio");} else openTask(m.id);
+      name.set(""); setup.set(draftOf(defaults())); batch.set("1"); group.set("");if(m.batch) {overview.set(true);saveLayout({overview:true,terminal:false});filter.set("");go("studio");} else openTask(m.id);
+      if(studio() && pending().length)send("recovery");
     } else if (m.type==="history") history.set(m.rows);
     else if (m.type==="error") error.set(m.message);
     else if (m.type==="record" && m.id===primary()) record.set(m.text);
@@ -166,8 +225,8 @@ function App() {
     };
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
-    ws.onclose=()=>{online.set(false); subscribed=""; connected.clear();
-      if(!closed) { error.set("正在重连后台… 若后台已退出，请重新运行 seam desktop"); retry=setTimeout(connect,2000); }
+    ws.onclose=()=>{online.set(false); subscribed=""; connected.clear();first=true;
+      if(!closed) { error.set("正在重连，当前画面已暂停。若后台已退出，请重新打开 Seam 核对工作区。"); retry=setTimeout(connect,2000); }
     };
   }
   effect(()=>{visible();subscribe();});
@@ -175,7 +234,7 @@ function App() {
   cleanup(wsClose);
   connect();
   keymap.bind("mod+shift+t",()=>go("new"));
-  const toggleSidebar=()=>sidebar.update(v=>!v);
+  const toggleSidebar=()=>{sidebar.update(v=>!v);saveLayout({sidebar:sidebar()});};
   keymap.bind("mod+shift+b",toggleSidebar);
   keymap.bind("mod+shift+o",()=>go("studio"));
 
@@ -186,9 +245,12 @@ function App() {
   }
   function TerminalPane(p:{id:string}) {
     const id=p.id;
+    const from=origin;
+    const motion=createMotion({enter:{keyframes:{scale:[from? .62:1,1],opacity:[.55,1]},spring}});
     const task=computed(()=>tasks().find(t=>t.id===id));
     cleanup(()=>{screens.delete(id);sizes.delete(id);connected.delete(id);});
-    return <View class="flex-1 min-w-0 rounded-[28px] bg-[#111111] overflow-hidden">
+    return <View class="flex-1 min-w-0 rounded-[28px] bg-[#111111] overflow-hidden"
+      style={{...motion.style,transformOrigin:from?[Math.max(0,from.x-(sidebar()?260:36)),Math.max(0,from.y-78)]:"center"}}>
       <View class="flex-row h-[48px] items-center px-4 gap-3 bg-[#202020]">
         <Text class="text-[13px] text-[#ededed]">{task()?engineInfo(task()!.engine)[1]:"…"}</Text>
         <Text style={{numberOfLines:1}} class="flex-1 text-[12px] text-[#c1c1c1]">{task()?.cwd||""}</Text>
@@ -198,6 +260,15 @@ function App() {
       </View>
       <If when={task()?.state==="queued" || task()?.state==="starting"}><View class="px-4 py-2"><Text class="text-[13px] text-[#ededed]">{task()?.state==="queued"?"正在排队":"正在连接原生终端…"}</Text></View></If>
       <If when={task()?.notice}><Text class="text-[#f0cc9a] px-4 py-2 text-[12px]">{task()?.notice}</Text></If>
+      <If when={task()?.retry}>
+        <View class="flex-row items-center px-4 py-1"><Button label="核对并接回原会话" run={()=>send("retry",{id})}/></View>
+      </If>
+      <If when={task()?.retrySwap}>
+        <View class="flex-row items-center px-4 py-1"><Button label="重试启动交接段" run={()=>send("retry_swap",{id})}/></View>
+      </If>
+      <If when={task()?.state==="error" || task()?.notice?.includes("密钥")}>
+        <View class="flex-row items-center px-4 py-1"><Button label="检查 API 设置" run={()=>go("settings")}/></View>
+      </If>
       <View class="flex-1 p-[12px]">
         <Terminal ref={r=>{screens.set(id,r);setTimeout(()=>{if(screens.get(id)===r) subscribe();},0);}}
           accessibilityLabel={"终端 "+id} class="flex-1" fontFamily="Consolas" fontSize={14} lineHeight={21}
@@ -345,38 +416,54 @@ function App() {
     </View>;
   }
 
-  return <View class="flex-1 bg-[#dfdfdf]"><Backdrop/>
-    <View class="flex-row items-center h-[78px] px-5 gap-3">
-      <View class="flex-row items-center gap-2 w-[196px]">
-        <Mark/><Text class="text-[23px] text-[#111111] font-semibold">Seam</Text>
+  return <View class="flex-1 bg-[#dfdfdf]" onLayout={e=>narrow.set(e.bounds.size.width<1100)}><Backdrop/>
+    <View class="flex-row items-center h-[78px] px-5 gap-3" style={{zIndex:10}}>
+      <View class="flex-row items-center gap-2" style={{width:narrow()?38:196}}>
+        <Mark/><If when={!narrow()}><Text class="text-[23px] text-[#111111] font-semibold">Seam</Text></If>
       </View>
       <Nav index={["studio","history","terminal"].indexOf(page())} terminal={!!current()}
         go={i=>i===2?openTask(primary()):go(i===0?"studio":"history")}/>
       <View class="flex-1"/>
+      <Island items={summary()} online={online()} open={openTask} memory={memory()}
+        pending={pending().length} review={review} today={today()} narrow={narrow()}/>
+      <View class="flex-1"/>
       <If when={page()==="terminal"}>
-        <If when={!!current() && isAI(current()!) && !secondary()}><Button label={inspector()?"收起面板":"任务面板"} run={()=>inspector.update(v=>!v)}/></If>
+        <If when={!!current() && isAI(current()!) && !secondary()}><Button label={inspector()?"收起面板":"任务面板"} run={()=>{inspector.update(v=>!v);saveLayout({inspector:inspector()});}}/></If>
         <Button label={confirm()===primary()?"确认结束进程":secondary()?"结束左侧任务":"结束任务"} danger={confirm()===primary()} run={()=>{
           if(confirm()!==primary()) confirm.set(primary()); else {send("stop",{id:primary()});confirm.set("");}
         }}/>
       </If>
       <Button label="＋ 新建" hot run={()=>go("new")}/>
     </View>
+    <If when={warning() || (online() && !studio() && receivedDefaults)}>
+      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"当前连接的是旧版后台。任务结束后关闭所有窗口，等待 90 秒再打开可启用工作区恢复。"}</Text>
+    </If>
+    <If when={pending().length>0 && (page()==="new" || page()==="history" || page()==="studio")}>
+      <View class="flex-row items-center gap-3 mx-4 mb-2 rounded-full bg-[#ffffffaa] pl-4 pr-1 py-1">
+        <Text class="flex-1 text-[13px] text-[#202020]">{"上次工作区    ·    "+pending().filter(r=>!r.reason).length+" 路可恢复    "+pending().filter(r=>r.reason).length+" 路需核对"}</Text>
+        <Button hot label="查看并恢复" run={review}/>
+      </View>
+    </If>
     <If when={error()}><Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{error()}</Text></If>
     <View class="flex-1 flex-row gap-3 pr-3">
       <If when={sidebar()}>
         <View class="w-[212px] ml-3 -mr-3 gap-4 p-[13px]" style={glass}>
           <Input class={input} placeholder="搜索任务" value={filter()} onChange={e=>filter.set(e.value)}/>
-          <Text class={sub}>{"后台任务    "+tasks().length}</Text>
+          <View class="flex-row justify-between items-center">
+            <Text class={sub}>{"后台任务    "+tasks().length}</Text>
+            <If when={!!group()}><View role="button" onPress={()=>group.set("")}><Text class={sub}>清除分组 ×</Text></View></If>
+          </View>
           <Scroll class="flex-1">
             <View class="gap-1">
               <Each of={filtered()} key={t=>t.id}>{t=>
-                <View class="flex-row items-center px-2 py-3 rounded-[20px] gap-2" style={{backgroundColor:t().id===primary()?"#ffffffdd":"#ffffff40"}}>
+                <View class="flex-row items-center px-2 py-3 rounded-[20px] gap-2" style={{backgroundColor:t().id===primary()?"#ffffffdd":"#ffffff40"}}
+                  dragValue={t().id} onDrop={e=>{if(typeof e.value==="string")move(e.value,t().id);}}>
                   <View class="flex-1 flex-row items-center gap-2" onPress={()=>openTask(t().id)} role="button"><Badge name={t().engine} size={28}/><View class="flex-1 gap-1">
                     <Text style={{numberOfLines:1}} class="text-[#111111] text-[13px]">{title(t())}</Text>
                     <Text style={{numberOfLines:1,fontSize:11,color:color(t())}}>{engineInfo(t().engine)[1]+"   ·   "+states[t().state]}</Text>
                   </View></View>
                   <If when={page()==="terminal" && t().id!==primary()}>
-                    <View onPress={()=>secondary.set(secondary()===t().id?"":t().id)} role="button" accessibilityLabel="分屏">
+                    <View onPress={()=>split(t().id)} role="button" accessibilityLabel="分屏">
                       <Text class="p-1 text-[15px] text-[#202020]">{secondary()===t().id?"×":"◫"}</Text>
                     </View>
                   </If>
@@ -390,6 +477,14 @@ function App() {
         </View>
       </If>
       <SidebarHandle expanded={sidebar()} toggle={toggleSidebar}/>
+      <If when={page()==="recovery"}>
+        <Recovery rows={pending()} back={()=>go(tasks().length?"studio":"new")} refresh={()=>send("recovery")}
+          restore={sids=>send("restore",{sids})} archive={(sid,completed)=>send("archive",{sid,completed})}/>
+      </If>
+      <If when={page()==="groups"}>
+        <Groups rows={summary()} groups={groups()} save={g=>{groups.set(g);saveLayout({groups:g});}}
+          back={()=>go("studio")} show={n=>{group.set(n);filter.set("");go("studio");}}/>
+      </If>
       <If when={page()==="settings"}>
         <Connections rows={connections()} saved={savedEngine()} save={fields=>{
           if(!online()){error.set("请等待后台重新连接");return;}
@@ -406,13 +501,17 @@ function App() {
       <If when={page()==="studio"}>
         <If when={overview() && tasks().length>0}>
           <Wall items={tiles()} online={online()} watch={ids=>send("watch",{ids})} open={openTask}
-            paused={paused()} toggle={()=>paused.update(v=>!v)} cards={()=>overview.set(false)}/>
+            paused={paused()} toggle={()=>{paused.update(v=>!v);saveLayout({paused:paused()});}}
+            cards={()=>{overview.set(false);saveLayout({overview:false});}} returning={!!origin}
+            pin={pin()} fix={id=>{pin.set(id);saveLayout({pin:id});}} move={move}
+            compact={compact()} density={()=>{compact.update(v=>!v);saveLayout({compact:compact()});}}
+            group={group()} groups={()=>go("groups")}/>
         </If>
         <If when={!overview() || !tasks().length}>
         <Scroll class="flex-1"><View class="gap-5 p-5">
           <View class="flex-row items-center justify-between">
             <Text class="text-[#111111] text-[26px] font-semibold">工作室</Text>
-            <If when={tasks().length>0}><Button hot label="并行总览" run={()=>overview.set(true)}/></If>
+            <If when={tasks().length>0}><Button hot label="并行总览" run={()=>{overview.set(true);saveLayout({overview:true});}}/></If>
           </View>
           <Text class={sub}>{tasks().length?"共 "+tasks().length+" 路    /    工作中 "+tasks().filter(t=>t.state==="running").length+"    /    排队 "+tasks().filter(t=>t.state==="queued").length:"还没有任务。点击右上角「新建」打开终端。"}</Text>
           <View class="flex-row flex-wrap gap-3">
@@ -429,7 +528,7 @@ function App() {
             <Each of={history().filter(h=>(h.title+h.cwd+h.session_id).toLowerCase().includes(search().toLowerCase()))} key={h=>h.session_id}>{h=>
               <View class={panel+" p-4 gap-3 flex-row items-center"}>
                 <View class="flex-1 gap-2">
-                  <Text class="text-[14px] text-[#111111]" style={{numberOfLines:1}}>{h().title}</Text>
+                  <Text class="text-[14px] text-[#111111]" style={{numberOfLines:1}}>{(h().status==="completed"?"已完成   ":h().status==="discarded"?"已废弃   ":h().status==="closed"?"已关闭   ":"")+h().title}</Text>
                   <Text class={sub}>{h().cwd+"   ·   "+h().engine+"    第 "+h().latest_part_index+" 段"}</Text>
                   <Text class={sub}>{h().session_id+"   "+h().updated_at.slice(0,16)}</Text>
                 </View>

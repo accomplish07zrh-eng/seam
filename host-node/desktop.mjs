@@ -28,9 +28,34 @@ function preview(slot) {
 }
 const send = (id, type, fields = {}) => process.stdout.write(JSON.stringify({ id, type, ...fields }) + "\n");
 
+// Inspect the bottom of the live viewport locally. Never send prompts or answer a permission request.
+function activity(slot, term) {
+  if (!term.monitor || term.check) return;
+  term.check = setTimeout(() => {
+    term.check = null;
+    if (term.closed || slot.live !== term) return;
+    const b = term.screen.buffer.active;
+    const lines = [];
+    for (let i = b.length - 1; i >= b.baseY && lines.length < 10; i--) {
+      const text = b.getLine(i)?.translateToString(true).trim();
+      if (text) lines.push(text);
+    }
+    const bottom = lines.reverse().join(" ");
+    const permission = /would you like to (?:run|allow|proceed)|do you (?:want to proceed|trust the files)|allow (?:this|once)|需要授权|是否允许|是否信任/i.test(bottom)
+      && /yes|no,|esc(?:ape)?|enter to|allow once|允许一次|确认|拒绝/i.test(bottom);
+    if (permission !== term.permission || Date.now() - term.lastReport > 15000) {
+      term.lastReport = Date.now();
+      term.permission = permission;
+      send(slot.id, "activity", { permission });
+    }
+  }, 1200);
+}
+
 function dispose(term) {
   if (!term || term.closed) return;
   term.closed = true;
+  clearTimeout(term.check);
+  clearTimeout(term.timer);
   try { term.proc.kill(); } catch {}
   term.screen.dispose();
 }
@@ -76,6 +101,7 @@ function activate(slot, next) {
   send(slot.id, "started", { part: next.part, pid: next.proc.pid });
   snapshot(slot);
   preview(slot);
+  activity(slot,next);
 }
 
 function spawn(slot, cmd) {
@@ -87,7 +113,7 @@ function spawn(slot, cmd) {
   const screen = new headless.Terminal({ cols, rows, scrollback: 2500, allowProposedApi: true });
   const serializer = new serialize.SerializeAddon();
   screen.loadAddon(serializer);
-  const t = { proc, screen, serializer, part: cmd.part_index, divider: cmd.divider_label };
+  const t = { proc, screen, serializer, part: cmd.part_index, divider: cmd.divider_label, monitor:cmd.monitor };
   slot.pending = t;
   // The headless emulator answers queries also while all windows are closed.
   screen.onData(data => { if (!t.closed) proc.write(data); });
@@ -98,6 +124,7 @@ function spawn(slot, cmd) {
         if (!t.timer) t.timer = setTimeout(() => activate(slot, t), 120);
       } else if (!t.closed && slot.live === t) {
         preview(slot);
+        activity(slot,t);
         if (slot.attached && slot.ready) send(slot.id, "data", { data });
       }
     });
