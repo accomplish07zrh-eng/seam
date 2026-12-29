@@ -1,18 +1,25 @@
-import { cleanup, createMotion, signal, Scroll, Text, View } from "nsh";
+import { cleanup, createMotion, computed, signal, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button, glass, spring } from "./Flow";
 
-export type Review={busy:boolean;pending:{key:string;count:number}[];rows:{id:string;root:string;title:string;cwd:string;engine:string;race?:string;head?:string;seconds?:number;changed?:number}[];
+export type Review={busy:boolean;pending:{key:string;count:number}[];rows:{id:string;root:string;title:string;cwd:string;engine:string;race?:string;head?:string;winner?:boolean;ranking?:string;metric?:number;rankingNote?:string;seconds?:number;changed?:number}[];
   result?:{passed:boolean;branch?:string;head?:string;cwd?:string;log:string;stat?:string;pushed?:boolean}};
 const sub="text-[13px] text-[#535353]";
 export function Acceptance(p:{data:Review;comparison:{id:string;text:string};compare:(id:string)=>void;send:(type:string,v?:Record<string,unknown>)=>void;back:()=>void}){
-  const ids=signal<string[]>([]),cmd=signal(""),armed=signal("");
+  const selection=signal<string[]|null>(null),cmd=signal(""),armed=signal("");
+  const ids=computed(()=>{
+    const rows=p.data.rows,chosen=selection();
+    if(chosen!==null)return chosen.filter(id=>rows.some(r=>r.id===id));
+    const winners=rows.filter(r=>r.winner);
+    return winners.length===1?[winners[0].id]:[];
+  });
+  const signature=()=>JSON.stringify(ids().map(id=>[id,p.data.rows.find(r=>r.id===id)?.head]));
   const m=createMotion({enter:{keyframes:{translateY:[14,0],opacity:[.5,1]},spring}});
-  const timer=setInterval(()=>{if(p.data.busy || p.data.pending?.length)p.send("acceptance");},1500);
+  const timer=setInterval(()=>{if(p.data.busy || p.data.pending?.length||p.data.rows.some(r=>r.rankingNote?.startsWith("已通过")))p.send("acceptance");},1500);
   cleanup(()=>clearInterval(timer));
   const run=()=>{
-    if(armed()!=="run"){armed.set("run");return;}
-    armed.set("");p.send("integrate",{ids:ids(),command:cmd()});
+    if(armed()!==signature()){armed.set(signature());return;}
+    armed.set("");p.send("integrate",{ids:ids(),command:cmd(),heads:Object.fromEntries(p.data.rows.map(r=>[r.id,r.head]))});
   };
   return <Scroll class="flex-1">
     <View class="p-4 gap-4" style={m.style}>
@@ -33,12 +40,15 @@ export function Acceptance(p:{data:Review;comparison:{id:string;text:string};com
       </If>
       <Each of={p.data.rows} key={t=>t.id}>{t=>
         <View class="gap-1"><View class="flex-row gap-3 items-center p-4 bg-[#ffffffaf] rounded-[21px]" role="button" onPress={()=>{
-          armed.set("");ids.update(v=>v.includes(t().id)?v.filter(i=>i!==t().id):
+          const v=ids();armed.set("");selection.set(v.includes(t().id)?v.filter(i=>i!==t().id):
             [...v.filter(i=>!t().race||p.data.rows.find(row=>row.id===i)?.race!==t().race),t().id]);
         }}>
           <Text class="text-[16px] text-[#191919]">{ids().includes(t().id)?String(ids().indexOf(t().id)+1):"○"}</Text>
           <View class="flex-1 gap-1"><Text class="text-[15px] text-[#171717]">{t().title}</Text>
             <If when={t().head}><Text class={sub}>{(t().race?"候选组 "+t().race?.slice(0,6)+"  ·  ":"")+t().engine+"  ·  通过 "+t().head?.slice(0,10)+"  ·  测试 "+t().seconds+" 秒"+(t().changed!=null?"  ·  "+t().changed+" 文件":"")}</Text></If>
+            <If when={!!t().ranking}>
+              <Text class="text-[13px] font-semibold text-[#111111]">{(t().winner?"最优候选    ·    ":"")+(t().ranking==="small"?"增删行数 ":"测试得分 ")+(t().metric??"—")+"    "+(t().rankingNote||"")}</Text>
+            </If>
             <Text class={sub}>{t().root+"   /   seam/"+t().id}</Text>
           </View>
         </View>
@@ -57,7 +67,7 @@ export function Acceptance(p:{data:Review;comparison:{id:string;text:string};com
         <Input class="h-[46px] rounded-[18px] px-4 text-[14px] text-[#171717] bg-[#ffffffc9]" value={cmd()}
           placeholder="输入可信的构建与测试命令，留空只试合并" onChange={e=>{cmd.set(e.value);armed.set("");}}/>
         <Text class={sub}>在集成目录按本机权限执行，最长 30 分钟。请确认命令和待合并代码可信。</Text>
-        <If when={ids().length && !p.data.busy}><Button hot label={armed()==="run"?"确认创建分支并执行":"开始验收   ·   "+ids().length+" 路"} run={run}/></If>
+        <If when={ids().length && !p.data.busy}><Button hot label={armed()===signature()?"确认创建分支并执行":"开始验收   ·   "+ids().length+" 路"} run={run}/></If>
       </If>
       <If when={p.data.busy}><Text class={sub}>正在创建集成分支并验收，可切换到其他任务。</Text></If>
       <If when={p.data.result}>

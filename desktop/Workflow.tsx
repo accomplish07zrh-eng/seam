@@ -10,7 +10,7 @@ const sub="text-[12px] text-[#505050]";
 const input="rounded-[16px] px-3 text-[14px] text-[#151515] bg-white";
 const options=["","自动选择","功能开发","修复缺陷","代码重构","性能优化","UI 还原","测试补全","项目调查","代码审查","自定义"];
 
-export function Workflow(p:{inspect:(path:string)=>void;engineering:boolean;plan:Plan; change:(v:Partial<Plan>)=>void; shared:boolean; count:number;
+export function Workflow(p:{lessons:string;inspect:(path:string)=>void;engineering:boolean;plan:Plan; change:(v:Partial<Plan>)=>void; shared:boolean; count:number;
   remember:(action:string)=>void; switchTree:()=>void}){
   const d=()=>p.plan, open=signal(false), limits=signal(false), hint=signal("");
   async function selectSkill(){
@@ -131,6 +131,27 @@ export function Workflow(p:{inspect:(path:string)=>void;engineering:boolean;plan
         <If when={d().kind==="same"&&p.count>1&&d().sequence==="parallel"}>
           <Button hot={d().race} label={d().race?"✓ 多方案对比":"多方案对比"} run={()=>p.change({race:!d().race})}/>
           <Text class={sub}>不同引擎可在各路分工中选择。到联合验收页对比通过的方案，选一个集成。</Text>
+          <If when={d().race&&p.engineering}>
+            <View class={row}>
+              <Each of={[["","自己选"],["small","改动最少"],["score","测试得分最高"]]}>{v=>
+                <Button tight label={v()[1]} hot={d().ranking===v()[0]} run={()=>p.change({ranking:v()[0]})}/>}
+              </Each>
+            </View>
+            <If when={!!d().ranking}><Text class={sub}>{d().ranking==="score"?"由可信验收命令单独输出一行 SEAM_SCORE=数字，越高越好。":"按 Git 新增和删除的行数之和比较。"}全部候选通过后评选。同分或数据不完整时手动选，不自动合并。</Text></If>
+          </If>
+        </If>
+        <If when={p.engineering}>
+          <View class={row}>
+            <Text class={sub}>项目经验</Text>
+            <Button tight hot={d().learn} label={d().learn?"✓ 通过后积累":"通过后积累"} run={()=>p.change({learn:!d().learn})}/>
+            <Button tight hot={d().reuse} label={d().reuse?"✓ 启动时复用":"启动时复用"} run={()=>p.change({reuse:!d().reuse})}/>
+            <Button tight label="查看经验" run={()=>p.remember("lessons")}/>
+          </View>
+          <If when={d().learn||d().reuse}><Text class={sub}>按原目录保存最近 20 条验证摘要。复用时会将最近 2400 字发给开发模型。手动规则单独保留。</Text></If>
+          <If when={!!p.lessons}>
+            <Text class={sub} style={{userSelect:"text"}}>{p.lessons}</Text>
+            <View class={row}><Button tight label="清除自动经验" run={()=>p.remember("clearLessons")}/></View>
+          </If>
         </If>
       </If>
     </If>

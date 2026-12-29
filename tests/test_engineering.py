@@ -158,3 +158,123 @@ def test_native_review(tmp_path, monkeypatch, scenario):
         finally:
             await b.close()
     asyncio.run(run())
+
+
+def test_measure_rank_recover_and_forget(tmp_path):
+    from seam import outcomes, workflow
+    from test_batches import Client, commit
+    from test_fleet import repo
+    from test_workflow import independent
+
+    async def run():
+        b = Broker(tmp_path)
+        c = Client()
+        root = repo(tmp_path)
+        try:
+            for tid, score in [("first", 10), ("second", 17)]:
+                task = b.tasks[tid] = independent(tmp_path, root, tid, f"echo SEAM_SCORE={score}")
+                task["plan"].update(learn=True, ranking="score", batch="g", total=2, race=True)
+                b.start_check(task)
+                await b.lane_checks[tid]
+                assert b.delivered(task), task.get("checkNote")
+                await b.dispatch(c, dict(type="acceptance"))
+                if tid == "first":
+                    assert not c.last["rows"][0].get("winner")
+                # Replacing the fixture line removes one line and adds one.
+                assert outcomes.metric({**task["plan"], "ranking": "small"}, task["verifiedHead"], "") == 2
+                await b.stop(tid, "completed")
+            restored = Broker(tmp_path)
+            try:
+                await restored.dispatch(c, dict(type="acceptance"))
+                assert [r["id"] for r in c.last["rows"] if r.get("winner")] == ["second"]
+                plans = restored.studio.results
+                a = plans["first"]
+                key = outcomes.directory(a["plan"])
+                assert len(outcomes.lessons(restored.studio, key)) == 2
+                assert outcomes.recall(restored.studio, key + "-other") == ""
+                await restored.dispatch(c, dict(type="experience", action="lessons", cwd=str(root)))
+                assert a["verifiedHead"][:10] in c.last["text"]
+                await restored.dispatch(c, dict(type="experience", action="clearLessons", cwd=str(root)))
+                assert not outcomes.recall(restored.studio, key)
+                assert outcomes.metric(a["plan"], "", "SEAM_SCORE=1\nSEAM_SCORE=2") is None
+                assert "historyNotes" not in workflow.public_plan({"historyNotes":"private"})
+                a["metric"] = 17
+                await restored.dispatch(c, dict(type="acceptance"))
+                assert not any(r.get("winner") for r in c.last["rows"])
+                a["metric"] = 10
+                commit(a["cwd"], "extra", "stale")
+                await restored.dispatch(c, dict(type="acceptance"))
+                assert not any(r.get("winner") for r in c.last["rows"])
+                with pytest.raises(ValueError, match="提交已变化"):
+                    await restored.dispatch(c, dict(type="integrate", ids=["second"], command="", heads={}))
+            finally:
+                await restored.close()
+        finally:
+            await b.close()
+    asyncio.run(run())
+
+
+def test_native_review_live_pty(tmp_path, monkeypatch):
+    """Real PTY, Git command, JSONL and proxy with a local process standing in for Codex."""
+    import os
+    import shutil
+    import sys
+    from seam import desktop
+    from seam.config import BinaryInfo
+    from seam.vault import seal
+    from test_fleet import repo
+    from test_workflow import independent
+
+    if not shutil.which("node") or not (desktop.HOST.parent/"node_modules/@xterm/addon-serialize").exists():
+        pytest.skip("needs PTY host")
+
+    script = tmp_path/"review_client.py"
+    script.write_text("""
+import json,sys,uuid,subprocess,os,urllib.request
+from pathlib import Path
+uid=str(uuid.uuid4())
+url, folder=sys.argv[1:]
+log=Path(folder)/"sessions"/("rollout-"+uid+".jsonl")
+log.parent.mkdir(exist_ok=True,parents=True)
+head=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
+assert Path("source.txt").read_text()=="review"
+rows=[
+ dict(type="session_meta",payload=dict(id=uid,cwd=os.getcwd())),
+ dict(type="response_item",payload=dict(role="user",type="message",content="review")),
+ dict(type="response_item",payload=dict(type="function_call",name="shell",arguments="git rev-parse HEAD")),
+ dict(type="response_item",payload=dict(role="assistant",type="message",content="PASS\\nChecked "+head))]
+log.write_text("\\n".join(map(json.dumps,rows)))
+req=urllib.request.Request(url,data=json.dumps(dict(input="review",model="mock",prompt_cache_key=uid)).encode(),
+ headers={"Content-Type":"application/json","session_id":uid})
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=5) as response:
+ response.read()
+input()
+""", encoding="utf8")
+
+    async def run():
+        b = Broker(tmp_path)
+        server = MockPirtenServer(expected_key="fixture-key")
+        port = await server.start()
+        creds = SeamCredentials(api_key="fixture-key", upstream_url=f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(desktop, "load_credentials", lambda *a, **k: creds)
+        monkeypatch.setattr(desktop, "memory", lambda: {})
+        def spawn(self, *args, **kw):
+            return dict(engine_home=str(tmp_path), cwd=str(kw["cwd"]), program=sys.executable,
+                        args=["-u",str(script),f"http://127.0.0.1:{self.proxy.port}/v1/responses",str(tmp_path)],
+                        env=dict(os.environ))
+        monkeypatch.setattr(desktop.DesktopSupervisor, "_build_native_spawn_spec", spawn)
+        b.binaries = (BinaryInfo("codex", "fake", "0", "mock"),) * 3
+        try:
+            await b.start()
+            task = b.tasks["review"] = independent(tmp_path, repo(tmp_path), "review")
+            task["engine"] = "claude"
+            task["plan"].update(nativeReview=True, reviewCalls=3, reviewer="codex", brief=seal("review this"))
+            b.start_check(task)
+            await asyncio.wait_for(b.lane_checks["review"], 30)
+            assert b.delivered(task), task.get("checkNote")
+            assert task["reviewRequests"] == 1 and len(server.received_payloads) == 1
+            assert len(b.tasks) == 1 and not b.owners
+        finally:
+            await b.close()
+            await server.stop()
+    asyncio.run(run())

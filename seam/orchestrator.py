@@ -27,7 +27,6 @@ from .gemini_runner import GeminiStreamRunner
 from .handoff import (
     HandoffPacket,
     build_continuation_prompt,
-    build_dlp_guard_instructions,
     build_hard_stop_prompt,
     build_idle_snapshot_prompt,
     build_invisible_rollover_instructions,

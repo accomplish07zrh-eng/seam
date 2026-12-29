@@ -37,7 +37,7 @@ from .anthropic_bridge import (
     responses_json_to_anthropic_message,
 )
 from .chat_bridge import ChatReply, chat_chunks, chat_request
-from .isolation import PROXY_PLACEHOLDER_TOKEN, SeamCredentials
+from .isolation import SeamCredentials
 from .metrics import (
     compute_anthropic_context_tokens,
     compute_gemini_context_tokens,

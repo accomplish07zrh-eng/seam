@@ -220,3 +220,22 @@ def test_request_is_not_the_fallback_goal(tmp_path):
             assert card.synthesized and card.goal == "continue work"
 
     asyncio.run(run())
+
+
+def test_cache_hud_tracks_last_input_and_resets_with_part(tmp_path):
+    async def run():
+        async with lane(tmp_path) as (sup, _):
+            await sup._push_hud_state()
+            assert sup.task["cachedTokens"] is None and sup.task["cacheRate"] is None
+            sup.proxy._record_usage(input_tokens=2000, cached_tokens=0, output_tokens=12)
+            await sup._push_hud_state()
+            assert sup.task["cachedTokens"] == 0 and sup.task["cacheRate"] == 0
+            sup.proxy._record_usage(input_tokens=98000, cached_tokens=92000, output_tokens=300)
+            await sup._push_hud_state()
+            assert sup.task["tokens"] == 98000 and sup.task["cachedTokens"] == 92000
+            assert sup.task["cacheRate"] == 0.92
+            sup.proxy.reset_part_telemetry()
+            await sup._push_hud_state()
+            assert sup.task["cachedTokens"] is None and sup.task["cacheRate"] is None
+
+    asyncio.run(run())

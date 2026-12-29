@@ -25,7 +25,7 @@ type Task = Settings & {
   inheritError?:string; plan?:{reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
-  calls: number; tokens: number; replies: number; tools: number; automatic: number;
+  calls: number; tokens: number; cachedTokens?:number|null; cacheRate?:number|null; replies: number; tools: number; automatic: number;
   manual: number; users: number; model: string; effort: string;
 };
 type Page = "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night" | "acceptance";
@@ -41,24 +41,42 @@ const isAI = (t: Task) => ["codex", "claude", "gemini"].includes(t.engine);
 const title = (t: Task) => t.label || (t.title === "新会话" ? t.cwd.split(/[\\/]/).pop() : t.title) || t.engine;
 const color = (t: Task) => ["error","failed"].includes(t.state) ? "#bf4039" :
   t.state === "running" ? "#111111" : t.state === "idle" ? "#535353" : "#535353";
+const tokenCount = (n:number) => n<1000?String(n):Math.round(n/100)/10+"K";
 const pct = (t: Task) => Math.min(100, Math.round((t.tokens || 0) / 2500));
 const panel = "rounded-[26px] border border-[#ffffffbb] bg-[#ffffff99]";
 const sub = "text-[12px] text-[#535353]";
 const input = "h-[46px] rounded-[18px] px-4 text-[14px] text-[#111111] bg-[#ffffffba] border border-[#ffffffac]";
 
 function Gauge(p: { value: number }) {
-  const y=new AnimatedValue(85);
-  effect(()=>{void y.spring(85-p.value*.82,{stiffness:140,damping:14});});
+  const level=new AnimatedValue(0), drift=new AnimatedValue(0);
+  const y=level.interpolate({inputRange:[0,100],outputRange:[85,3]});
+  const crest=level.interpolate({inputRange:[0,8,92,100],outputRange:[0,4,4,0]});
+  const high=y.sub(crest), low=y.add(crest);
+  const end=level.mul(Math.PI/50).sub(Math.PI/2);
+  // A full wavelength per loop keeps the join invisible, entirely on the native driver.
+  const wave=Animated.loop(Animated.timing(drift,{toValue:-88,duration:4200,easing:"linear",frameRate:30}));
+  const moving=computed(()=>p.value>0 && p.value<100);
+  effect(()=>{void level.timing(p.value,{duration:620,easing:"easeInOut"});});
+  effect(()=>{if(moving())void wave.start();else wave.reset();});
+  cleanup(()=>{wave.stop();void level.stop();});
   return <View class="items-center justify-center w-[88px] h-[88px]">
     <Canvas class="absolute w-[88px] h-[88px]" draw={c=>{
-      const v=p.value;
+      const near=p.value>85;
       c.beginPath(); c.arc(44,44,41,0,Math.PI*2); c.fillStyle="#ededed"; c.fill();
-      c.strokeStyle="#ffffff"; c.lineWidth=1; c.stroke(); c.clip();
-      c.fillStyle=v>85?"#ffd696":"#c1c1c1";
-      c.beginPath(); c.moveTo(0,y); c.bezierCurveTo(35,Animated.add(y,-11),55,Animated.add(y,12),88,y);
-      c.lineTo(88,89); c.lineTo(0,89); c.closePath(); c.fill();
-      c.beginPath(); c.arc(44,44,40,-Math.PI/2,Math.PI*(v/50-.5)); c.lineWidth=2;
-      c.strokeStyle=v>85?"#ee9843":"#202020"; c.stroke();
+      c.strokeStyle="#ffffff"; c.lineWidth=1; c.stroke(); c.save(); c.clip();
+      for(const back of [true,false]){
+        c.save(); c.translate(back?drift.mul(-1).sub(88):drift,0);
+        c.fillStyle=back?"#d8d8d8":near?"#ffd696":"#bfbfbf";
+        c.beginPath(); c.moveTo(0,y);
+        for(const x of [0,88]){
+          c.bezierCurveTo(x+14,high,x+30,high,x+44,y);
+          c.bezierCurveTo(x+58,low,x+74,low,x+88,y);
+        }
+        c.lineTo(176,89); c.lineTo(0,89); c.closePath(); c.fill(); c.restore();
+      }
+      c.restore();
+      c.beginPath(); c.arc(44,44,40,-Math.PI/2,end); c.lineWidth=2;
+      c.strokeStyle=near?"#ee9843":"#202020"; c.stroke();
     }}/>
     <Text class="text-[20px] font-semibold text-[#111111]">{p.value+"%"}</Text>
   </View>;
@@ -101,6 +119,7 @@ function App() {
   let receivedDefaults=false,fleet=false;
   const record=signal(""), recordTitle=signal(""), trailId=signal(""), archivedTrail=signal(false);
   const headReview=signal<{sid:string;head:string;text:string}|null>(null);
+  const lessons=signal({cwd:"",text:""});
   const engineering=signal(false), workflows=signal(false), comparison=signal({id:"",text:""});
   let skillToken="",lastDeveloper="";
   const plan=signal(emptyPlan()), modern=signal(false), groupsInfo=signal<GroupInfo[]>([]);
@@ -135,7 +154,7 @@ function App() {
     const ai=aiEngine(engine());
     const settings=ai?parseDraft(setup()):{};
     if(typeof settings==="string"){advanced.set(true);error.set(settings);return;}
-    if(!engineering()&&(data.nativeReview||data.skills.length||Object.keys(data.budget).length)){error.set("独立审查终端、技能和预算需要新版后台");return;}
+    if(!engineering()&&(data.learn||data.reuse||data.ranking||data.nativeReview||data.skills.length||Object.keys(data.budget).length)){error.set("所选工作流功能需要新版后台");return;}
     if(!workflows()&&(data.strict||data.workflow||data.rules||data.race)){
       error.set("旧后台不支持工作流，请在任务结束后重启后台");return;
     }
@@ -318,6 +337,8 @@ function App() {
       const keep=plan().skills.filter(s=>s.path!==m.skill.path);
       if(keep.length>=12){error.set("每批最多 12 个技能");return;}
       plan.set({...plan(),skills:[...keep,m.skill]});draftDirty.set(true);error.set("");
+    } else if(m.type==="lessons"&&m.cwd===cwd()){
+      lessons.set({cwd:m.cwd,text:m.text||"当前目录暂无自动经验"});error.set("");
     } else if(m.type==="experience"&&m.cwd===cwd()){
       if(m.action==="read"&&m.rules){plan.set({...plan(),rules:m.rules});draftDirty.set(true);}
       error.set(m.message);
@@ -542,9 +563,11 @@ function App() {
         <If when={isAI(t())}>
           <View class="flex-row items-center gap-3">
             <Gauge value={pct(t())}/>
-            <View class="gap-2">
+            <View class="flex-1 gap-1">
               <Text class={sub}>当前上下文</Text>
-              <Text class="text-[15px] text-[#111111]">{Math.round((t().tokens||0)/1000)+"K / 250K"}</Text>
+              <Text class="text-[15px] text-[#111111]">{tokenCount(t().tokens||0)+" / 250K"}</Text>
+              <Text class={sub}>{"缓存命中  "+(t().cachedTokens==null?"—":tokenCount(t().cachedTokens!))}</Text>
+              <Text class={sub}>{"本段命中率  "+(t().cacheRate==null?"—":Math.round(t().cacheRate!*1000)/10+"%")}</Text>
               <Text class={sub}>{(t().calls||0)+" / 100 次请求"}</Text>
             </View>
           </View>
@@ -683,10 +706,15 @@ function App() {
             <Text class={sub}>{plan().inherit?"接收同一仓库的前置分支。未提交或有冲突时暂停。":"仍从创建任务时的提交开始，不带入前置改动。"}</Text>
           </If>
           <If when={aiEngine(engine())&&workflows()}>
-            <Workflow inspect={path=>{skillToken=String(Date.now());send("inspect_skill",{path,token:skillToken});}} engineering={engineering()} plan={plan()} count={count()} shared={mode()==="shared"} switchTree={()=>mode.set("worktree")}
+            <Workflow lessons={lessons().cwd===cwd()?lessons().text:""} inspect={path=>{skillToken=String(Date.now());send("inspect_skill",{path,token:skillToken});}} engineering={engineering()} plan={plan()} count={count()} shared={mode()==="shared"} switchTree={()=>mode.set("worktree")}
               change={v=>{plan.set({...plan(),...v});draftDirty.set(true);confirm.set("");}}
               remember={action=>{
                 if(!cwd().trim()){error.set("请先选择工作目录");return;}
+                if(action==="lessons"){send("experience",{cwd:cwd(),action});return;}
+                if(action==="clearLessons"){
+                  if(confirm()!==action+cwd()){confirm.set(action+cwd());error.set("再次点击清除这个目录的自动经验，手动规则会保留。");return;}
+                  confirm.set("");send("experience",{cwd:cwd(),action});return;
+                }
                 if(confirm()!==action+cwd()){confirm.set(action+cwd());error.set(action==="save"?"再次点击，用当前规则覆盖此目录的项目经验。空内容会删除记录。":"再次点击，用此目录的项目经验替换当前规则。");return;}
                 confirm.set("");send("experience",{cwd:cwd(),action,rules:plan().rules});
               }}/>
@@ -745,6 +773,7 @@ function App() {
               (aiEngine(engine())&&plan().kind!=="manual"?"  ·  启动后发送指令并消耗额度":"  ·  等待手动输入")+
               (aiEngine(engine())&&plan().kind!=="manual"&&plan().skills.length?"  ·  已授权读取 "+plan().skills.length+" 个本机技能及附属文件":"")+
               (aiEngine(engine())&&plan().strict?"  ·  每路执行 "+plan().laneCommand.slice(0,90)+(plan().laneCommand.length>90?"…":"")+(plan().reviewer&&plan().kind!=="manual"?"  ·  发送代码给 "+plan().reviewer+" 审查":"")+(plan().kind!=="manual"?"  ·  返工上限 "+plan().repairs:""):"")+
+              (aiEngine(engine())&&plan().strict&&plan().kind!=="manual"&&plan().reuse?"  ·  附带项目经验":"")+
               (aiEngine(engine())&&plan().strict&&plan().kind!=="manual"&&plan().reviewer&&plan().nativeReview?"  ·  审查终端可运行本机工具，每次最多 "+plan().reviewCalls+" 次请求，副本中执行 "+(plan().reproduce.trim()||plan().laneCommand).slice(0,100):"")+
               (mode()!=="shared"&&testCommand().trim()&&!plan().race?"  ·  全部完成后执行验收命令":"")}</Text>
           </If>
@@ -809,8 +838,8 @@ function App() {
       </If>
       <Button tight={tight()} label="＋ 新建" hot run={()=>go("new")}/>
     </View>
-    <If when={warning() || (online() && (!studio() || !loggedHandoffs() || !modern() || !workflows()) && receivedDefaults)}>
-      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，工作流与单路验收需要新版后台。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
+    <If when={warning() || (online() && (!studio() || !loggedHandoffs() || !modern() || !workflows() || !engineering()) && receivedDefaults)}>
+      <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，部分工作流功能暂不可用。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
     </If>
     <If when={pending().length>0 && (page()==="new" || page()==="history" || page()==="studio")}>
       <View class="flex-row items-center gap-3 mx-4 mb-2 rounded-full bg-[#ffffffaa] pl-4 pr-1 py-1">

@@ -181,14 +181,14 @@ class SeamMcpServer:
     async def _send(self, obj: dict[str, Any]) -> None:
         raw = json.dumps(obj, ensure_ascii=False) + "\n"
         async with self._write_lock:
-            sys.stdout.write(raw)
+            sys.stdout.buffer.write(raw.encode("utf-8"))
             sys.stdout.flush()
 
     async def run_stdio(self) -> None:
         loop = asyncio.get_running_loop()
         try:
             while True:
-                line = await loop.run_in_executor(None, sys.stdin.readline)
+                line = await loop.run_in_executor(None, sys.stdin.buffer.readline)
                 if not line:
                     break
                 s = line.strip()

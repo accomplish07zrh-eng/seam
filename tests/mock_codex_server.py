@@ -160,4 +160,7 @@ class MockCodexServer:
 
 
 if __name__ == "__main__":
+    # Match the native CLI wire format even on Windows with a legacy code page.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     asyncio.run(MockCodexServer().run())

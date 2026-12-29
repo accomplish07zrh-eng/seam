@@ -57,3 +57,15 @@ test("invalid tasks rejected, single job ignores hidden batch settings",()=>{
   const b=buildBatch({...p,text:"single\nline"},"codex");
   assert.ok(typeof b!=="string"&&!b.serial&&b.count===1&&b.parallelism===0);
 });
+
+test("advanced options only run for visible lane types",()=>{
+  const plan={...emptyPlan(),kind:"same" as const,text:"test",count:"2",strict:true,laneCommand:"npm test",
+    budget:{calls:"30",batch:"50"},nativeReview:true,reviewer:"claude",race:true,ranking:"score",learn:true,reuse:true};
+  const a=buildBatch(plan,"codex");
+  assert.ok(typeof a!=="string"&&a.nativeReview&&a.ranking==="score"&&a.learn&&a.reuse);
+  assert.deepEqual(a.budget,{calls:30,batch:50});
+  assert.equal(typeof buildBatch({...plan,reviewCalls:"0"},"codex"),"string");
+  assert.equal(typeof buildBatch({...plan,budget:{calls:"-1"}},"codex"),"string");
+  const b=buildBatch({...plan,kind:"manual",count:"1"},"codex");
+  assert.ok(typeof b!=="string"&&!b.nativeReview&&!b.learn&&!b.ranking&&!b.reuse&&!b.budget.batch);
+});

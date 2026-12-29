@@ -24,7 +24,7 @@ from .isolation import (
 from .redact import redact_text
 from .store import list_all_sessions, list_trashed, move_session
 from .providers import connection_url, settings as provider_settings, check_provider
-from . import batches, projects, night, workflow, budget, skills, reviewer
+from . import batches, projects, night, workflow, budget, skills, reviewer, outcomes
 from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay
 from .workspace_host import WorkspaceSupervisor
@@ -533,7 +533,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
                          attention=attention, inFlight=bool(t.in_flight), http=t.last_status_code, inputTokens=t.total_input_tokens,
                          outputTokens=t.total_output_tokens, ready=not self._pending_requirement(),
                          **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
-                         tokens=t.last_input_tokens, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
+                         tokens=t.last_input_tokens, cachedTokens=t.last_cached_tokens if t.last_input_tokens else None,
+                         cacheRate=t.cache_hit_rate, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
                          manual=self.manual, users=self._logged_turns(), limitReached=bool(t.last_limit_reason), automatic=self._part_auto_user_turns,
                          replies=s.assistant_replies if s else 0, tools=s.tool_calls if s else 0,
                          files=s.touched_files if s else [])
@@ -924,6 +925,8 @@ class Broker:
             evidence = f"提交 {head}\n命令 {command}\n退出码 {code}\n{output}"
             if await asyncio.to_thread(projects.lane_head, self.home, task) != head:
                 raise ValueError("验收期间提交已变，请重新验收")
+            if code == 0 and plan.get("ranking"):
+                task["metric"] = await asyncio.to_thread(outcomes.metric, plan, head, output)
             passed = code == 0
             judge = plan.get("reviewer")
             if passed and judge:
@@ -965,8 +968,15 @@ class Broker:
                     self.invalidate(task, "验收结果无法保存，未放行")
                     return
                 self.checkpoint(tid)
+                if plan.get("learn"):
+                    try:
+                        outcomes.remember(self.studio, task, head, sup._last_jsonl_summary if sup else None, self.sanitize)
+                        self.trail(task, "经验未保存" if self.studio.warning else "已积累项目经验")
+                    except (OSError, ValueError):
+                        self.trail(task, "经验未保存")
                 return
             note = "本地验收失败 · 退出码 " + str(code) if code else "独立审查发现问题"
+            task["lastFailure"] = note
             self.trail(task, note, evidence)
             if automatic and sup and self.can_repair(task, sup):
                 count = task.get("repairsUsed", 0) + 1
@@ -1223,7 +1233,7 @@ class Broker:
     def result_row(task, status):
         return dict(status=status, title=task["title"], at=time.time(), cwd=task["cwd"],
                     verifiedHead=task.get("verifiedHead"), checkNote=task.get("checkNote"),
-                    checkSeconds=task.get("checkSeconds"), changed=task.get("changed"),
+                    metric=task.get("metric"), checkSeconds=task.get("checkSeconds"), changed=task.get("changed"),
                     plan=task.get("plan", {}), engine=task["engine"],
                     lifetimeInput=task.get("lifetimeInput", 0), lifetimeOutput=task.get("lifetimeOutput", 0),
                     cost=task.get("cost", 0))
@@ -1331,6 +1341,7 @@ class Broker:
         if saved:
             self.tasks[tid]["expected"] = saved.copy()
             self.tasks[tid]["repairsUsed"] = saved.get("repairsUsed", 0)
+            self.tasks[tid]["lastFailure"] = saved.get("lastFailure")
             self.tasks[tid]["reviewUsed"] = saved.get("reviewUsed", 0)
 
         if not staged:
@@ -1470,6 +1481,8 @@ class Broker:
                 selected = list(dict.fromkeys(msg["ids"]))
                 if any(i not in eligible for i in selected):
                     raise ValueError("任务列表有变化，请刷新后重试")
+                if "heads" in msg and any(eligible[i].get("verifiedHead") != msg["heads"].get(i) for i in selected):
+                    raise ValueError("候选提交已变化，请刷新后重新选择")
                 races = [eligible[i]["plan"]["batch"] for i in selected if eligible[i]["plan"].get("race")]
                 if len(races) != len(set(races)):
                     raise ValueError("同组候选只能选择一个方案进行集成")
@@ -1484,10 +1497,7 @@ class Broker:
             if op=="open_integration" and self.integration and self.integration.get("cwd"):
                 await asyncio.to_thread(open_editor,self.integration["cwd"],"","code")
             await ws.send_json(dict(type="acceptance",pending=[dict(key=k,count=len(v["ids"])) for k,v in self.studio.plans.items()],busy=self.verifying,result=self.integration,
-                                    rows=[dict(id=i,title=t["title"],root=t["plan"]["root"],cwd=t["cwd"],engine=t["engine"],
-                                               race=t["plan"].get("batch") if t["plan"].get("race") else None,
-                                               head=t.get("verifiedHead"), seconds=t.get("checkSeconds"), changed=t.get("changed"))
-                                          for i,t in eligible.items()]))
+                                    rows=await asyncio.to_thread(outcomes.candidates, self.home, eligible)))
             return
         if op in ("report","policy"):
             if op=="policy":
@@ -1589,6 +1599,15 @@ class Broker:
             key = os.path.normcase(str(folder.resolve()))
             entries = self.studio.options.setdefault("experience", {})
             action = msg["action"]
+            if action in ("lessons", "clearLessons"):
+                if action == "clearLessons":
+                    self.studio.options.get("lessons", {}).pop(key, None)
+                    self.studio.save()
+                    if self.studio.warning or self.studio.readonly:
+                        raise ValueError("未能清除自动经验")
+                text = "\n\n".join(reveal(v["note"]) for v in outcomes.lessons(self.studio, key))
+                await ws.send_json(dict(type="lessons", cwd=msg["cwd"], text=text))
+                return
             if action == "save":
                 rules = msg["rules"].strip()
                 if len(rules) > 6000:
@@ -1690,6 +1709,8 @@ class Broker:
             plan = dict(mode=mode, after=after, profile=profile, **options)
             if mode != "shared":
                 plan.update(await asyncio.to_thread(projects.project, msg["cwd"]))
+                if plan["reuse"]:
+                    plan["historyNotes"] = seal(outcomes.recall(self.studio, outcomes.directory(plan)))
             if msg.get("inherit") and mode != "shared":
                 groups = [self.tasks[i]["plan"]["batch"] for i in after if self.tasks.get(i, {}).get("plan", {}).get("race")]
                 if len(groups) != len(set(groups)):

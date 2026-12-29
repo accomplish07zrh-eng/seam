@@ -1,6 +1,7 @@
 export type Distribution = "manual" | "same" | "split";
 export type Skill={name:string;description:string;path:string;digest:string;files:number;resources:string[]};
 export type Plan = {
+  ranking:string;learn:boolean;reuse:boolean;
   nativeReview:boolean;reviewCalls:string;reproduce:string;
   skills:Skill[];
   kind:Distribution; text:string; count:string; sequence:"parallel"|"serial"|"custom";
@@ -11,7 +12,7 @@ export type Plan = {
 };
 export function emptyPlan():Plan {
   return {kind:"manual",text:"",count:"1",sequence:"parallel",concurrency:"smart",slots:"4",
-    nativeReview:false,reviewCalls:"30",reproduce:"",skills:[],budget:{},inherit:true,finish:true,engines:{},needs:{},workflow:"",rules:"",strict:false,laneCommand:"",repairs:"0",reviewLimit:"3",reviewer:"",race:false};
+    ranking:"",learn:false,reuse:false,nativeReview:false,reviewCalls:"30",reproduce:"",skills:[],budget:{},inherit:true,finish:true,engines:{},needs:{},workflow:"",rules:"",strict:false,laneCommand:"",repairs:"0",reviewLimit:"3",reviewer:"",race:false};
 }
 export function splitTasks(input:string) {
   return input.replace(/\r\n?/g,"\n").trim().split(/\n(?:[^\S\n]*\n)+/).map(t=>t.trim()).filter(Boolean);
@@ -57,7 +58,8 @@ export function buildBatch(plan:Plan, engine:string){
   const nativeReview=!!(strict&&assigned&&plan.reviewer&&plan.nativeReview);
   if(nativeReview&&(!/^\d+$/.test(plan.reviewCalls)||Number(plan.reviewCalls)<1||Number(plan.reviewCalls)>90))
     return "每次审查终端请求上限为 1 至 90";
-  return {nativeReview,reviewCalls:nativeReview?Number(plan.reviewCalls):30,reproduce:nativeReview?plan.reproduce.trim():"",
+  return {ranking:race?plan.ranking:"",learn:strict&&assigned&&plan.learn,reuse:strict&&assigned&&plan.reuse,
+    nativeReview,reviewCalls:nativeReview?Number(plan.reviewCalls):30,reproduce:nativeReview?plan.reproduce.trim():"",
     skills:assigned?plan.skills:[],budget,count,jobs,serial,parallelism,finish:assigned&&(strict||plan.finish),
     workflow:assigned?plan.workflow:"",rules:assigned?plan.rules.trim():"",strict,race,
     laneCommand:strict?plan.laneCommand.trim():"",repairs:strict&&assigned?Number(plan.repairs):0,

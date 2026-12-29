@@ -139,7 +139,7 @@ class Studio:
                      branch=task.get("branch"), part=part, thread=thread, status="completed" if completed else "pending")
         from .workflow import summary
         entry.update(identity=task.get("identity"), plan=task.get("plan", {}), repairsUsed=task.get("repairsUsed", 0),
-                     reviewUsed=task.get("reviewUsed", 0),
+                     lastFailure=task.get("lastFailure"), reviewUsed=task.get("reviewUsed", 0),
                      snapshot=summary({k:v for k,v in task.items() if k != "calls"}))
         if self.sessions.get(sid) != entry:
             self.sessions[sid] = entry
