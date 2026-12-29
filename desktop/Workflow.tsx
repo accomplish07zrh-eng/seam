@@ -107,7 +107,22 @@ export function Workflow(p:{inspect:(path:string)=>void;engineering:boolean;plan
             <Input accessibilityLabel="自动审查上限" class={input+" h-[34px] w-[62px]"} value={d().reviewLimit} onChange={e=>p.change({reviewLimit:e.value})}/>
             <Text class={sub}>次 / 路 · 0 不限，手动复验可追加请求</Text>
           </View>
-          <Text class={sub}>本地通过后发起一次独立模型请求，发送任务、代码差异和测试输出片段，会消耗额度。审查模型不执行命令。</Text></If>
+          <If when={p.engineering}>
+            <View class={row}>
+              <Button tight label="文本审查" hot={!d().nativeReview} run={()=>p.change({nativeReview:false})}/>
+              <Button tight label="独立终端复测" hot={d().nativeReview} run={()=>p.change({nativeReview:true})}/>
+            </View>
+          </If>
+          <If when={d().nativeReview}>
+            <View class={row}><Text class={sub}>每次审查最多</Text>
+              <Input accessibilityLabel="每次审查请求上限" class={input+" h-[34px] w-[62px]"} value={d().reviewCalls} onChange={e=>p.change({reviewCalls:e.value})}/>
+              <Text class={sub}>次请求 · 1 至 90</Text>
+            </View>
+            <Input accessibilityLabel="复测命令" class={input+" h-[42px] font-mono"} value={d().reproduce} placeholder="可选，留空在干净副本中重跑单路验收命令" onChange={e=>p.change({reproduce:e.value})}/>
+            <Text class={sub}>先复制提交并复测，再启动独立原生终端核对差异。审查模型可按本机权限使用工具，副本不限制系统访问。仅用于可信代码。审查最长 15 分钟。</Text>
+          </If>
+          <If when={!d().nativeReview}><Text class={sub}>本地通过后发起一次独立模型请求，发送任务、代码差异和测试输出片段，会消耗额度。审查模型不执行命令。</Text></If>
+        </If>
         <View class={row}><Text class={sub}>自动返工上限</Text>
           <Input accessibilityLabel="自动返工上限" class={input+" h-[34px] w-[62px]"} value={d().repairs} onChange={e=>p.change({repairs:e.value})}/>
           <Text class={sub}>次 / 路 · 0 关闭，最多 10 次</Text>

@@ -87,3 +87,74 @@ def test_skill_package_and_drift(tmp_path):
     ref.write_text("second")
     with pytest.raises(ValueError, match="变化"):
         skills.bind(skills.unpack(plan))
+
+
+@pytest.mark.parametrize("scenario", ["pass", "issue", "missing_tool", "mutation", "cancel", "failed_reproduction"])
+def test_native_review(tmp_path, monkeypatch, scenario):
+    from seam import workflow
+    from seam.config import BinaryInfo
+    from seam.vault import seal
+    from test_desktop_handoff import first_turn, record, until
+    from test_fleet import repo
+    from test_workflow import independent
+    from pathlib import Path
+    import json
+
+    monkeypatch.setattr("seam.desktop.memory", lambda: {})
+    monkeypatch.setattr("seam.desktop.load_credentials", lambda *a, **k: SeamCredentials(api_key="test-budget"))
+
+    async def run():
+        b = Broker(tmp_path)
+        b.binaries = (BinaryInfo("codex", "fake", "0", "mock"),) * 3
+        a = b.tasks["a"] = independent(tmp_path, repo(tmp_path), "a")
+        repro = 'python -c "from pathlib import Path; assert Path(\'source.txt\').read_text() == \'a\'"'
+        if scenario == "failed_reproduction":
+            repro = 'python -c "exit(7)"'
+        a["plan"].update(nativeReview=True, reviewCalls=2, reviewer="codex", brief=seal("check file"),
+                         reproduce=seal(repro), budget=dict(calls=4))
+        a["_meter"] = budget.Meter(b.studio, a)
+        seen = []
+
+        async def capture(tid, **msg):
+            if msg["type"] != "spawn_pty":
+                return
+            sup = b.supervisors[tid]
+            seen.append(tid)
+            assert sup.meter == a["_meter"] and "check file" in sup.pinned_goal
+            assert sup.cwd != Path(a["cwd"])
+            assert not sup.proxy.reserve_request() and not sup.proxy.reserve_request()
+            if scenario == "cancel":
+                return
+            t = first_turn(sup, manual=False, count=0)
+            t.api_calls = 2
+            if scenario != "missing_tool":
+                with sup._bound_jsonl_path.open("a", encoding="utf8") as f:
+                    f.write(json.dumps(dict(type="response_item", payload=dict(type="function_call",
+                            name="shell", arguments="git diff"))) + "\n")
+            if scenario == "mutation":
+                (Path(sup.cwd)/"source.txt").write_text("bad")
+            record(sup, "assistant", ("ISSUES" if scenario == "issue" else "PASS") + "\nfile checked")
+            b.tasks[tid].update(state="idle")
+
+        b.send = capture
+        try:
+            b.start_check(a)
+            job = b.lane_checks["a"]
+            if scenario == "cancel":
+                await until(lambda: seen or job.done())
+                assert seen, a
+                b.invalidate(a, "cancel")
+                await asyncio.gather(job, return_exceptions=True)
+            else:
+                await asyncio.wait_for(job, 20)
+            assert b.delivered(a) == (scenario == "pass"), a.get("checkNote")
+            assert not a.get("reviewId") and set(b.tasks) == {"a"} and not b.supervisors
+            assert (Path(a["cwd"])/"source.txt").read_text() == "a"
+            assert "复测退出码" in workflow.timeline(tmp_path, "a")
+            if scenario == "failed_reproduction":
+                assert not seen and "复测退出码 7" in workflow.timeline(tmp_path, "a")
+            else:
+                assert seen and a["_meter"].lane["calls"] == 2
+        finally:
+            await b.close()
+    asyncio.run(run())

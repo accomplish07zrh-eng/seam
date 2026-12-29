@@ -36,6 +36,13 @@ def configure(msg, jobs, mode, engines):
     limit = msg.get("reviewLimit", 0)
     if type(limit) is not int or limit < 0:
         raise ValueError("自动审查上限应为非负整数")
+    native = bool(msg.get("nativeReview"))
+    reproduce = msg.get("reproduce", "").strip()
+    calls = msg.get("reviewCalls", 30)
+    if native and (not judge or type(calls) is not int or not 1 <= calls <= 90):
+        raise ValueError("审查终端需要审查引擎和 1 至 90 次请求上限")
+    if len(reproduce) > 2000 or "\0" in reproduce or (reproduce and not native):
+        raise ValueError("复测命令需要审查终端，最多 2000 字")
     race = bool(msg.get("race"))
     if name not in ("", "自动选择", "自定义", *PLAYBOOKS):
         raise ValueError("请选择有效工作流")
@@ -59,6 +66,7 @@ def configure(msg, jobs, mode, engines):
     if command and name in ("项目调查", "代码审查"):
         raise ValueError("只读工作流不产生新提交，请使用手动或 AI 确认")
     return dict(strict=bool(command), laneCommand=seal(command), reviewer=judge, repairs=repairs, reviewLimit=limit,
+                nativeReview=native, reproduce=seal(reproduce), reviewCalls=calls,
                 race=race, workflow=name, rules=seal(redact_text(rules)))
 
 
@@ -86,7 +94,7 @@ def instructions(plan):
 
 
 def public_plan(plan):
-    return {k: v for k, v in plan.items() if k not in ("brief", "rules", "laneCommand", "skills")}
+    return {k: v for k, v in plan.items() if k not in ("brief", "rules", "laneCommand", "skills", "reproduce")}
 
 
 def summary(task):

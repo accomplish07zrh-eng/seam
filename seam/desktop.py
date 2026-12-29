@@ -24,7 +24,7 @@ from .isolation import (
 from .redact import redact_text
 from .store import list_all_sessions, list_trashed, move_session
 from .providers import connection_url, settings as provider_settings, check_provider
-from . import batches, projects, night, workflow, budget, skills
+from . import batches, projects, night, workflow, budget, skills, reviewer
 from .vault import migrate, write_config, seal, reveal
 from .studio import identity, Studio, branch_at, check_resume, launch_delay
 from .workspace_host import WorkspaceSupervisor
@@ -704,6 +704,8 @@ class Broker:
     def checkpoint(self, tid):
         sup = self.supervisors.get(tid)
         task = self.tasks.get(tid)
+        if task and task.get("reviewOf"):
+            return
         if sup and task and task.get("sid") and not sup._host_missing and sup.store and (
                 sup.native_thread_id or sup.proxy.telemetry.api_calls or task["sid"] in self.studio.sessions):
             marker = (sup.part_index, task["state"] if task["state"] in ("completed","failed","rolling") else "")
@@ -721,6 +723,7 @@ class Broker:
             payload["monitor"] = self.tasks[task_id].get("engine") in AI
             payload["env"] = clean_env(payload["env"])
             payload["env"].update(projects.lane_env(self.home,task_id,self.tasks[task_id].get("plan",{})))
+            payload["env"].update(self.tasks[task_id].get("_reviewEnv", {}))
             payload.update(self.tasks[task_id].get("size", {}))
             async with self.spawn_lock:
                 if task_id not in self.owners:
@@ -924,16 +927,25 @@ class Broker:
             passed = code == 0
             judge = plan.get("reviewer")
             if passed and judge:
+                if task.get("_meter") and task["_meter"].blocked():
+                    raise ValueError("本路预算已满，请追加后复验")
                 if automatic and self.review_budget_reached(task):
                     raise ValueError("已达本路自动审查上限，可手动复验并发起一次审查")
-                patch = await asyncio.to_thread(workflow.patch_for_review, task, head)
+                if plan.get("nativeReview"):
+                    if pressure(memory()):
+                        raise ValueError("内存不足，暂缓独立复测")
+                else:
+                    patch = await asyncio.to_thread(workflow.patch_for_review, task, head)
                 creds = load_credentials(night.profile_path(self.home, plan["profile"]), inherit=not plan["profile"])
                 task["reviewUsed"] = task.get("reviewUsed", 0) + 1
                 self.checkpoint(tid)
                 if self.studio.warning or self.studio.readonly:
                     raise ValueError("无法保存用量，未发送审查请求")
                 task["checkNote"] = "本地通过，正在独立审查 · " + judge
-                passed, report = await workflow.review(creds, judge, reveal(plan["brief"]), patch, output, task.get('_meter'))
+                if plan.get("nativeReview"):
+                    passed, report = await reviewer.run(self, task, head, creds, DesktopSupervisor, clean_env())
+                else:
+                    passed, report = await workflow.review(creds, judge, reveal(plan["brief"]), patch, output, task.get("_meter"))
                 evidence += f"\n审查 · {judge}\n{report}"
                 if await asyncio.to_thread(projects.lane_head, self.home, task) != head:
                     raise ValueError("审查后提交已变，请重新验收")
@@ -977,7 +989,7 @@ class Broker:
                 self.trail(task, note)
                 return
             self.invalidate(task, note + " · 查看执行记录")
-        except (OSError, ValueError, subprocess.SubprocessError, asyncio.TimeoutError) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, asyncio.TimeoutError) as exc:
             if self.tasks.get(tid) is task and task.get("checkState") in ("checking", "repair") and task["state"] != "failed":
                 note = self.sanitize(tid, str(exc) or "验收超时")[:180]
                 task.update(checkState="blocked", checkNote=note, state="waiting", notice=note, attention=True)
@@ -1221,6 +1233,9 @@ class Broker:
         if task is None:
             return
         self.blocked.discard(tid)
+        if task.get("reviewOf"):
+            status = None
+            task["state"] = "failed"
         if tid in self.lane_checks:
             self.lane_checks[tid].cancel()
             await asyncio.gather(self.lane_checks[tid], return_exceptions=True)
@@ -1493,7 +1508,7 @@ class Broker:
         if op=="relay":
             target=msg["id"]
             task=self.tasks.get(target)
-            if not task or task["engine"] not in AI or task["state"] not in ("idle","waiting") or task.get("permission") or task.get("checkState") in ("requested","repair"):
+            if not task or task.get("reviewOf") or task["engine"] not in AI or task["state"] not in ("idle","waiting") or task.get("permission") or task.get("checkState") in ("requested","repair"):
                 raise ValueError("请选择已就绪且无需授权的 AI 终端")
             text=msg["text"]
             if not text.strip() or any(ord(c)<32 for c in text):
@@ -1655,6 +1670,8 @@ class Broker:
                 if not review_creds.connection(options["reviewer"])[1]:
                     raise ValueError("当前档案未配置审查引擎密钥")
                 provider_settings(review_creds, dict(engine=options["reviewer"]), saving=True)
+            if options.get("nativeReview"):
+                selected.add(options["reviewer"])
             if selected and (profile or "jobs" in msg):
                 creds = load_credentials(night.profile_path(self.home, profile), inherit=not profile)
                 for engine in selected:
@@ -1754,6 +1771,8 @@ class Broker:
         if tid not in self.tasks:
             return
         task, sup = self.tasks[tid], self.supervisors.get(tid)
+        if task.get("reviewOf") and op not in ("resize", "read", "editor", "link"):
+            raise ValueError("审查终端只供查看，请从原任务取消验收")
         if op == "extend_budget":
             meter = task.get("_meter")
             if not meter:

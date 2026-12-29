@@ -20,7 +20,7 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
-  budgetKey?:string;budgetSummary?:string;budgetStep?:number;http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
+  reviewId?:string;reviewOf?:string;budgetKey?:string;budgetSummary?:string;budgetStep?:number;http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
   reviewUsed?:number; checkState?:string; checkNote?:string; repairsUsed?:number; verifiedHead?:string;
   inheritError?:string; plan?:{reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
@@ -102,7 +102,7 @@ function App() {
   const record=signal(""), recordTitle=signal(""), trailId=signal(""), archivedTrail=signal(false);
   const headReview=signal<{sid:string;head:string;text:string}|null>(null);
   const engineering=signal(false), workflows=signal(false), comparison=signal({id:"",text:""});
-  let skillToken="";
+  let skillToken="",lastDeveloper="";
   const plan=signal(emptyPlan()), modern=signal(false), groupsInfo=signal<GroupInfo[]>([]);
   const planning=signal(""), suggestion=signal(""), notebook=signal<string[]>([]), creating=signal(false);
   const count=computed(()=>taskCount(plan(),engine()));
@@ -135,7 +135,7 @@ function App() {
     const ai=aiEngine(engine());
     const settings=ai?parseDraft(setup()):{};
     if(typeof settings==="string"){advanced.set(true);error.set(settings);return;}
-    if(!engineering()&&(data.skills.length||Object.keys(data.budget).length)){error.set("技能和预算需要新版后台");return;}
+    if(!engineering()&&(data.nativeReview||data.skills.length||Object.keys(data.budget).length)){error.set("独立审查终端、技能和预算需要新版后台");return;}
     if(!workflows()&&(data.strict||data.workflow||data.rules||data.race)){
       error.set("旧后台不支持工作流，请在任务结束后重启后台");return;
     }
@@ -229,6 +229,7 @@ function App() {
     origin=x!==undefined && y!==undefined?{x,y}:undefined;
     recent=[id,...recent.filter(i=>i!==id)];
     if(id===secondary())secondary.set(primary());
+    lastDeveloper=tasks().find(t=>t.id===id)?.reviewOf||"";
     primary.set(id); page.set("terminal"); confirm.set(""); error.set("");
     saveLayout({primary:id,secondary:secondary(),terminal:true});
     setTimeout(()=>screens.get(id)?.focus(),60);
@@ -286,6 +287,10 @@ function App() {
         if(m.tasks.length)page.set(s.terminal && primary()?"terminal":"studio");
         first=false;restoreView=undefined;
       }
+      if (primary() && !ids.has(primary()) && lastDeveloper && ids.has(lastDeveloper)){
+        primary.set(lastDeveloper);secondary.set("");
+      }
+      lastDeveloper=(m.tasks.find((t:Task)=>t.id===primary()) as Task|undefined)?.reviewOf||"";
       if (secondary() && !tasks().some(t=>t.id===secondary())) secondary.set("");
       if (primary() && !m.tasks.some((t:Task)=>t.id===primary())) {
         primary.set(secondary());secondary.set("");if(!primary() && (page()==="terminal" || page()==="record")) go(m.tasks.length?"studio":"new");
@@ -452,7 +457,10 @@ function App() {
       <If when={task()?.conflicts?.length || task()?.gitError}><Text class="px-4 text-[12px] text-[#ffca95]">{task()?.gitError||"共同修改    "+task()?.conflicts?.join("    ")}</Text></If>
       <If when={workflows()&&!secondary()}>
         <View class="flex-row items-center gap-2 px-4 py-1">
-          <Button tight label="执行记录" run={()=>openTrail(id)}/>
+          <If when={!task()?.reviewOf}><Button tight label="执行记录" run={()=>openTrail(id)}/></If>
+          <If when={task()?.reviewId}><Button tight label="查看审查终端" run={()=>openTask(task()!.reviewId!)}/></If>
+          <If when={task()?.reviewOf}><Button tight label="返回开发任务" run={()=>openTask(task()!.reviewOf!)}/>
+            <Text class="text-[12px] text-[#dedede]">独立审查中 · 仅供查看，原任务可取消</Text></If>
           <If when={task()?.plan?.strict&&!!task()?.pid}>
             <Button tight label={task()?.state==="checking"?"取消验收":confirm()==="verify-"+id?"确认验收并消耗额度":task()?.checkState?"重新验收":"开始验收"}
               run={()=>{
@@ -506,6 +514,7 @@ function App() {
           accessibilityLabel={"终端 "+id} class="flex-1" fontFamily="Consolas" fontSize={14} lineHeight={21}
           palette={{background:"#111111",foreground:"#ededed"}} scrollback={4300}
           onData={({data})=>{
+            if(task()?.reviewOf)return;
             // xterm/headless is the canonical responder to device-status queries.
             if(data.length>2 && /[\r\n]/.test(data) && !data.startsWith("\x1b["+"M")){paste.set({id,text:data});return;}
             if(!connected.has(id)){error.set("终端未连接，本次输入未发送");return;}
@@ -736,6 +745,7 @@ function App() {
               (aiEngine(engine())&&plan().kind!=="manual"?"  ·  启动后发送指令并消耗额度":"  ·  等待手动输入")+
               (aiEngine(engine())&&plan().kind!=="manual"&&plan().skills.length?"  ·  已授权读取 "+plan().skills.length+" 个本机技能及附属文件":"")+
               (aiEngine(engine())&&plan().strict?"  ·  每路执行 "+plan().laneCommand.slice(0,90)+(plan().laneCommand.length>90?"…":"")+(plan().reviewer&&plan().kind!=="manual"?"  ·  发送代码给 "+plan().reviewer+" 审查":"")+(plan().kind!=="manual"?"  ·  返工上限 "+plan().repairs:""):"")+
+              (aiEngine(engine())&&plan().strict&&plan().kind!=="manual"&&plan().reviewer&&plan().nativeReview?"  ·  审查终端可运行本机工具，每次最多 "+plan().reviewCalls+" 次请求，副本中执行 "+(plan().reproduce.trim()||plan().laneCommand).slice(0,100):"")+
               (mode()!=="shared"&&testCommand().trim()&&!plan().race?"  ·  全部完成后执行验收命令":"")}</Text>
           </If>
           <View class="flex-row items-center gap-2 flex-wrap">
@@ -788,7 +798,7 @@ function App() {
             pending={pending().length} review={review} today={today()} narrow={capsuleWidth()<180}/>
         </View>
       </View>
-      <If when={page()==="terminal"}>
+      <If when={page()==="terminal"&&!current()?.reviewOf}>
         <If when={!!current() && isAI(current()!) && !secondary()}><Button tight={tight()} label={inspector()?"收起面板":"任务面板"} run={()=>{inspector.update(v=>!v);saveLayout({inspector:inspector()});}}/></If>
         <If when={!secondary() && !!current()?.pid && (!current()?.plan?.strict||current()?.state==="completed")}><Button tight={tight()} label={confirm()==="done-"+primary()?"确认完成并结束":"完成"} run={()=>{
           if(confirm()!=="done-"+primary())confirm.set("done-"+primary());else{send("stop",{id:primary(),completed:true});confirm.set("");}
@@ -891,7 +901,7 @@ function App() {
       <If when={page()==="new"}><NewTask/></If>
       <View class="flex-row gap-3 flex-1 min-w-0" style={{display:page()==="terminal"?"flex":"none"}}>
         <Each of={visible()} key={id=>id}>{id=><TerminalPane id={id()}/>}</Each>
-        <If when={current() && !focus() && inspector() && !secondary() && isAI(current()!)}>
+        <If when={current() && !current()?.reviewOf && !focus() && inspector() && !secondary() && isAI(current()!)}>
           <Inspector task={current()!}/>
         </If>
       </View>
