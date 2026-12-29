@@ -12,6 +12,7 @@ import { Connections, type Connection } from "./Connections";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
+  plan?:{mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
   calls: number; tokens: number; replies: number; tools: number; automatic: number;
@@ -82,7 +83,7 @@ function App() {
   const setup=signal(draftOf(defaults()));
   let receivedDefaults=false;
   const record=signal(""), recordTitle=signal(""), search=signal("");
-  const batch=signal("1");
+  const batch=signal("1"), mode=signal("shared"), serial=signal(false), after=signal<string[]>([]);
   const current=computed(()=>tasks().find(t=>t.id===primary()));
   const visible=computed(()=>page()==="terminal"?[primary(),secondary()].filter(Boolean):[]);
   const ordered=computed(()=>{
@@ -91,7 +92,7 @@ function App() {
   });
   const filtered=computed(()=>ordered().filter(t=>(title(t)+t.engine+t.cwd).toLowerCase().includes(filter().toLowerCase())
     && (!group() || groups()[t.id]===group())));
-  const needsHelp=(t:Task)=>!!t.attention || ["waiting","error","failed"].includes(t.state);
+  const needsHelp=(t:Task)=>!!t.attention || !!t.conflicts?.length || !!t.gitError || ["waiting","error","failed"].includes(t.state);
   const summary=computed(()=>ordered().map(t=>({...t,title:title(t),warning:needsHelp(t)})));
   const screens=new Map<string,TerminalRef>(), sizes=new Map<string,{cols:number;rows:number}>();
   const connected=new Set<string>();
@@ -101,7 +102,7 @@ function App() {
     const detail=isAI(t)
       ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
       :engineInfo(t.engine)[1]+"    ·    "+(t.cwd.split(/[\\/]/).pop()||t.cwd);
-    return {id:t.id,title:title(t),engine:t.engine,state:states[t.state]||t.state,detail:needsHelp(t)&&t.notice?t.notice:detail,
+    return {id:t.id,title:title(t),engine:t.engine,state:states[t.state]||t.state,detail:t.conflicts?.length?"共同修改 · "+t.conflicts[0]:needsHelp(t)&&t.notice?t.notice:detail,
       warning:needsHelp(t),
       fallback:t.notice||(["queued","starting"].includes(t.state)?states[t.state]:"等待终端输出…"),
       output:outputs.get(t.id)!};
@@ -207,7 +208,7 @@ function App() {
     } else if (m.type==="preview") {
       outputs.get(m.id)?.set(m.text);
     } else if (m.type==="created") {
-      name.set(""); setup.set(draftOf(defaults())); batch.set("1"); group.set("");if(m.batch) {overview.set(true);saveLayout({overview:true,terminal:false});filter.set("");go("studio");} else openTask(m.id);
+      after.set([]); name.set(""); setup.set(draftOf(defaults())); batch.set("1"); group.set("");if(m.batch) {overview.set(true);saveLayout({overview:true,terminal:false});filter.set("");go("studio");} else openTask(m.id);
       if(studio() && pending().length)send("recovery");
     } else if (m.type==="history") history.set(m.rows);
     else if (m.type==="error") error.set(m.message);
@@ -269,6 +270,9 @@ function App() {
       </View>
       <If when={task()?.state==="queued" || task()?.state==="starting"}><View class="px-4 py-2"><Text class="text-[13px] text-[#ededed]">{task()?.state==="queued"?"正在排队":"正在连接原生终端…"}</Text></View></If>
       <If when={task()?.notice}><Text class="text-[#f0cc9a] px-4 py-2 text-[12px]">{task()?.notice}</Text></If>
+      <If when={task()?.plan?.port}><Text class="px-4 py-1 text-[12px] text-[#cccccc]">{task()?.branch+"    ·    PORT "+task()?.plan?.port+"    ·    "+(task()?.changed||0)+" 个文件"}</Text></If>
+      <If when={task()?.conflicts?.length || task()?.gitError}><Text class="px-4 text-[12px] text-[#ffca95]">{task()?.gitError||"共同修改    "+task()?.conflicts?.join("    ")}</Text></If>
+      <If when={task()?.state==="queued" && task()?.plan?.after?.length}><Button label="解除前置依赖" run={()=>send("release",{id})}/></If>
       <If when={task()?.retry}>
         <View class="flex-row items-center px-4 py-1"><Button label="核对并接回原会话" run={()=>send("retry",{id})}/></View>
       </If>
@@ -377,6 +381,20 @@ function App() {
 
           <Input accessibilityLabel="工作目录" placeholder="工作目录" class={input} value={cwd()} onChange={e=>cwd.set(e.value)}/>
           <Input accessibilityLabel="任务名称" class={input} placeholder="任务名称（可选）" value={name()} onChange={e=>name.set(e.value)}/>
+          <View class="flex-row gap-2 flex-wrap">
+            <Each of={[["shared","共享目录"],["worktree","独立工作树"],["isolated","独立环境"]]}>{m=>
+              <Button label={m()[1]} hot={mode()===m()[0]} run={()=>mode.set(m()[0])}/>}
+            </Each>
+            <Button label={serial()?"依次启动":"并行启动"} run={()=>serial.update(v=>!v)}/>
+          </View>
+          <Text class={sub}>{mode()==="shared"?"同一目录的修改互相可见。":"从当前 Git 提交建立独立分支，未提交的修改不会带过去。每路分配 PORT。"+(mode()==="isolated"?"独立临时目录，测试库路径由 SEAM_TEST_DB 提供，项目需读取它。":"")}</Text>
+          <If when={tasks().length>0}>
+            <Text class={sub}>等待这些任务完成后启动（可多选）</Text>
+            <Scroll class="max-h-[100px]"><View class="flex-row flex-wrap gap-1">
+              <Each of={ordered()} key={t=>t.id}>{t=><Button label={title(t()).slice(0,18)} hot={after().includes(t().id)}
+                run={()=>after.update(ids=>ids.includes(t().id)?ids.filter(i=>i!==t().id):[...ids,t().id])}/>}</Each>
+            </View></Scroll>
+          </If>
           <If when={engines.slice(0,3).some(e=>e[0]===engine())}>
             <Continuation value={setup()} change={v=>setup.set(v)}/>
             <Text class={sub}>打开后在终端输入首条指令。沿用本地执行权限，请选择可信目录。</Text>
@@ -390,7 +408,7 @@ function App() {
               const settings=engines.slice(0,3).some(e=>e[0]===engine())?parseDraft(setup()):{};
               if(typeof settings==="string"){error.set(settings);return;}
               if(!receivedDefaults && "limit" in settings){error.set("请先关闭旧版窗口，待旧后台退出后重新打开");return;}
-              send("new",{engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,count:n});
+              send("new",{engine:engine(),cwd:cwd().trim(),title:name().trim(),settings,count:n,mode:mode(),serial:serial(),after:after()});
             }}/>
             <Button label="恢复历史任务" run={()=>go("history")}/>
             <View class="flex-1"/>
@@ -439,6 +457,9 @@ function App() {
       <View class="flex-1"/>
       <If when={page()==="terminal"}>
         <If when={!!current() && isAI(current()!) && !secondary()}><Button label={inspector()?"收起面板":"任务面板"} run={()=>{inspector.update(v=>!v);saveLayout({inspector:inspector()});}}/></If>
+        <If when={!secondary() && !!current()?.pid}><Button label={confirm()==="done-"+primary()?"确认完成并结束":"完成"} run={()=>{
+          if(confirm()!=="done-"+primary())confirm.set("done-"+primary());else{send("stop",{id:primary(),completed:true});confirm.set("");}
+        }}/></If>
         <Button label={confirm()===primary()?"确认结束进程":secondary()?"结束左侧任务":"结束任务"} danger={confirm()===primary()} run={()=>{
           if(confirm()!==primary()) confirm.set(primary()); else {send("stop",{id:primary()});confirm.set("");}
         }}/>

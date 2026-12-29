@@ -23,6 +23,7 @@ from .isolation import (
 )
 from .redact import redact_text
 from .store import list_all_sessions
+from . import projects
 from .vault import migrate, write_config
 from .studio import identity, Studio, branch_at, check_resume, launch_delay, process_memory
 from .workspace_host import WorkspaceSupervisor
@@ -411,6 +412,7 @@ class Broker:
         self.owners = {}
         self.receipts = {}
         self.spawn_lock = asyncio.Lock()
+        self.blocked = set()
         self.guard = WindowsProcessJobGuard()
         self.binaries = None
         self.queue = asyncio.Queue()
@@ -431,7 +433,7 @@ class Broker:
         except (ValueError, OSError, KeyError):
             self.studio.warning = "无法迁移旧配置或恢复队列，请检查 Windows 用户和数据目录"
         self.node = await self.new_host()
-        self.jobs.extend(asyncio.create_task(self._run_job(f)) for f in (self.publish, self.worker, self.sample))
+        self.jobs.extend(asyncio.create_task(self._run_job(f)) for f in (self.publish, self.worker, self.sample, self.audit))
 
     async def new_host(self):
         node = self.executable
@@ -453,6 +455,21 @@ class Broker:
                 traceback.print_exc()
                 # A failed memory sample or UI update must not take down running terminals.
                 await asyncio.sleep(1)
+
+    async def audit(self):
+        while True:
+            reports = await asyncio.to_thread(projects.inspect_tasks, [t.copy() for t in self.tasks.values()])
+            for tid, report in reports.items():
+                task = self.tasks.get(tid)
+                if task:
+                    task.update(gitError="", conflicts=[])
+                    task.update(report)
+            await asyncio.sleep(10)
+
+    def dependencies(self, task):
+        return [i for i in task["plan"].get("after",[]) if
+                self.studio.results.get(i,{}).get("status")!="completed" and
+                self.tasks.get(i,{}).get("state")!="completed"]
 
     async def sample(self):
         while True:
@@ -477,6 +494,7 @@ class Broker:
             self.tasks[task_id]["swapping"] = bool(payload.get("seamless_swap"))
             payload["monitor"] = self.tasks[task_id].get("engine") in AI
             payload["env"] = clean_env(payload["env"])
+            payload["env"].update(projects.lane_env(self.home,task_id,self.tasks[task_id].get("plan",{})))
             payload["attached"] = any(task_id in active for active in self.clients.values())
             payload.update(self.tasks[task_id].get("size", {}))
             async with self.spawn_lock:
@@ -577,6 +595,11 @@ class Broker:
                 m.update(pressure=pressure(m), slow=launch_delay(m) > .12)
             for tid in self.supervisors:
                 self.checkpoint(tid)
+            for tid in list(self.blocked):
+                if tid not in self.tasks or not self.dependencies(self.tasks[tid]):
+                    self.blocked.remove(tid)
+                    if tid in self.tasks:
+                        self.queue.put_nowait(tid)
             rows = list(self.tasks.values())
             raw = json.dumps(dict(type="tasks", tasks=rows, memory=m, warning=self.studio.warning,
                                   today=self.studio.handoffs()),
@@ -602,13 +625,23 @@ class Broker:
                 task = self.tasks.get(tid)
                 if not task or task["state"] != "queued":
                     continue
+                if self.dependencies(task):
+                    self.blocked.add(tid)
+                    task.update(notice="等待前置任务完成，关闭或失败不会放行")
+                    continue
                 while pressure(memory()) and self.tasks.get(tid) is task:
                     task.update(state="queued", notice="可用内存偏低，等待释放后启动")
                     await asyncio.sleep(1)
                 if self.tasks.get(tid) is not task:
                     continue
-                self.studio.dequeue(tid)
                 task.update(state="starting", notice="")
+                plan = task["plan"]
+                if plan.get("mode") in ("worktree","isolated") and not task.get("sid"):
+                    task["cwd"] = await asyncio.to_thread(projects.prepare,self.home,tid,plan)
+                    if self.tasks.get(tid) is not task:
+                        continue
+                    task["branch"] = "seam/" + tid
+                self.studio.dequeue(tid)
                 engine, cwd = task["engine"], Path(task["cwd"])
                 if engine in AI:
                     if self.binaries is None:
@@ -655,7 +688,12 @@ class Broker:
         if task is None:
             return
         if status:
+            if task["state"]=="completed":
+                status="completed"
+            self.studio.results[tid] = dict(status=status, title=task["title"],at=time.time(),cwd=task["cwd"],
+                                             plan=task.get("plan",{}),engine=task["engine"])
             self.studio.dequeue(tid)
+            self.studio.save()
         if status and task.get("sid") and not task.get("expected"):
             if task["state"] == "completed":
                 status = "completed"
@@ -716,6 +754,11 @@ class Broker:
                                title=msg.get("title") or (row["title"] if sid else cwd.name or engine),
                                label=msg.get("title", ""), state="queued", part=1, goal=msg.get("goal", ""), settings=settings)
         self.tasks[tid]["plan"] = (saved or msg).get("plan", {}).copy()
+        plan = self.tasks[tid]["plan"]
+        if plan.get("mode") in ("worktree","isolated"):
+            used = {t.get("plan",{}).get("port") for i,t in self.tasks.items() if i!=tid}
+            if not plan.get("port") or plan["port"] in used:
+                plan["port"] = projects.port_for(used)
         if not sid and not queued_id:
             self.studio.enqueue(self.tasks[tid])
         if saved:
@@ -788,6 +831,14 @@ class Broker:
             count = int(msg.get("count", 1))
             if count < 1 or (msg.get("sid") and count != 1):
                 raise ValueError("恢复任务需要单独选择一个会话")
+            mode = msg.get("mode","shared")
+            after = list(dict.fromkeys(msg.get("after",[])))
+            if mode not in ("shared","worktree","isolated") or any(i not in self.tasks for i in after):
+                raise ValueError("请重新核对前置任务和工作模式")
+            plan = dict(mode=mode,after=after)
+            if not msg.get("sid") and mode!="shared":
+                plan.update(await asyncio.to_thread(projects.project,msg["cwd"]))
+            msg = dict(msg,plan=plan)
             if count == 1:
                 tid = self.add(msg)
                 await ws.send_json(dict(type="created", id=tid))
@@ -796,7 +847,9 @@ class Broker:
                 for i in range(count):
                     if ws.closed:
                         break
-                    self.add(dict(msg, title=f"{base} · {i+1:02d}"))
+                    latest = self.add(dict(msg, title=f"{base} · {i+1:02d}"))
+                    if msg.get("serial"):
+                        plan = msg["plan"] = dict(plan,after=[latest])
                     if i % 32 == 31:
                         await asyncio.sleep(.05)
                 await ws.send_json(dict(type="created", batch=True))
@@ -837,6 +890,10 @@ class Broker:
             expected = self.studio.sessions[task["sid"]]
             task.update(expected=expected.copy(), retry=False, state="queued", notice="", permission=False)
             self.queue.put_nowait(tid)
+        elif op == "release" and task["state"]=="queued":
+            task["plan"]["after"] = []
+            if not task.get("sid"):
+                self.studio.enqueue(task)
         elif op == "stop":
             await self.stop(tid, "completed" if msg.get("completed") else "closed")
         elif op == "input" and tid in self.clients[ws] and task["state"] not in ("starting", "queued", "failed"):

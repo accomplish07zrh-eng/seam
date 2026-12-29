@@ -63,3 +63,53 @@ def test_sixteen_lose_only_one_group(tmp_path,monkeypatch):
         finally:
             await b.close()
     asyncio.run(asyncio.wait_for(run(),25))
+
+from seam import projects
+
+
+def repo(tmp_path):
+    root = tmp_path/"repo"
+    root.mkdir()
+    projects.git(root,"init","-q")
+    projects.git(root,"config","user.name","Tester")
+    projects.git(root,"config","user.email","demo@example.invalid")
+    (root/"source.txt").write_text("base")
+    projects.git(root,"add",".")
+    projects.git(root,"commit","-qm","base")
+    return root
+
+
+def test_worktrees_and_dependencies(tmp_path,monkeypatch):
+    root = repo(tmp_path)
+    class Client:
+        closed = False
+        async def send_json(self, m):
+            self.last = m
+
+    async def run():
+        monkeypatch.setattr("seam.desktop.memory",lambda:{})
+        b = Broker(tmp_path)
+        await b.start()
+        try:
+            c=Client()
+            await b.dispatch(c,dict(type="new",cwd=str(root),engine="cmd" if os.name=="nt" else "shell",count=3,
+                                    mode="isolated",serial=True))
+            await asyncio.wait_for(b.queue.join(),10)
+            a,x,y = b.tasks.values()
+            assert x["state"]==y["state"]=="queued" and a["branch"].startswith("seam/")
+            assert len({t["plan"]["port"] for t in b.tasks.values()})==3
+            await b.stop(a["id"],"completed")
+            while not x.get("pid"):
+                await asyncio.sleep(.1)
+            await b.dispatch(c,dict(type="release",id=y["id"]))
+            while not y.get("pid"):
+                await asyncio.sleep(.1)
+            for task in (x,y):
+                (Path(task["cwd"])/"extra").write_text("edit")
+                (Path(task["cwd"])/"source.txt").write_text("changed")
+                assert Path(projects.lane_env(tmp_path,task["id"],task["plan"])["TMP"]).exists()
+            assert projects.inspect_tasks([x,y])[x["id"]]["conflicts"]==["extra","source.txt"]
+            assert not projects.git(root,"status","--porcelain")
+        finally:
+            await b.close()
+    asyncio.run(asyncio.wait_for(run(),20))
