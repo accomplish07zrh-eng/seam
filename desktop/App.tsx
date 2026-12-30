@@ -22,7 +22,7 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
-  turnReviewPending?:boolean;turnProgress?:{target:number;remaining:number;enabled:boolean};
+  turnReviewPending?:boolean;turnProgress?:{logged?:boolean;target:number;remaining:number;enabled:boolean};
   pendingInstruction?:{actor:string;chars:number;expires:number};instructionError?:string;
   revision?:number;creator?:string;lastActor?:string;agentTurns?:number;
   reviewId?:string;reviewOf?:string;budgetKey?:string;budgetSummary?:string;budgetStep?:number;http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
@@ -644,12 +644,15 @@ function App() {
             </View>
           </View>
           <View class={panel+" gap-2 p-3"}>
-            <Text class={sub}>{"回复 + 工具     "+((t().replies||0)+(t().tools||0))+" / "+(t().turnProgress?.target||16)}</Text>
+            <Text class={sub}>{"回复 + 工具     "+(t().turnProgress?.logged===false?"—":(t().replies||0)+(t().tools||0))+" / "+(t().turnProgress?.target||16)}</Text>
             <If when={!!t().turnReviewPending}>
               <Text class={sub}>{"还差 "+t().turnProgress?.remaining+" 次，可补充验证。确认短任务会保留真实次数和验收要求。"}</Text>
               <Button label="确认短任务" run={()=>send("accept_short",{id:t().id})}/>
             </If>
-            <Text class={sub}>{"会话消息         "+(t().users||0)+" / 2"}</Text>
+            <Text class={sub}>{"会话消息         "+(t().turnProgress?.logged===false?"—":t().users||0)+" / 2"}</Text>
+            <If when={t().turnProgress?.logged===false && !!t().calls}>
+              <Text class={sub}>正在匹配本路会话记录</Text>
+            </If>
             <Text class="text-[11px] text-[#535353]">{"手动提交 "+(t().manual||0)+"   ·   自动发送 "+(t().automatic||0)}</Text>
             <If when={!!t().agentTurns}><Text class={sub}>{"外部下发         "+t().agentTurns+" 次"}</Text></If>
           </View>

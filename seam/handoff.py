@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import subprocess
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -618,6 +620,74 @@ def list_native_jsonls(engine: str, engine_home: Path) -> list[Path]:
         tmp_root = engine_home / ".gemini" / "tmp"
         return list(tmp_root.rglob("session-*.jsonl")) if tmp_root.is_dir() else []
     return []
+
+
+def _codex_process_matches(home: Path, observed: set[str], fresh: set[str]) -> set[str]:
+    """Recover a transient proxy ID using only Codex's indexed thread/process mapping."""
+    databases = [p for p in home.glob("logs_*.sqlite") if p.stem[5:].isdigit()]
+    if not databases or not observed or not fresh:
+        return set()
+    db = max(databases, key=lambda p: int(p.stem[5:]))
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.02)) as conn:
+            def processes(ids: set[str]) -> dict[str, set[str]]:
+                marks = ",".join("?" for _ in ids)
+                rows = conn.execute(
+                    f"SELECT DISTINCT thread_id, process_uuid FROM logs WHERE thread_id IN ({marks})",
+                    tuple(ids),
+                )
+                result: dict[str, set[str]] = {}
+                for tid, process in rows:
+                    if process:
+                        result.setdefault(tid, set()).add(process)
+                return result
+
+            owners = set().union(*processes(observed).values())
+            if len(owners) == 1:
+                return {tid for tid, procs in processes(fresh).items() if procs == owners}
+    except (OSError, sqlite3.Error):
+        pass  # Optional database missing, locked or from an incompatible CLI.
+    return set()
+
+
+def match_codex_rollout(
+    home: Path, observed: set[str], exclude_paths: set[str], cwd: Path,
+) -> tuple[str, Path] | None:
+    """Only bind a unique main rollout from this lane. Parallel lanes can share cwd."""
+    if not observed:
+        return None
+    fresh = {}
+    for path in list_native_jsonls("codex", home):
+        if str(path.absolute()).lower() in exclude_paths:
+            continue
+        tid = path.stem[-36:].lower()
+        fresh.setdefault(tid, []).append(path)
+
+    def verified(ids: set[str]) -> list[tuple[str, Path]]:
+        matches = []
+        for tid in ids:
+            for path in fresh[tid]:
+                try:
+                    with path.open(encoding="utf-8") as f:
+                        record = json.loads(f.readline())
+                    if not isinstance(record, dict) or record.get("type") != "session_meta":
+                        continue
+                    meta = record.get("payload")
+                    if not isinstance(meta, dict) or str(meta.get("id")).lower() != tid:
+                        continue
+                    if meta.get("source") not in (None, "cli") or meta.get("thread_source") not in (None, "user"):
+                        continue
+                    if meta.get("cwd") and Path(meta["cwd"]).resolve() != Path(cwd).resolve():
+                        continue
+                    matches.append((tid, path))
+                except (OSError, ValueError, TypeError):
+                    continue  # Rollout may still be opening or writing its first line.
+        return matches
+
+    matches = verified(observed.intersection(fresh))
+    if not matches:
+        matches = verified(_codex_process_matches(home, observed, set(fresh) - observed))
+    return matches[0] if len(matches) == 1 else None
 
 
 def find_latest_native_jsonl(

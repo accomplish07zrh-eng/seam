@@ -139,10 +139,14 @@ def test_alerts_never_resubmit(tmp_path):
             t=sup.proxy.telemetry
             t.api_calls=80
             await sup._push_hud_state()
-            assert "还需 2" in task["notice"] and task["attention"]
+            assert "尚未匹配本路会话记录" in task["notice"] and task["attention"]
+            assert not task["turnProgress"]["logged"]
+            from seam.handoff import NativeJsonlSummary
+            sup._last_jsonl_summary=NativeJsonlSummary("native",0,"","","",False,[],[],[])
+            await sup._push_hud_state()
+            assert task["turnProgress"]["logged"] and "还需 2" in task["notice"] and task["attention"]
             t.api_calls=86
             sup.manual=1
-            from seam.handoff import NativeJsonlSummary
             sup._last_jsonl_summary=NativeJsonlSummary("native",1,"start","start","",False,[],[],[])
             await sup._push_hud_state()
             assert task["state"]=="waiting" and "还需 1" in task["notice"]

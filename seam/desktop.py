@@ -322,14 +322,6 @@ class DesktopSupervisor(WorkspaceSupervisor):
         if not job.cancelled() and job.exception():
             self.task.update(monitorError=True, state="error", notice="进度监测已停止，终端仍在运行。请核对会话后手动接回。")
 
-    def _sync_native_jsonl_metadata(self):
-        # Parallel tasks can have the same cwd. Never guess a Codex id from mtime.
-        if self.engine == "codex" and not self.native_thread_id and not (
-            self.proxy and self.proxy.telemetry.observed_thread_id
-        ):
-            return None, []
-        return super()._sync_native_jsonl_metadata()
-
     def _on_user_turn(self):
         if not self.entered:
             return
@@ -349,6 +341,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
 
     def _pending_requirement(self, *, before_prompt=False):
         s = self._last_jsonl_summary
+        if s is None and self.engine == "codex" and self.proxy and self.proxy.telemetry.api_calls:
+            return "尚未匹配本路会话记录，自动交接暂停"
         turns = self._logged_turns()
         if turns < (1 if before_prompt else 2):
             return f"还需 {2-turns} 条会话消息"

@@ -39,6 +39,7 @@ from .handoff import (
     build_visible_continuation_phrase,
     extract_or_synthesize_handoff,
     find_latest_native_jsonl,
+    match_codex_rollout,
     has_task_complete_signal,
     is_synthetic_user_preamble,
     list_native_jsonls,
@@ -1107,7 +1108,7 @@ class WorkspaceSupervisor:
         self.proxy.engine = None
         codex_home = self.seam_home / "codex_home"
         self._dual_codex_pre_jsonls = {
-            str(p.resolve()).lower() for p in list_native_jsonls("codex", codex_home)
+            str(p.absolute()).lower() for p in list_native_jsonls("codex", codex_home)
         }
         self._dual_claude_uuid = str(uuid.uuid4())
         self._dual_gemini_uuid = str(uuid.uuid4())
@@ -1693,7 +1694,8 @@ class WorkspaceSupervisor:
         assert self.store is not None
         engine_home = self.seam_home / f"{self.engine}_home"
         self._pre_spawn_jsonls = {
-            str(p.resolve()).lower() for p in list_native_jsonls(self.engine, engine_home)
+            str(p.absolute() if self.engine == "codex" else p.resolve()).lower()
+            for p in list_native_jsonls(self.engine, engine_home)
         }
         self._bound_jsonl_path = None
         self._hard_stop_triggered = False
@@ -1768,21 +1770,21 @@ class WorkspaceSupervisor:
     def _sync_native_jsonl_metadata(self) -> tuple[str | None, list[dict[str, str]]]:
         if self._engine_home is None:
             return None, []
-        # For Codex parallel terminals: prefer exact thread UUID observed on THIS terminal's exclusive proxy!
-        if self.engine == "codex" and self.proxy is not None:
-            obs_tid = self.proxy.telemetry.observed_thread_id
-            if obs_tid and obs_tid != self.native_thread_id:
-                self.native_thread_id = obs_tid
-                self._last_jsonl_summary = None
-                self._bound_jsonl_path = None
-                self._jsonl_cache_key = None
-            elif (
-                not self.native_thread_id
-                and self.proxy.telemetry.api_calls == 0
-                and self.proxy.telemetry.in_flight == 0
-            ):
-                # Idle Codex terminal with zero traffic yet: NEVER steal another parallel terminal's rollout JSONL!
+        # Resumed and verified threads stay pinned, even when helper requests arrive later.
+        if self.engine == "codex" and not self.native_thread_id and not self._bound_jsonl_path:
+            if self.proxy is None:
                 return None, []
+            t = self.proxy.telemetry
+            observed = set(t.observed_thread_ids)
+            if t.observed_thread_id:
+                observed.add(t.observed_thread_id)
+            match = match_codex_rollout(
+                self._engine_home, observed, self._pre_spawn_jsonls, self.store.cwd if self.store else self.cwd,
+            )
+            if not match:
+                return None, []
+            self.native_thread_id, self._bound_jsonl_path = match
+            self._jsonl_cache_key = None
         jpath = self._bound_jsonl_path
         if jpath is None or not jpath.is_file():
             jpath = find_latest_native_jsonl(

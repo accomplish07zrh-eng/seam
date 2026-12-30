@@ -97,6 +97,7 @@ class ProxyTelemetrySnapshot:
     active_model: str | None = None
     active_effort: str | None = None
     observed_thread_id: str | None = None
+    observed_thread_ids: list[str] = field(default_factory=list)
     ws_connected: bool = False
     retry_after: float = 0
     last_status_code: int = 0
@@ -254,8 +255,6 @@ class SeamLoopbackProxy:
 
     def _observe_thread_identity(self, payload: dict[str, Any] | None = None, headers: Any = None) -> None:
         """Sniff Codex's own thread UUID from exclusive proxy headers (`session_id`) or `prompt_cache_key`."""
-        if self.telemetry.observed_thread_id:
-            return
         candidates: list[str] = []
         if headers is not None:
             for hk in ("session_id", "x-codex-conversation-id", "x-session-id"):
@@ -266,12 +265,16 @@ class SeamLoopbackProxy:
             pck = payload.get("prompt_cache_key")
             if isinstance(pck, str) and pck:
                 candidates.append(pck)
+        # A single CLI process can report transient thread IDs before its main session.
+        seen = self.telemetry.observed_thread_ids
+        previous = len(seen)
         for cand in candidates:
             m = _UUID_RE.search(cand)
-            if m:
-                self.telemetry.observed_thread_id = m.group(0).lower()
-                self._emit_telemetry()
-                return
+            if m and (tid := m.group(0).lower()) not in seen:
+                seen.append(tid)
+        if len(seen) != previous:
+            self.telemetry.observed_thread_id = seen[0]
+            self._emit_telemetry()
 
     def _observe_request_model_and_effort(self, payload: dict[str, Any], path: str = "") -> None:
         """Sniff live model & reasoning effort from main inference requests (ignoring tiny background helper calls)."""
@@ -580,7 +583,7 @@ class SeamLoopbackProxy:
         out_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return out_bytes, True, is_micro
 
-    def _maybe_scrub_ws_text(self, text: str) -> tuple[str, bool]:
+    def _maybe_scrub_ws_text(self, text: str, headers: Any = None) -> tuple[str, bool]:
         """Scrub outbound WebSocket JSON frame and strictly report whether `payload.type == 'response.create'`."""
         if not text:
             return text, False
@@ -592,7 +595,8 @@ class SeamLoopbackProxy:
             return text, False
         is_create = payload.get("type") == "response.create"
         self._observe_request_model_and_effort(payload, "/v1/responses")
-        self._observe_thread_identity(payload=payload)
+        if is_create and not self._is_helper_micro_call(payload, "/v1/responses"):
+            self._observe_thread_identity(payload=payload, headers=headers)
         if not self.dlp_guard:
             return text, is_create
         cleaned, hits = redact_api_payload(payload)
@@ -751,7 +755,6 @@ class SeamLoopbackProxy:
         await client_ws.prepare(request)
 
         headers = self._build_upstream_headers(request, is_ws=True)
-        self._observe_thread_identity(headers=request.headers)
         anthropic_state: dict[str, int] = {}
         pending_requests = 0
         try:
@@ -766,7 +769,7 @@ class SeamLoopbackProxy:
                     nonlocal pending_requests
                     async for msg in client_ws:
                         if msg.type == WSMsgType.TEXT:
-                            out_txt, is_create = self._maybe_scrub_ws_text(msg.data)
+                            out_txt, is_create = self._maybe_scrub_ws_text(msg.data, request.headers)
                             if is_create:
                                 if self.reserve_request and (reason := self.reserve_request()):
                                     await client_ws.send_json(dict(type="error", error=dict(code="budget_exhausted", message=reason)))
@@ -1071,7 +1074,7 @@ class SeamLoopbackProxy:
         if is_inference_path and self.reserve_request and (reason := self.reserve_request()):
             return web.json_response({"error": {"code": "budget_exhausted", "message": reason}}, status=402)
         is_inference = is_inference_path and not is_micro
-        if "/responses" in path_l:
+        if is_inference and "/responses" in path_l:
             self._observe_thread_identity(headers=request.headers)
         headers = self._build_upstream_headers(request, is_ws=False)
         if stripped_enc:
