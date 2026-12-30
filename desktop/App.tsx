@@ -21,6 +21,7 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
+  turnReviewPending?:boolean;turnProgress?:{target:number;remaining:number;enabled:boolean};
   pendingInstruction?:{actor:string;chars:number;expires:number};instructionError?:string;
   revision?:number;creator?:string;lastActor?:string;agentTurns?:number;
   reviewId?:string;reviewOf?:string;budgetKey?:string;budgetSummary?:string;budgetStep?:number;http?:number;limitReached?:boolean;loop?:boolean;cost?:number;errors?:number;attempts?:number;cpu?:number;children?:number;programs?:string[];ready?:boolean;
@@ -190,7 +191,7 @@ function App() {
   const connected=new Set<string>();
   const overview=signal(true), paused=signal(false);
   const outputs=new Map<string, Tile["output"]>();
-  const stateLabel=(t:Task)=>!online()?"已断线":sessionLimit(t)?"已达会话上限":t.state==="idle" && output()[t.id]?"有输出":states[t.state]||t.state;
+  const stateLabel=(t:Task)=>!online()?"已断线":sessionLimit(t)?"已达会话上限":t.turnReviewPending?"短任务待复核":t.state==="idle" && output()[t.id]?"有输出":states[t.state]||t.state;
   const tiles=computed<Tile[]>(()=>filtered().map(t=>{
     const detail=isAI(t)
       ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
@@ -215,10 +216,10 @@ function App() {
       if(!["watch","view","resize","layout"].includes(type)) error.set("已断线，本次操作未发送");
       return;
     }
-    const receipt=["extend_budget","check_lane","cancel_lane","new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
+    const receipt=["accept_short","extend_budget","check_lane","cancel_lane","new","restore","action","stop","retry","retry_swap","integrate","trash_sessions","restore_sessions","save_connection"].includes(type)
       ?Date.now().toString(36)+"-"+Math.random().toString(36).slice(2):undefined;
     if(receipt) outstanding.add(receipt);
-    const target=fields.id&&["stop","action","check_lane","extend_budget","retry_swap","withdraw"].includes(type)
+    const target=fields.id&&["accept_short","stop","action","check_lane","extend_budget","retry_swap","withdraw"].includes(type)
       ?tasks().find(t=>t.id===fields.id):undefined;
     ws.send(JSON.stringify({type,revision:target?.revision,part:target?.part,...fields,receipt}));
   }
@@ -610,7 +611,11 @@ function App() {
             </View>
           </View>
           <View class={panel+" gap-2 p-3"}>
-            <Text class={sub}>{"回复 + 工具     "+((t().replies||0)+(t().tools||0))+" / 16"}</Text>
+            <Text class={sub}>{"回复 + 工具     "+((t().replies||0)+(t().tools||0))+" / "+(t().turnProgress?.target||16)}</Text>
+            <If when={!!t().turnReviewPending}>
+              <Text class={sub}>{"还差 "+t().turnProgress?.remaining+" 次，可补充验证。确认短任务会保留真实次数和验收要求。"}</Text>
+              <Button label="确认短任务" run={()=>send("accept_short",{id:t().id})}/>
+            </If>
             <Text class={sub}>{"会话消息         "+(t().users||0)+" / 2"}</Text>
             <Text class="text-[11px] text-[#535353]">{"手动提交 "+(t().manual||0)+"   ·   自动发送 "+(t().automatic||0)}</Text>
             <If when={!!t().agentTurns}><Text class={sub}>{"外部下发         "+t().agentTurns+" 次"}</Text></If>

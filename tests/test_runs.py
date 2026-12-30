@@ -337,7 +337,17 @@ def test_named_ai_preview(tmp_path, monkeypatch):
             )
             result = await b.control.execute("mcp", "QA", dict(cmd, check=True))
             assert result["lanes"][1]["needs"] == ["api"] and not b.tasks
+            assert result["turnPolicy"]["target"] == 16
+            assert all(row["turnReview"] for row in result["lanes"])
+            tiny = await b.control.execute("mcp", "QA", dict(cmd, turnReview=False, check=True))
+            assert "turnPolicy" not in tiny and not any(row["turnReview"] for row in tiny["lanes"])
+            with pytest.raises(ValueError, match="turnReview"):
+                await b.control.execute("mcp", "QA", dict(cmd, turnReview="false", check=True))
             sent = await b.control.execute("mcp", "QA", cmd)
+            assert sent["turnPolicy"] == result["turnPolicy"]
+            assert b.tasks[sent["ids"][0]]["plan"]["turnReview"]
+            plain = await b.control.execute("acp", "QA", dict(type="new", cwd=str(tmp_path), prompt="review"))
+            assert plain["turnPolicy"] == sent["turnPolicy"]
             assert b.tasks[sent["ids"][1]]["plan"]["after"] == [sent["ids"][0]]
             assert b.tasks[sent["ids"][0]]["plan"]["finish"]
         finally:

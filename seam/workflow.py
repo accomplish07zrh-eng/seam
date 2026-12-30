@@ -15,6 +15,19 @@ from .redact import redact_text
 from .vault import reveal, seal
 
 
+TURN_TARGET = 16
+TURN_POLICY = {
+    "target": TURN_TARGET,
+    "count": "Native assistant replies + tool calls in this part. Excludes user messages and API retries.",
+    "controller": (
+        f"Plan for {TURN_TARGET} native assistant replies plus tool calls per part, including the final one. "
+        "On turn_review inspect the result and steer the same lane with concrete missing checks. "
+        "Resume watching after acting. If nothing useful remains, accept_short explicitly. "
+        "Never pad calls, expand scope, impersonate a user or bypass a budget."
+    ),
+}
+
+
 PLAYBOOKS = {
     "修复缺陷": ("修复|故障|报错|bug|crash", "先复现并保留失败证据，定位根因，最小修复，再运行同一复现和回归测试。"),
     "性能优化": ("性能|耗时|延迟|内存|性能瓶颈|performance", "记录基线、样本和瓶颈。同一环境复测，对比前后数据并检查行为回归。"),
@@ -102,6 +115,13 @@ def instructions(plan):
         parts.append(skills.instructions(plan))
     if plan.get("strict"):
         parts.append("单路验收要求在本路分支提交本任务的改动，工作树保持干净。不要推送，报告验证结果后由 Seam 独立验收。")
+    if plan.get("turnReview"):
+        parts.append(
+            f"每个原生会话段独立计算，含续接后的最后一段。目标是助手回复和工具调用合计至少 {TURN_TARGET} 次。"
+            "在授权范围内主动安排有实质价值的工作，收尾前核对交付要求、边界情况和验证证据。"
+            "只读任务保持只读。工作已完整就如实交付，说明未验证项，交由派工方复核。"
+            "禁止为凑数重复调用、拆碎回复、扩大范围或要求用户发送无意义的消息。"
+        )
     return "\n".join(parts)
 
 

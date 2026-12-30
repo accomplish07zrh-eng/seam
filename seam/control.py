@@ -23,6 +23,7 @@ from .runs import Runs, BULK
 LABELS = {
     "new": "创建任务",
     "steer": "排入补充指令",
+    "accept_short": "确认短任务，保留实际轮次",
     "withdraw": "撤回补充指令",
     "submit": "下发指令",
     "input": "提交终端输入",
@@ -82,6 +83,7 @@ OPS = (
     | {"configure", "new_part", "dispatch", "apply"}
 ) - {"input", "image", "relay"}
 TASK_OPS = {
+    "accept_short",
     "steer",
     "withdraw",
     "submit",
@@ -276,7 +278,7 @@ class Control:
             "id engine title cwd state sid part pid model effort revision creator lastActor calls tokens "
             "cachedTokens cacheRate manual automatic agentTurns users tools replies inFlight notice "
             "permission loop stalled attention checkState checkNote budgetKey budgetSummary branch http "
-            "limitReached streamError consecutiveErrors "
+            "limitReached streamError consecutiveErrors turnProgress turnReviewPending "
             "verifiedHead reviewOf reviewId auto limit softCalls softTokens goalEnabled label pendingInstruction instructionError"
         )
         data = {k: task[k] for k in fields.split() if k in task}
@@ -498,6 +500,7 @@ class Control:
             await self.write_terminal(task, text, sup)
             # Do not accept a stale completion marker before this new turn reaches the native log.
             sup._checked_turn = (sup.part_index, sup.part_user_turns)
+            task["turnReviewPending"] = False
             task["agentTurns"] = task.get("agentTurns", 0) + 1
             task["_submittedUntil"] = time.monotonic() + 2
         else:
@@ -595,8 +598,15 @@ class Control:
                 raise ValueError("当前没有失败的交接")
             if op in ("release", "recheck") and task["state"] != "queued":
                 raise ValueError("当前任务未在排队")
-            if op == "steer":
+            if op == "accept_short":
+                sup = self.b.supervisors.get(tid)
+                if (not sup or not task.get("pid") or not task.get("turnReviewPending")
+                        or type(msg.get("revision")) is not int or type(msg.get("part")) is not int):
+                    raise ValueError("请刷新本段短任务状态，提供当前 revision 和 part")
+                await sup.accept_short()
+            elif op == "steer":
                 self.steer(task, msg, source, actor)
+                task["turnReviewPending"] = False
                 task.pop("instructionError", None)
             elif op == "withdraw":
                 if not task.get("pendingInstruction") and not task.get(
@@ -632,6 +642,8 @@ class Control:
                             ids=result,
                             batchId=self.b.tasks[result[0]]["plan"].get("batch"),
                         )
+                        if any(self.b.tasks[i]["plan"].get("turnReview") for i in result):
+                            ws.result["turnPolicy"] = workflow.TURN_POLICY
                     for i in result or []:
                         item = self.b.tasks.get(i)
                         if item:
@@ -763,6 +775,7 @@ class Control:
                 operations=sorted(OPS),
                 bulk=list(BULK),
                 settings=desktop_defaults(self.b.home),
+                turnPolicy=workflow.TURN_POLICY,
             )
         if op == "list":
             return dict(
@@ -796,6 +809,7 @@ class Control:
                 msg.setdefault("count", len(msg["jobs"]))
                 msg.setdefault("reviewLimit", 3)
                 msg.setdefault("finish", True)
+                msg.setdefault("turnReview", True)
         if op in ("configure", "new_part"):
             msg.update(type="action", name=op, arg=msg.get("settings", {}))
         if op == "read" and tid not in self.b.supervisors:

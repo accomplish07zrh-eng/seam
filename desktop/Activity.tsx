@@ -6,7 +6,7 @@ export type Entry={seq:number;at:number;id:string;actor:string;source:string;op:
 export type Wake={watch:string;actor:string;state:string;ids:string[];batch?:string;done?:number;finished?:number;resultCommand?:string;issues?:{id?:string;reason:string}[]};
 export type Feed={rows:Entry[];cursor:number;persisted:boolean;watches:Wake[];titles?:Record<string,string>};
 const sub="text-[12px] text-[#5c5c5c]";
-const reasons:Record<string,string>={undelivered:"补充指令未送达",closed:"已关闭",failed:"运行失败",permission:"等待授权",blocked:"验收或依赖阻塞",dependency:"前置任务需要处理",budget:"预算用尽",loop:"重复错误",error:"请求异常",stalled:"疑似停滞",attention:"需要核对",disconnected:"连接中断",integration_failed:"联合验收失败",integration_interrupted:"联合验收中断"};
+const reasons:Record<string,string>={turn_review:"短任务待复核",undelivered:"补充指令未送达",closed:"已关闭",failed:"运行失败",permission:"等待授权",blocked:"验收或依赖阻塞",dependency:"前置任务需要处理",budget:"预算用尽",loop:"重复错误",error:"请求异常",stalled:"疑似停滞",attention:"需要核对",disconnected:"连接中断",integration_failed:"联合验收失败",integration_interrupted:"联合验收中断"};
 const stamp=(at:number)=>{
   const d=new Date(at*1000);
   return [d.getMonth()+1,d.getDate(),d.getHours(),d.getMinutes(),d.getSeconds()].map(n=>String(n).padStart(2,"0"))

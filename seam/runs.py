@@ -8,6 +8,7 @@ import re
 from .redact import redact_text
 from .vault import reveal, seal
 from .wake import problem
+from .workflow import TURN_POLICY
 
 BULK = (
     "submit",
@@ -123,7 +124,10 @@ class Runs:
             if existing and spec["digest"] != existing["digest"]:
                 raise ValueError("此名称已用于另一份分工，请换名或用 status 查看原任务")
             if check:
-                return await self.b.dispatch(reply, msg, run=spec, preview=True)
+                preview = await self.b.dispatch(reply, msg, run=spec, preview=True)
+                if any(lane["turnReview"] for lane in preview["lanes"]):
+                    preview["turnPolicy"] = TURN_POLICY
+                return preview
             if not existing:
                 await self.c.dispatch(reply, msg, source, actor, run=spec)
             record = self.registry[ref]
@@ -138,13 +142,15 @@ class Runs:
                 cursor=self.c.activity.cursor,
                 resultCommand="seam control result " + ref,
             )
+            if any((self.b.tasks.get(i) or self.b.studio.results.get(i, {})).get("plan", {}).get("turnReview") for i in ids):
+                out["turnPolicy"] = TURN_POLICY
             if notify:
                 try:
                     row = next(
                         (
                             w
                             for w in reversed(self.c.watches.rows.values())
-                            if w["actor"] == actor
+                            if w["actor"] == actor and w["state"] == "waiting"
                             and w.get("batch") == batch
                             and set(w["ids"]) == set(ids)
                         ),
@@ -289,6 +295,14 @@ class Runs:
                     "part",
                     "revision",
                     "calls",
+                    "turnProgress",
+                    "turnReviewPending",
+                    "replies",
+                    "tools",
+                    "users",
+                    "manual",
+                    "automatic",
+                    "agentTurns",
                     "tokens",
                     "inFlight",
                     "http",
@@ -328,7 +342,7 @@ class Runs:
                         issue=issue[0],
                         inspect="screen"
                         if issue[0] in ("permission", "loop")
-                        else "trail",
+                        else "result" if issue[0] == "turn_review" else "trail",
                     )
                 if t.get("notice"):
                     row["notice"] = t["notice"][:240]
@@ -394,6 +408,8 @@ class Runs:
             tasks=rows,
             cursor=self.c.activity.cursor,
         )
+        if any(row.get("turnReviewPending") for row in rows):
+            out["turnPolicy"] = TURN_POLICY
         if report:
             info = {
                 k: report[k] for k in ("passed", "head", "branch", "cwd") if k in report

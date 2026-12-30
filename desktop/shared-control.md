@@ -6,6 +6,12 @@ Use the local Seam Desktop broker to work alongside a person and other agents. A
 
 `status` and `get` report `state: "retrying"` when a new inference is in flight after a failure. Wait for its result. A stream failure without an HTTP status sets `streamError` and reports `http: 0`. A successful response resets `consecutiveErrors`. A single active retry stays quiet. Three or more consecutive failures that persist through retries for a minute can wake a watcher. Authentication errors and session limits remain actionable.
 
+## Per-part review for delegated work
+
+External `dispatch` and `new` jobs with an AI prompt and automatic finish default to 16 native assistant replies plus tool calls in **each** part, including the final part. Plan substantive checks up front. `turnProgress` reports the total, target, remaining count, native log availability and whether review is enabled. User messages, API requests and retries are separate. Check `part` again after a rollover.
+
+If the lane signals completion early, Seam holds automatic delivery and dependent jobs. A registered watch wakes once with `turn_review`. Inspect `result` and the evidence. Use `steer` on that lane for specific missing work within scope. For a genuinely complete short task, call `accept_short` with the current `id`, `revision` and `part`. This keeps the terminal and real counts, and preserves configured checks. Then create a fresh watch or run `seam control wait NAME` again. Without a watch, check `status` for pending reviews. Set `"turnReview": false` when dispatching intentionally tiny tasks. Never generate filler, represent Agent input as manual input, or exceed the assigned budget.
+
 ## Named runs
 
 For shared work start with `seam control schema` or `seam control schema dispatch`. Schema discovery works offline. Use a unique, stable name for each run. The same name and plan recover existing IDs even after reconnecting. Reusing a name with changed work is rejected. Use `runs` to recover names. Keep names free of secrets.

@@ -45,6 +45,10 @@ def problem(t, prefs):
         return "loop", 15
     if state == "error":
         return "error", 5 if t.get("limitReached") or t.get("http") in (400, 401, 403) else 60
+    if state == "waiting" and t.get("turnReviewPending"):
+        if t.get("pendingInstruction") or t.get("_typing") or t.get("inFlight"):
+            return None
+        return "turn_review", 3
     if state == "retrying" and t.get("consecutiveErrors", 0) >= 3:
         return "error", 60
     if t.get("stalled") and t.get("attention"):
@@ -221,6 +225,11 @@ class Watches:
                                 inspect="seam control " + target,
                             )
                         )
+                        if reason == "turn_review":
+                            issues[-1].update(
+                                turnProgress=t["turnProgress"], revision=t.get("revision", 0),
+                                next="Inspect result, steer missing work or accept_short, then watch again.",
+                            )
             row["done"] = done
             if issues:
                 status = "attention"

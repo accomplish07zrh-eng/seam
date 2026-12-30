@@ -352,8 +352,9 @@ class DesktopSupervisor(WorkspaceSupervisor):
         turns = self._logged_turns()
         if turns < (1 if before_prompt else 2):
             return f"还需 {2-turns} 条会话消息"
-        if not s or s.assistant_replies + s.tool_calls < 16:
-            return f"回复和工具调用还差 {16-(s.assistant_replies+s.tool_calls if s else 0)} 次"
+        remaining = workflow.TURN_TARGET - (s.assistant_replies + s.tool_calls if s else 0)
+        if remaining > 0:
+            return f"回复和工具调用还差 {remaining} 次"
         return ""
 
     def _auto_ready(self):
@@ -420,16 +421,32 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 self.entered = False
             await self.send(self.task["id"], **payload)
 
+    async def accept_short(self):
+        """Acknowledge this final answer only. Normal verification still applies."""
+        task = self.task
+        before = (task["part"], task["users"], task["calls"], task["turnProgress"])
+        await self._push_hud_state()
+        if (not task.get("turnReviewPending") or task["state"] != "waiting"
+                or task.get("budgetKey") or task.get("instructionError") or task.get("swapping")
+                or self._pending_safe_stop or task.get("monitorError")
+                or before != (self.part_index, self.part_user_turns, self.proxy.telemetry.api_calls, task["turnProgress"])):
+            raise ValueError("本段状态已变化，请重新核对交付")
+        self._part_confirmed_complete = True
+        self._confirmed_complete_turn_floor = self.part_user_turns
+        await self._push_hud_state()
+
     async def _push_hud_state(self):
         if not self.proxy or not self.store or self.task["state"] == "failed" or self.task.get("monitorError"):
             return
         t, s = self.proxy.telemetry, self._last_jsonl_summary
         stage = self.stage
         delivery = (self.part_index, self.part_user_turns)
+        plan = self.task.get("plan", {})
+        short = False
         if self.task.get("checkState") == "repair" and self._checked_turn != delivery:
             self.task.pop("checkState", None)
             self.task["checkNote"] = "返工中"
-        if (self.task.get("plan", {}).get("finish") and not self._part_confirmed_complete
+        if (plan.get("finish") and not self._part_confirmed_complete
                 and delivery != getattr(self, "_checked_turn", None)
                 and stage == "idle" and not self._second_turn_sent and not self._closing_interrupt_in_progress
                 and not self._cooldown_resume_at and not self._rolling_lock.locked()
@@ -439,11 +456,19 @@ class DesktopSupervisor(WorkspaceSupervisor):
             self._sync_native_jsonl_metadata()
             s = self._last_jsonl_summary
             if (s and s.total_user_turns and s.entries and s.entries[-1].get("role") == "assistant"
+                    and not self.task.get("_typing") and not self.task.get("pendingInstruction")
+                    and (self.part_index, self.part_user_turns) != self._checked_turn
                     and s.last_assistant_text.strip().split("\n")[-1].strip() == "<seam_done/>"
                     and not s.has_handoff_packet):
-                self._part_confirmed_complete = True
-                self._confirmed_complete_turn_floor = self.part_user_turns
-                self._persist_session_settings()
+                short = bool(plan.get("turnReview") and s.assistant_replies + s.tool_calls < workflow.TURN_TARGET)
+                if not short:
+                    self._part_confirmed_complete = True
+                    self._confirmed_complete_turn_floor = self.part_user_turns
+                    self._persist_session_settings()
+        total = s.assistant_replies + s.tool_calls if s else 0
+        remaining = max(0, workflow.TURN_TARGET - total)
+        self.task["turnProgress"] = dict(total=total, target=workflow.TURN_TARGET, remaining=remaining,
+                                         enabled=bool(plan.get("turnReview")), logged=bool(s))
         if self._cooldown_resume_at:
             stage = "cooldown"
         elif t.in_flight and t.retrying:
@@ -488,12 +513,18 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 f"上次请求 HTTP {t.last_status_code}" if t.last_status_code >= 400 else "上次请求未完成"
             )
             notice = reason + "，正在等待新回复"
+        elif short and not self.task.get("checkState"):
+            stage = "waiting"
+            attention = True
+            notice = (f"本段回复和工具调用 {total}/{workflow.TURN_TARGET}，还差 {remaining} 次。"
+                      "请派工方核对结果，补充必要验证或确认短任务。")
         elif self._part_confirmed_complete:
             if self.task.get("plan", {}).get("assigned") and not self.task["plan"].get("finish"):
                 stage, notice, attention = "waiting", "AI 已收尾，请核对后点击「完成」放行", True
             else:
                 stage, notice = "completed", "本段已确认完成"
-        elif (self.task.get("plan", {}).get("assigned") and stage == "idle" and not t.in_flight
+        elif (plan.get("assigned") and stage == "idle" and not t.in_flight
+              and not self.task.get("pendingInstruction") and not self.task.get("_typing")
               and t.last_status_code == 200 and not t.last_response_has_tool_call
               and t.last_activity_ts and time.time() - t.last_activity_ts >= 15):
             action = "开始验收" if self.task["plan"].get("strict") else "完成"
@@ -502,7 +533,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
             attention = True
             notice = "已达连续续接上限，可调高上限或手动提交新指令。"
         elif missing and stage != "rolling":
-            can_ask = self._auto_ready() and self._logged_turns() == 1 and s and s.assistant_replies + s.tool_calls >= 16
+            can_ask = self._auto_ready() and self._logged_turns() == 1 and s and not remaining
             attention = not can_ask
             notice = "达到阈值后将自动请求交接卡" if can_ask else "交接等待中 · " + missing
             if stage == "idle" and not self._auto_ready():
@@ -536,6 +567,11 @@ class DesktopSupervisor(WorkspaceSupervisor):
             stage, notice, attention = "waiting", self.task["budgetStop"], True
         if self.task["state"] not in ("starting", "failed", "queued"):
             self.task["state"] = stage
+        self.task["turnReviewPending"] = bool(
+            short and self.task["state"] == "waiting" and not self.task.get("checkState")
+            and not self.handoff_blocked and not self.task.get("budgetStop")
+            and not self.task.get("_typing") and not self.task.get("pendingInstruction")
+        )
         if self._usage_part != self.part_index:
             previous = [part for part in self.store.load_state().get("parts", [])
                         if part["part_index"] < self.part_index]
@@ -1271,7 +1307,8 @@ class Broker:
     @staticmethod
     def result_row(task, status):
         return dict(status=status, title=task["title"], at=time.time(), cwd=task["cwd"],
-                    **{k:task[k] for k in ("part","branch","revision","checkState","sid","calls","tokens","lastActor","instructionError") if k in task},
+                    **{k:task[k] for k in ("part","branch","revision","checkState","sid","calls","tokens","lastActor","instructionError",
+                                          "turnProgress","replies","tools","users","manual","automatic","agentTurns") if k in task},
                     verifiedHead=task.get("verifiedHead"), checkNote=task.get("checkNote"),
                     metric=task.get("metric"), checkSeconds=task.get("checkSeconds"), changed=task.get("changed"),
                     plan=task.get("plan", {}), engine=task["engine"],
@@ -1730,6 +1767,9 @@ class Broker:
                 await ws.send_json(dict(type="created", id=tid))
                 return [tid]
             jobs = batches.assignments(msg, AI)
+            turn_review = msg.get("turnReview", bool(run))
+            if type(turn_review) is not bool:
+                raise ValueError("turnReview 必须是布尔值")
             if run:
                 folder=Path(msg["cwd"])
                 if not folder.is_absolute() or not folder.is_dir():
@@ -1792,6 +1832,7 @@ class Broker:
             if preview:
                 return dict(run=run["name"],check=True,mode=mode,lanes=[
                     dict(ref=run["name"]+"/"+label,engine=engine,
+                         turnReview=bool(turn_review and text and msg.get("finish")),
                          needs=[run["labels"][d-1] for d in deps],promptChars=len(text))
                     for label,(engine,text,deps) in zip(run["labels"],jobs)],
                     parallelism=msg.get("parallelism",0),laneCheck=bool(plan.get("strict")),
@@ -1806,6 +1847,8 @@ class Broker:
                     lane = dict(plan, number=i, after=[batch[n - 1] for n in deps] if deps else after,
                                 inherit=bool(msg.get("inherit") and mode != "shared"),
                                 assigned=bool("jobs" in msg and text), finish=bool(msg.get("finish") and text))
+                    if turn_review and lane["assigned"] and lane["finish"]:
+                        lane["turnReview"] = True
                     workflow.specialize(lane, text)
                     if lane["reviewer"]:
                         lane["brief"] = seal(redact_text(text))
