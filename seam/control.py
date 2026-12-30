@@ -276,7 +276,7 @@ class Control:
     def describe(self, task, detail=False):
         fields = (
             "id engine title cwd state sid part pid model effort revision creator lastActor calls tokens "
-            "cachedTokens cacheRate manual automatic agentTurns users tools replies inFlight notice "
+            "childCalls childInput childOutput cachedTokens cacheRate manual automatic agentTurns users tools replies inFlight notice "
             "permission loop stalled attention checkState checkNote budgetKey budgetSummary branch http "
             "limitReached streamError consecutiveErrors turnProgress turnReviewPending "
             "verifiedHead reviewOf reviewId auto limit softCalls softTokens goalEnabled label pendingInstruction instructionError"

@@ -22,6 +22,7 @@ import { History, type HistoryPage } from "./History";
 import { Continuation, draftOf, parseDraft, type Settings } from "./Continuation";
 
 type Task = Settings & {
+  childCalls?:number;childInput?:number;childOutput?:number;
   turnReviewPending?:boolean;turnProgress?:{logged?:boolean;target:number;remaining:number;enabled:boolean};
   pendingInstruction?:{actor:string;chars:number;expires:number};instructionError?:string;
   revision?:number;creator?:string;lastActor?:string;agentTurns?:number;
@@ -654,6 +655,11 @@ function App() {
               <Text class={sub}>正在匹配本路会话记录</Text>
             </If>
             <Text class="text-[11px] text-[#535353]">{"手动提交 "+(t().manual||0)+"   ·   自动发送 "+(t().automatic||0)}</Text>
+            <If when={!!t().childCalls}>
+              <Text class={sub}>{"本段子进程     "+t().childCalls+" 次请求"}</Text>
+              <Text class="text-[11px] text-[#535353]">{"输入 "+(t().childInput||0)+" · 输出 "+(t().childOutput||0)+" tokens"}</Text>
+              <Text class="text-[11px] text-[#535353]">计入总用量，不计入主会话交接</Text>
+            </If>
             <If when={!!t().agentTurns}><Text class={sub}>{"外部下发         "+t().agentTurns+" 次"}</Text></If>
           </View>
           <If when={sessionLimit(t())}>

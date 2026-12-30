@@ -254,7 +254,12 @@ class DualEngineOrchestrator:
             self.proxy.engine = self.config.engine
         if self.config.engine == "codex":
             if self._use_proxy:
+                assert self.proxy is not None
+                parts = self.store.load_state().get("parts", [])
                 ch, extra_env = provision_codex_home(
+                    lane_id=self.store.session_id,
+                    child_path=self.proxy.new_codex_child_path(),
+                    resume_thread=parts[-1].get("thread_id") if parts else None,
                     proxy_port=proxy_port,
                     creds=self.creds,
                     seam_home=self.config.seam_home,
@@ -429,6 +434,9 @@ class DualEngineOrchestrator:
                             total_cached_tokens=int(latest.get("total_cached_tokens") or 0),
                             total_output_tokens=int(latest.get("total_output_tokens") or 0),
                         )
+                        if self.proxy:
+                            for key in ("child_calls", "child_input_tokens", "child_output_tokens"):
+                                setattr(self.proxy.telemetry, key, int(latest.get(key) or 0))
                         if self.metrics.api_calls == 0 and latest_idx > 1:
                             self.pending_handoff = (
                                 self.store.load_handoff_for_part(latest_idx - 1) or self.last_handoff
@@ -590,6 +598,10 @@ class DualEngineOrchestrator:
         if self.metrics is None:
             return
         rec = self.metrics.to_dict()
+        if self.proxy and self.config.engine == "codex":
+            t = self.proxy.telemetry
+            rec.update(child_calls=t.child_calls, child_input_tokens=t.child_input_tokens,
+                       child_output_tokens=t.child_output_tokens)
         rec["status"] = status
         if reason:
             rec["reason"] = reason

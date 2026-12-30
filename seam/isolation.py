@@ -2,9 +2,9 @@
 
 Security guarantee:
 - Real upstream URLs & per-engine API keys live ONLY in `~/.seam/secrets.json` (outside any Git repository).
-- Isolated `CODEX_HOME` (`~/.seam/codex_home`), `CLAUDE_CONFIG_DIR` (`~/.seam/claude_home`), and
+- Isolated `CODEX_HOME` (`~/.seam/codex_home/lanes/<session>`), `CLAUDE_CONFIG_DIR` (`~/.seam/claude_home`), and
   `GEMINI_CLI_HOME` (`~/.seam/gemini_home`) receive ONLY a placeholder token (`SEAM_PROXY_MANAGED`)
-  and point to seam's per-terminal local loopback proxy strictly via per-process env/CLI args.
+  and point to seam's per-terminal loopback proxy via private configuration or per-process env/CLI args.
 - Shared config files NEVER store dynamic proxy ports or per-terminal models so parallel terminals
   never clobber each other; all config writes are atomic & lock-guarded.
 """
@@ -14,8 +14,10 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import sys
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -256,10 +258,37 @@ def _ensure_patched_codex_catalog(codex_home: Path) -> Path | None:
     return target
 
 
+def _import_legacy_rollout(shared: Path, lane: Path, thread_id: str) -> None:
+    """Seed an old session's first resume without moving or editing the shared transcript."""
+    try:
+        tid = str(uuid.UUID(thread_id))
+    except ValueError:
+        return
+    pattern = f"*-{tid}.jsonl"
+    if next((lane / "sessions").rglob(pattern), None):
+        return
+    matches = list((shared / "sessions").rglob(pattern))
+    if len(matches) != 1:
+        return
+    source = matches[0]
+    with source.open(encoding="utf-8") as f:
+        meta = json.loads(f.readline())
+    if meta.get("type") != "session_meta" or meta.get("payload", {}).get("id") != tid:
+        raise ValueError("旧会话编号与原始记录不一致，已取消恢复")
+    dest = lane / source.relative_to(shared)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".importing")
+    shutil.copyfile(source, tmp)
+    tmp.replace(dest)
+
+
 def provision_codex_home(
     *,
     proxy_port: int,
     creds: SeamCredentials,
+    lane_id: str | None = None,
+    child_path: str = "",
+    resume_thread: str | None = None,
     seam_home: Path | None = None,
     trust_cwd: Path | None = None,
     disable_auto_compact: bool = True,
@@ -267,12 +296,20 @@ def provision_codex_home(
     model_override: str | None = None,
     effort_override: str | None = None,
 ) -> tuple[Path, dict[str, str]]:
-    """Create/refresh isolated `~/.seam/codex_home` pointing strictly to seam's loopback proxy."""
-    home = seam_home or default_seam_home()
-    codex_home = home / "codex_home"
+    """Nested app-servers may inherit only CODEX_HOME, never the parent's CLI overrides."""
+    shared = (seam_home or default_seam_home()) / "codex_home"
+    lane_id = lane_id or uuid.uuid4().hex
+    if not lane_id.replace("_", "").replace("-", "").isalnum():
+        raise ValueError("Invalid Codex lane ID")
+    codex_home = shared / "lanes" / lane_id
     codex_home.mkdir(parents=True, exist_ok=True)
-
-    catalog = _ensure_patched_codex_catalog(codex_home)
+    if resume_thread:
+        _import_legacy_rollout(shared, codex_home, resume_thread)
+    child_url = f"http://127.0.0.1:{proxy_port}{child_path}/v1"
+    catalog = shared / "seam-model-catalog.json"
+    if not catalog.exists():
+        with _file_lock(shared / ".catalog.lock"):
+            catalog = _ensure_patched_codex_catalog(shared)
     if creds.codex_format == "chat":
         supports_websockets = False
     model = model_override or creds.codex_model or DEFAULT_CODEX_MODEL
@@ -299,7 +336,7 @@ def provision_codex_home(
             "",
             "[model_providers.seam]",
             'name = "seam"',
-            f'base_url = "http://127.0.0.1:{proxy_port}/v1"',
+            f'base_url = "{child_url}"',
             'wire_api = "responses"',
             f"supports_websockets = {'true' if supports_websockets else 'false'}",
             f'experimental_bearer_token = "{PROXY_PLACEHOLDER_TOKEN}"',
@@ -307,7 +344,7 @@ def provision_codex_home(
             "",
         ]
     )
-    # Preserve existing trusted project paths across multiple parallel terminals atomically!
+    # Preserve the trusted project paths when reopening this lane.
     cfg_path = codex_home / "config.toml"
     with _file_lock(codex_home / ".config.lock"):
         existing_projects: set[str] = set()
@@ -328,7 +365,7 @@ def provision_codex_home(
     # Isolated env overlay for child codex process (global ~/.codex stays 100% untouched!)
     env = {
         "CODEX_HOME": str(codex_home),
-        "OPENAI_BASE_URL": f"http://127.0.0.1:{proxy_port}/v1",
+        "OPENAI_BASE_URL": child_url,
         "OPENAI_API_KEY": PROXY_PLACEHOLDER_TOKEN,
     }
     return codex_home, env

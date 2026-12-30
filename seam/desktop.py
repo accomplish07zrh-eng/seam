@@ -569,11 +569,12 @@ class DesktopSupervisor(WorkspaceSupervisor):
         if self._usage_part != self.part_index:
             previous = [part for part in self.store.load_state().get("parts", [])
                         if part["part_index"] < self.part_index]
-            self._past_input = sum(part.get("total_input_tokens", 0) for part in previous)
-            self._past_output = sum(part.get("total_output_tokens", 0) for part in previous)
+            self._past_input = sum(part.get("total_input_tokens", 0) + part.get("child_input_tokens", 0) for part in previous)
+            self._past_output = sum(part.get("total_output_tokens", 0) + part.get("child_output_tokens", 0) for part in previous)
             self._usage_part = self.part_index
-        self.task.update(lifetimeInput=self._past_input + t.total_input_tokens,
-                         lifetimeOutput=self._past_output + t.total_output_tokens,
+        self.task.update(lifetimeInput=self._past_input + t.total_input_tokens + t.child_input_tokens,
+                         lifetimeOutput=self._past_output + t.total_output_tokens + t.child_output_tokens,
+                         childCalls=t.child_calls, childInput=t.child_input_tokens, childOutput=t.child_output_tokens,
                          title=self.session_title, model=self.session_model, effort=self.session_effort,
                          attention=attention, inFlight=bool(t.in_flight), http=0 if t.stream_error else t.last_status_code,
                          streamError=t.stream_error, consecutiveErrors=t.consecutive_errors, inputTokens=t.total_input_tokens,
@@ -1314,7 +1315,8 @@ class Broker:
     def result_row(task, status):
         return dict(status=status, title=task["title"], at=time.time(), cwd=task["cwd"],
                     **{k:task[k] for k in ("part","branch","revision","checkState","sid","calls","tokens","lastActor","instructionError",
-                                          "turnProgress","replies","tools","users","manual","automatic","agentTurns") if k in task},
+                                          "turnProgress","replies","tools","users","manual","automatic","agentTurns",
+                                          "childCalls","childInput","childOutput") if k in task},
                     verifiedHead=task.get("verifiedHead"), checkNote=task.get("checkNote"),
                     metric=task.get("metric"), checkSeconds=task.get("checkSeconds"), changed=task.get("changed"),
                     plan=task.get("plan", {}), engine=task["engine"],

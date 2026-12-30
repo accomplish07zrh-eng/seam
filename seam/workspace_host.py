@@ -198,7 +198,7 @@ class WorkspaceSupervisor:
         self._pre_spawn_jsonls: set[str] = set()
         self._dual_claude_uuid: str = ""
         self._dual_gemini_uuid: str = ""
-        self._dual_codex_pre_jsonls: set[str] = set()
+        self._dual_codex_store: SessionStore | None = None
         self._last_deleted: dict[str, Any] | None = None  # {"session_id", "title", "until"}
 
         # Cached sessions list (eliminates 2Hz disk + Win32 OpenProcess polling!)
@@ -955,6 +955,7 @@ class WorkspaceSupervisor:
         effort: str,
         resume_native_id: str | None = None,
         fresh_session_uuid: str | None = None,
+        codex_store: SessionStore | None = None,
         visible_prompt: str | None = None,
         handoff_packet: HandoffPacket | None = None,
     ) -> dict[str, Any] | None:
@@ -976,7 +977,12 @@ class WorkspaceSupervisor:
         if engine == "codex":
             if not self.codex_bin.executable:
                 return None
+            store = codex_store or self.store
+            assert store is not None
             ch, extra_env = provision_codex_home(
+                lane_id=store.session_id,
+                child_path=self.proxy.new_codex_child_path(),
+                resume_thread=resume_native_id,
                 proxy_port=self.proxy.port,
                 creds=self.creds,
                 seam_home=self.seam_home,
@@ -989,8 +995,7 @@ class WorkspaceSupervisor:
             args: list[str] = []
             if resume_native_id:
                 args.append("resume")
-            # Per-process CLI overrides ensure ZERO multi-terminal config.toml collisions
-            # and 100% inheritance of session model, effort, and loopback proxy port!
+            # Only this primary process gets the main route. Nested clients inherit the child route.
             args.extend(
                 [
                     "--dangerously-bypass-approvals-and-sandbox",
@@ -1106,15 +1111,13 @@ class WorkspaceSupervisor:
 
     async def _push_dual_native_launcher(self) -> None:
         self.proxy.engine = None
-        codex_home = self.seam_home / "codex_home"
-        self._dual_codex_pre_jsonls = {
-            str(p.absolute()).lower() for p in list_native_jsonls("codex", codex_home)
-        }
+        self._dual_codex_store = SessionStore(cwd=self.cwd, engine="codex", seam_home=self.seam_home)
         self._dual_claude_uuid = str(uuid.uuid4())
         self._dual_gemini_uuid = str(uuid.uuid4())
 
         codex_spec = self._build_native_spawn_spec(
-            "codex", cwd=self.cwd, model=self.creds.codex_model, effort=self.creds.codex_effort
+            "codex", cwd=self.cwd, model=self.creds.codex_model, effort=self.creds.codex_effort,
+            codex_store=self._dual_codex_store,
         )
         claude_spec = self._build_native_spawn_spec(
             "claude",
@@ -1213,7 +1216,7 @@ class WorkspaceSupervisor:
             if engine == "claude"
             else (self._dual_gemini_uuid if engine == "gemini" else "")
         )
-        self._pre_spawn_jsonls = set(self._dual_codex_pre_jsonls) if engine == "codex" else set()
+        self._pre_spawn_jsonls = set()
         self._bound_jsonl_path = None
         self.session_title = "新会话"
         self.auto_used = 0
@@ -1248,7 +1251,12 @@ class WorkspaceSupervisor:
             )
         else:
             self.proxy.set_gemini_system_append(None)
-        self.store = SessionStore(cwd=self.cwd, engine=engine, seam_home=self.seam_home, lazy=True)
+        if engine == "codex" and self._dual_codex_store is not None:
+            self.store = self._dual_codex_store
+            self._engine_home = self.seam_home / "codex_home" / "lanes" / self.store.session_id
+        else:
+            self.store = SessionStore(cwd=self.cwd, engine=engine, seam_home=self.seam_home, lazy=True)
+        self._dual_codex_store = None
         self._invalidate_sessions_cache()
         await self._push_hud_state()
 
@@ -1642,7 +1650,8 @@ class WorkspaceSupervisor:
                         self.part_user_turns = int(latest.get("user_turns") or 0)
                         self._part_auto_user_turns = int(latest.get("auto_user_turns") or 0)
                         if resume_native_tid:
-                            for key in ("api_calls", "last_input_tokens", "last_cached_tokens", "total_input_tokens",
+                            for key in ("api_calls", "child_calls", "child_input_tokens", "child_output_tokens",
+                                        "last_input_tokens", "last_cached_tokens", "total_input_tokens",
                                         "total_cached_tokens", "total_output_tokens"):
                                 setattr(self.proxy.telemetry, key, int(latest.get(key) or 0))
                     else:
@@ -1692,11 +1701,6 @@ class WorkspaceSupervisor:
         divider_label: str = "",
     ) -> None:
         assert self.store is not None
-        engine_home = self.seam_home / f"{self.engine}_home"
-        self._pre_spawn_jsonls = {
-            str(p.absolute() if self.engine == "codex" else p.resolve()).lower()
-            for p in list_native_jsonls(self.engine, engine_home)
-        }
         self._bound_jsonl_path = None
         self._hard_stop_triggered = False
         self._second_turn_sent = False
@@ -1748,6 +1752,10 @@ class WorkspaceSupervisor:
             await self._send_cmd({"type": "toast", "text": f"未找到本机 {self.engine} 可执行文件"})
             return
         self._engine_home = Path(spec["engine_home"])
+        self._pre_spawn_jsonls = {
+            str(p.absolute() if self.engine == "codex" else p.resolve()).lower()
+            for p in list_native_jsonls(self.engine, self._engine_home)
+        }
         self._persist_active_part(status="active")
         self._persist_session_settings()
         await self._send_cmd(
@@ -1990,6 +1998,9 @@ class WorkspaceSupervisor:
                 "user_turns": self.part_user_turns,
                 "auto_user_turns": self._part_auto_user_turns,
                 "api_calls": t.api_calls,
+                "child_calls": t.child_calls,
+                "child_input_tokens": t.child_input_tokens,
+                "child_output_tokens": t.child_output_tokens,
                 "last_input_tokens": t.last_input_tokens,
                 "last_cached_tokens": t.last_cached_tokens,
                 "total_input_tokens": t.total_input_tokens,

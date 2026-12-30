@@ -84,6 +84,9 @@ _HOP_BY_HOP = {
 @dataclass
 class ProxyTelemetrySnapshot:
     api_calls: int = 0
+    child_calls: int = 0
+    child_input_tokens: int = 0
+    child_output_tokens: int = 0
     last_input_tokens: int = 0
     last_cached_tokens: int = 0
     total_input_tokens: int = 0
@@ -117,6 +120,9 @@ class ProxyTelemetrySnapshot:
     def to_dict(self) -> dict[str, Any]:
         return {
             "api_calls": self.api_calls,
+            "child_calls": self.child_calls,
+            "child_input_tokens": self.child_input_tokens,
+            "child_output_tokens": self.child_output_tokens,
             "last_input_tokens": self.last_input_tokens,
             "last_cached_tokens": self.last_cached_tokens,
             "total_input_tokens": self.total_input_tokens,
@@ -164,6 +170,7 @@ class SeamLoopbackProxy:
 
         self.telemetry = ProxyTelemetrySnapshot()
         self.port: int = 0
+        self._child_path = ""
         self._gemini_system_append: str = ""
         self._use_responses_bridge: bool = False
         self._bridge_session_id: str = str(uuid.uuid4())
@@ -730,7 +737,37 @@ class SeamLoopbackProxy:
                 )
         return buf
 
+    def new_codex_child_path(self) -> str:
+        """A stale config must fail even when Windows reuses a former lane's port."""
+        self._child_path = "/seam-child/" + uuid.uuid4().hex
+        return self._child_path
+
+    async def _handle_codex_child(self, request: web.Request) -> web.StreamResponse:
+        if (self.engine not in (None, "codex") or not self._child_path
+                or not request.path.startswith(self._child_path + "/v1/")):
+            raise web.HTTPNotFound()
+        url = request.rel_url.with_path(request.path[len(self._child_path):]).with_query(request.query)
+        # Separate per-connection telemetry prevents child IDs, model changes, errors,
+        # and context usage from driving the primary terminal's handoff state machine.
+        child = SeamLoopbackProxy(self.creds, dlp_guard=self.dlp_guard, on_redact=self.on_redact)
+        child.engine = "codex"
+        child._client = self._client
+        child.reserve_request = self.reserve_request
+        parent = self.telemetry
+
+        def record(input_tokens: int, output_tokens: int) -> None:
+            parent.child_calls += 1
+            parent.child_input_tokens += input_tokens
+            parent.child_output_tokens += output_tokens
+            if self.record_tokens:
+                self.record_tokens(input_tokens, output_tokens)
+
+        child.record_tokens = record
+        return await child._handle_any(request.clone(rel_url=url))
+
     async def _handle_any(self, request: web.Request) -> web.StreamResponse:
+        if request.path.startswith("/seam-child/"):
+            return await self._handle_codex_child(request)
         engine = self._request_engine(request.path)
         if not self.creds.connection(engine)[1]:
             raise web.HTTPUnauthorized(text=f"请在 Seam 的 API 设置里配置 {engine} 密钥")
