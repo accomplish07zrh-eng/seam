@@ -44,7 +44,9 @@ def problem(t, prefs):
     if t.get("loop"):
         return "loop", 15
     if state == "error":
-        return "error", 5 if t.get("http") in (400, 401, 403) else 60
+        return "error", 5 if t.get("limitReached") or t.get("http") in (400, 401, 403) else 60
+    if state == "retrying" and t.get("consecutiveErrors", 0) >= 3:
+        return "error", 60
     if t.get("stalled") and t.get("attention"):
         return "stalled", 30
     if (

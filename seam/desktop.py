@@ -446,6 +446,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 self._persist_session_settings()
         if self._cooldown_resume_at:
             stage = "cooldown"
+        elif t.in_flight and t.retrying:
+            stage = "retrying"
         elif t.last_status_code >= 400:
             stage = "error"
         elif self._second_turn_sent or self._closing_interrupt_in_progress:
@@ -465,6 +467,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
             if t.last_limit_reason:
                 attention = True
                 notice = self.handoff_blocked or self.notice or "本段已到上游上限，请使用「请求交接」"
+            elif t.stream_error:
+                notice = "上次响应流中断，尚未收到新回复"
             else:
                 advice = {401:"请检查密钥", 403:"请检查接口权限", 429:"已限流，请稍后重试",
                           502:"上游连接异常，请检查网络或代理", 503:"服务暂不可用，请稍后重试"}
@@ -479,6 +483,11 @@ class DesktopSupervisor(WorkspaceSupervisor):
             self.task["_noProgress"] = True
             attention = True
             notice = f"请求仍在进行，已 {int((time.time()-t.last_activity_ts)//60)} 分钟没有响应数据，未打断"
+        elif stage == "retrying":
+            reason = "上次响应流中断" if t.stream_error else (
+                f"上次请求 HTTP {t.last_status_code}" if t.last_status_code >= 400 else "上次请求未完成"
+            )
+            notice = reason + "，正在等待新回复"
         elif self._part_confirmed_complete:
             if self.task.get("plan", {}).get("assigned") and not self.task["plan"].get("finish"):
                 stage, notice, attention = "waiting", "AI 已收尾，请核对后点击「完成」放行", True
@@ -503,7 +512,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
             attention = not self.task.get("cpu")
             self.task["_noProgress"] = attention
             notice = "子进程仍有 CPU 活动，继续等待" if not attention else "工具调用后 5 分钟没有新输出，请检查命令或授权提示"
-        elif notice.startswith("上游 HTTP ") and t.last_status_code == 200:
+        elif notice.startswith(("上游 HTTP ", "请检查当前档案的密钥或权限")) and t.last_status_code == 200:
             self.notice = notice = ""
         if self.task.get("stalled") and stage == "running" and not notice:
             notice, attention = "持续调用但工作树 10 分钟没有变化，请核对进度。未打断任务", True
@@ -536,7 +545,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
         self.task.update(lifetimeInput=self._past_input + t.total_input_tokens,
                          lifetimeOutput=self._past_output + t.total_output_tokens,
                          title=self.session_title, model=self.session_model, effort=self.session_effort,
-                         attention=attention, inFlight=bool(t.in_flight), http=t.last_status_code, inputTokens=t.total_input_tokens,
+                         attention=attention, inFlight=bool(t.in_flight), http=0 if t.stream_error else t.last_status_code,
+                         streamError=t.stream_error, consecutiveErrors=t.consecutive_errors, inputTokens=t.total_input_tokens,
                          outputTokens=t.total_output_tokens, ready=not self._pending_requirement(),
                          **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
                          tokens=t.last_input_tokens, cachedTokens=t.last_cached_tokens if t.last_input_tokens else None,

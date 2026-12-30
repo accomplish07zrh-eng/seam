@@ -27,7 +27,7 @@ export function Activity(p:{feed:Feed;target:string;tasks:{id:string;title:strin
     setTimeout(()=>{if(copied()===key)copied.set("");},1600);
   }
   const named=computed(()=>p.tasks.filter(t=>!!t.plan?.ref));
-  const labels:Record<string,string>={idle:"就绪",running:"工作中",waiting:"等待中",failed:"失败",completed:"已完成",starting:"启动中",queued:"排队中",rolling:"交接中",cooldown:"冷却中",checking:"验收中",error:"请求异常"};
+  const labels:Record<string,string>={idle:"就绪",running:"工作中",retrying:"重试中",waiting:"等待中",failed:"失败",completed:"已完成",starting:"启动中",queued:"排队中",rolling:"交接中",cooldown:"冷却中",checking:"验收中",error:"请求异常"};
   const liveRef=()=>current()?.plan?.ref||selected();
   const entries=computed(()=>p.feed.rows.filter(r=>(!selected()||r.id===selected()||!!(!r.id&&r.batch&&r.batch===current()?.plan?.batch))&&
     (filter()==="all"||(filter()==="agent"?!["desktop","system"].includes(r.source):filter()===r.source))));

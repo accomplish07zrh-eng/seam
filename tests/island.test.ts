@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { nextAlert, sessionLimit, showApiSettings, status, wave, type Mode, type Row } from "../desktop/islandState.ts";
+import { nextAlert, sessionLimit, showApiSettings, status, tileDetail, wave, type Mode, type Row } from "../desktop/islandState.ts";
 
 test("distinguishes session exhaustion on legacy brokers from auth and request errors",()=>{
   const old={state:"error",http:400,calls:103,notice:"上游已停止本段，请检查进度和交接条件"};
@@ -19,6 +19,16 @@ test("distinguishes session exhaustion on legacy brokers from auth and request e
 
 const base={online:true,connecting:false,items:[] as Row[],output:{},pending:0,paused:false,night:false,joined:false};
 const row=(id:string,state="idle",warning=false)=>({id,title:id,state,warning});
+test("live retry stays visible over output, with the file warning after the request detail",()=>{
+  const task={...row("a","retrying"),inFlight:true,notice:"上次响应流中断，正在等待新回复"};
+  const active={...base,items:[task],output:{a:3}};
+  assert.deepEqual(status(active),{mode:"request",text:"1 路重试中"});
+  assert.equal(status({...active,items:[task,row("b","error",true)]}).mode,"attention");
+  const conflicts=["scene.gd"];
+  assert.equal(tileDetail({...task,conflicts},""),task.notice+"  ·  共同修改 · scene.gd");
+  assert.match(tileDetail({...task,conflicts,state:"error",notice:"HTTP 401"},""),/^HTTP 401/);
+  assert.equal(tileDetail({...task,state:"running"},"正常"),"正常");
+});
 test("connection and problems take precedence over PTY noise",()=>{
   const active={...base,items:[{...row("a","waiting",true),permission:true},row("b","rolling")],output:{a:1,b:2}};
   assert.equal(status({...active,online:false}).mode,"offline");

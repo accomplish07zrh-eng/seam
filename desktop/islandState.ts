@@ -4,6 +4,12 @@ export type Row = {
 };
 type RequestStatus = {state:string; http?:number; notice?:string; calls?:number; limitReached?:boolean};
 
+export function tileDetail(t:RequestStatus & {conflicts?:string[]; gitError?:string; attention?:boolean}, fallback:string) {
+  const conflict=t.conflicts?.length?"共同修改 · "+t.conflicts[0]:"";
+  const notice=t.attention || ["error","failed","retrying","waiting","cooldown"].includes(t.state) ? t.notice : "";
+  return [notice,t.gitError,conflict].filter(Boolean).join("  ·  ") || fallback;
+}
+
 export function sessionLimit(t?:RequestStatus) {
   if(!t || t.state!=="error") return false;
   // Older brokers only expose the HTTP code, request count and stop notice.
@@ -40,6 +46,7 @@ export function status(p:Input):Status {
   if(p.joined)return {mode:"done",text:"交接成功"};
   if(p.paused && count("queued"))return {mode:"paused",text:"排队暂停"};
   if(count("cooldown"))return {mode:"paused",text:count("cooldown")+" 冷却"};
+  if(count("retrying"))return {mode:"request",text:count("retrying")+" 路重试中"};
   if(active.length){
     const intensity=active.reduce((sum,t)=>sum+p.output[t.id],0);
     return {mode:intensity>=3?"busy":"output",text:active.length+" 路有输出",active:active.length};

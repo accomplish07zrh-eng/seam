@@ -11,7 +11,7 @@ import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, FileDialog, Window } from "nsh/desktop";
 import process from "process";
 import { Wall, type Tile } from "./Wall";
-import { nextAlert, sessionLimit, showApiSettings, type Output } from "./islandState";
+import { nextAlert, sessionLimit, showApiSettings, tileDetail, type Output } from "./islandState";
 import { Island, type Memory } from "./Island";
 import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
 import { islandLeft, railWidth, reorder } from "./layout";
@@ -38,7 +38,7 @@ const engines = [
   ["cmd", "CMD"], ["wsl", "WSL"],
 ];
 const states: Record<string,string> = { checking:"验收中",completed:"已完成",waiting: "待处理", running: "工作中", idle: "就绪", rolling: "正在交接",
-  starting: "启动中", queued: "排队中", failed: "启动失败", error: "请求异常", cooldown: "等待重试" };
+  starting: "启动中", queued: "排队中", failed: "启动失败", error: "请求异常", cooldown: "等待重试", retrying: "重试中" };
 const engineInfo = (e: string) => engines.find(r => r[0] === e) || [e,e];
 const isAI = (t: Task) => ["codex", "claude", "gemini"].includes(t.engine);
 const title = (t: Task) => t.label || (t.title === "新会话" ? t.cwd.split(/[\\/]/).pop() : t.title) || t.engine;
@@ -195,7 +195,8 @@ function App() {
     const detail=isAI(t)
       ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
       :engineInfo(t.engine)[1]+"    ·    "+(t.cwd.split(/[\\/]/).pop()||t.cwd);
-    return {id:t.id,title:title(t),engine:t.engine,state:()=>stateLabel(t),detail:t.conflicts?.length?"共同修改 · "+t.conflicts[0]:needsHelp(t)&&t.notice?t.notice:detail,
+    return {id:t.id,title:title(t),engine:t.engine,state:()=>stateLabel(t),detail:tileDetail(t,detail),
+      retrying:t.state==="retrying",
       warning:needsHelp(t),
       fallback:t.notice||(["queued","starting"].includes(t.state)?states[t.state]:"等待终端输出…"),
       output:outputs.get(t.id)!};

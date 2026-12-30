@@ -87,8 +87,8 @@ export function Island(p:{items:Row[];memory:Memory;online:boolean;open:(id:stri
         </View>
       </View>
       <Text class={bright}>{"工作中 "+count("running")+"     静默 "+p.items.filter(t=>t.state==="idle" && !p.output[t.id]).length+"     交接 "+count("rolling")+"     排队 "+count("queued")}</Text>
-      <If when={count("cooldown")+count("completed")+count("starting")>0}>
-        <Text class={muted}>{"冷却 "+count("cooldown")+"     已完成 "+count("completed")+"     启动中 "+count("starting")}</Text>
+      <If when={count("retrying")+count("cooldown")+count("completed")+count("starting")>0}>
+        <Text class={muted}>{"重试 "+count("retrying")+"     冷却 "+count("cooldown")+"     已完成 "+count("completed")+"     启动中 "+count("starting")}</Text>
       </If>
       <If when={p.pending>0}>
         <View class="py-2 px-3 rounded-xl bg-[#363636]" role="button" onPress={()=>{close();p.review();}}>
@@ -123,7 +123,7 @@ export function Island(p:{items:Row[];memory:Memory;online:boolean;open:(id:stri
           <Each of={ranking()} key={t=>t.id}>{t=>
             <View role="button" class="flex-row items-center h-[31px] gap-2 rounded-xl hover:bg-[#333333] px-1" onPress={()=>{close();p.open(t().id);}}>
               <Text class={"flex-1 "+bright} style={{numberOfLines:1}}>{t().title}</Text>
-              <Text class={muted}>{!p.online?"":p.output[t().id]?"有输出":t().inFlight?"请求中":""}</Text>
+              <Text class={muted}>{!p.online?"":t().state==="retrying"?"重试中":p.output[t().id]?"有输出":t().inFlight?"请求中":""}</Text>
               <Text class={muted}>{size(t().rss||0)}</Text>
             </View>}
           </Each>

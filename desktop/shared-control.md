@@ -2,6 +2,10 @@
 
 Use the local Seam Desktop broker to work alongside a person and other agents. All clients can see and operate the same terminals. No client owns a task. Windows and stdio clients may disconnect while the broker keeps working. Use a trusted local account and the same Seam home. The broker can run commands and spend model credits.
 
+## Request recovery
+
+`status` and `get` report `state: "retrying"` when a new inference is in flight after a failure. Wait for its result. A stream failure without an HTTP status sets `streamError` and reports `http: 0`. A successful response resets `consecutiveErrors`. A single active retry stays quiet. Three or more consecutive failures that persist through retries for a minute can wake a watcher. Authentication errors and session limits remain actionable.
+
 ## Named runs
 
 For shared work start with `seam control schema` or `seam control schema dispatch`. Schema discovery works offline. Use a unique, stable name for each run. The same name and plan recover existing IDs even after reconnecting. Reusing a name with changed work is rejected. Use `runs` to recover names. Keep names free of secrets.

@@ -203,6 +203,8 @@ class Activity:
                     "idle": "已就绪",
                     "waiting": "等待处理",
                     "running": "工作中",
+                    "retrying": "重试中",
+                    "cooldown": "等待重试",
                     "rolling": "正在交接",
                     "failed": "启动失败",
                     "error": "请求异常",
@@ -274,6 +276,7 @@ class Control:
             "id engine title cwd state sid part pid model effort revision creator lastActor calls tokens "
             "cachedTokens cacheRate manual automatic agentTurns users tools replies inFlight notice "
             "permission loop stalled attention checkState checkNote budgetKey budgetSummary branch http "
+            "limitReached streamError consecutiveErrors "
             "verifiedHead reviewOf reviewId auto limit softCalls softTokens goalEnabled label pendingInstruction instructionError"
         )
         data = {k: task[k] for k in fields.split() if k in task}
@@ -369,7 +372,7 @@ class Control:
             or t.get("permission")
             or t.get("loop")
             or t.get("budgetKey")
-            or t["state"] not in ("idle", "waiting", "running")
+            or t["state"] not in ("idle", "waiting", "running", "retrying")
             or t.get("checkState") in ("checking", "requested", "repair")
         ):
             raise ValueError("终端有草稿或需先处理当前状态")

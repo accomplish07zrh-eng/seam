@@ -100,6 +100,9 @@ class ProxyTelemetrySnapshot:
     ws_connected: bool = False
     retry_after: float = 0
     last_status_code: int = 0
+    retrying: bool = False
+    stream_error: bool = False
+    consecutive_errors: int = 0
     last_error: str | None = None
     last_limit_reason: str | None = None
     last_activity_ts: float = 0.0
@@ -344,6 +347,14 @@ class SeamLoopbackProxy:
             except Exception:
                 pass
 
+    def _begin_inference(self) -> None:
+        t = self.telemetry
+        t.in_flight += 1
+        t.last_activity_ts = time.time()
+        # Only a subsequent request qualifies. The failing request may still be draining.
+        t.retrying = t.last_status_code >= 400 and not t.last_limit_reason and t.last_status_code not in (401, 403)
+        self._emit_telemetry()
+
     def _record_usage(self, *, input_tokens: int, cached_tokens: int, output_tokens: int) -> None:
         if self.record_tokens:
             self.record_tokens(max(0, input_tokens), max(0, output_tokens))
@@ -353,7 +364,13 @@ class SeamLoopbackProxy:
         self.telemetry.total_input_tokens += max(0, input_tokens)
         self.telemetry.total_cached_tokens += max(0, cached_tokens)
         self.telemetry.total_output_tokens += max(0, output_tokens)
+        self._record_success()
+
+    def _record_success(self) -> None:
         self.telemetry.last_status_code = 200
+        self.telemetry.retrying = self.telemetry.stream_error = False
+        self.telemetry.consecutive_errors = 0
+        self.telemetry.retry_after = 0
         self.telemetry.last_error = None
         self.telemetry.last_limit_reason = None
         self.telemetry.last_activity_ts = time.time()
@@ -387,13 +404,18 @@ class SeamLoopbackProxy:
             except (ValueError, TypeError, OverflowError):
                 pass
 
-    def _record_error(self, status_code: int, body_text: str) -> None:
+    def _record_error(self, status_code: int, body_text: str, *, stream=False) -> None:
         safe_txt = body_text
         for secret_key in self.creds.all_secret_keys():
             safe_txt = safe_txt.replace(secret_key, "[REDACTED:seam_upstream_key]")
         safe_txt = redact_text(safe_txt)
         limit_reason = detect_upstream_limit_reason(safe_txt)
         self.telemetry.last_status_code = status_code
+        self.telemetry.retrying = False
+        self.telemetry.stream_error = stream
+        self.telemetry.consecutive_errors += 1
+        if stream:
+            self.telemetry.retry_after = 0
         self.telemetry.last_error = safe_txt[:600]
         self.telemetry.last_limit_reason = limit_reason
         self.telemetry.last_activity_ts = time.time()
@@ -604,11 +626,20 @@ class SeamLoopbackProxy:
                 if isinstance(usage, dict):
                     eff_in, cached, out = compute_openai_context_tokens(usage)
                     self._record_usage(input_tokens=eff_in, cached_tokens=cached, output_tokens=out)
+                else:
+                    self._record_success()
             return
         if etype in ("response.failed", "error"):
+            if skip_usage:
+                return
             self.telemetry.last_response_has_tool_call = False
             err_txt = json.dumps(evt, ensure_ascii=False)
-            self._record_error(400, err_txt)
+            status = evt.get("status")
+            if isinstance(status, int) and 400 <= status <= 599:
+                self._record_error(status, err_txt)
+            else:
+                # A stream failure is not evidence of an HTTP 400 (bad request).
+                self._record_error(502, err_txt, stream=True)
             return
 
         # Anthropic Messages SSE events (`message_start` -> `message_delta` -> `message_stop`)
@@ -641,6 +672,8 @@ class SeamLoopbackProxy:
                         cached_tokens=anthropic_state.get("cached", 0),
                         output_tokens=anthropic_state.get("out", 0),
                     )
+                else:
+                    self._record_success()
             anthropic_state.clear()
             return
 
@@ -720,6 +753,7 @@ class SeamLoopbackProxy:
         headers = self._build_upstream_headers(request, is_ws=True)
         self._observe_thread_identity(headers=request.headers)
         anthropic_state: dict[str, int] = {}
+        pending_requests = 0
         try:
             async with self._client.ws_connect(
                 ws_url, headers=headers, protocols=protocols or (), max_msg_size=64 * 1024 * 1024
@@ -729,6 +763,7 @@ class SeamLoopbackProxy:
                 self._emit_telemetry()
 
                 async def _client_to_upstream() -> None:
+                    nonlocal pending_requests
                     async for msg in client_ws:
                         if msg.type == WSMsgType.TEXT:
                             out_txt, is_create = self._maybe_scrub_ws_text(msg.data)
@@ -736,8 +771,8 @@ class SeamLoopbackProxy:
                                 if self.reserve_request and (reason := self.reserve_request()):
                                     await client_ws.send_json(dict(type="error", error=dict(code="budget_exhausted", message=reason)))
                                     continue
-                                self.telemetry.in_flight += 1
-                                self._emit_telemetry()
+                                pending_requests += 1
+                                self._begin_inference()
                             await upstream_ws.send_str(out_txt)
                         elif msg.type == WSMsgType.BINARY:
                             if self.reserve_request:
@@ -749,6 +784,7 @@ class SeamLoopbackProxy:
                             break
 
                 async def _upstream_to_client() -> None:
+                    nonlocal pending_requests
                     last_stream_ts = 0.0
                     async for msg in upstream_ws:
                         if msg.type == WSMsgType.TEXT:
@@ -764,7 +800,8 @@ class SeamLoopbackProxy:
                                         self._inspect_protocol_event(evt, anthropic_state)
                                     finally:
                                         # Publish completion only after the final tool flag and usage are known.
-                                        if etype in ("response.completed", "response.done", "response.failed", "error"):
+                                        if pending_requests and etype in ("response.completed", "response.done", "response.failed", "error"):
+                                            pending_requests -= 1
                                             self.telemetry.in_flight = max(0, self.telemetry.in_flight - 1)
                                             self._emit_telemetry()
                             except Exception:
@@ -786,13 +823,16 @@ class SeamLoopbackProxy:
                         d.result()
                     except asyncio.CancelledError:
                         pass
+                if pending_requests and t2 in done and t1 not in done and not client_ws.closed:
+                    self._record_error(502, "Upstream closed before completion", stream=True)
         except Exception as exc:
-            self._record_error(502, f"WebSocket upstream error: {exc}")
+            self._record_error(502, f"WebSocket upstream error: {exc}", stream=True)
             if not client_ws.closed:
                 await client_ws.close(code=1011, message=b"upstream error")
         finally:
             self.telemetry.ws_connected = False
-            self.telemetry.in_flight = 0
+            # A reconnect may already have a new request on another socket.
+            self.telemetry.in_flight = max(0, self.telemetry.in_flight - pending_requests)
             self._emit_telemetry()
         return client_ws
 
@@ -857,11 +897,13 @@ class SeamLoopbackProxy:
             data=body_bytes,
             allow_redirects=False,
         ) as upstream:
-            self._http_status(upstream)
+            if not is_micro:
+                self._http_status(upstream)
             if upstream.status >= 400:
                 err_bytes = await upstream.read()
                 err_text = err_bytes.decode("utf-8", errors="replace")
-                self._record_error(upstream.status, err_text)
+                if not is_micro:
+                    self._record_error(upstream.status, err_text)
                 err_msg = err_text
                 try:
                     ej = json.loads(err_text)
@@ -899,8 +941,8 @@ class SeamLoopbackProxy:
                 tail = translator.finish()
                 if tail:
                     await stream_resp.write(tail)
-                if translator.error_text:
-                    self._record_error(400, translator.error_text)
+                if translator.error_text and not is_micro:
+                    self._record_error(502, translator.error_text, stream=True)
                 elif not is_micro and translator.saw_usage:
                     self.telemetry.last_response_has_tool_call = translator.has_tool_call
                     self._record_usage(
@@ -939,7 +981,8 @@ class SeamLoopbackProxy:
             payload, custom, namespaces = chat_request(engine, body, model, stream)
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             message = "Chat Completions 无法转换此内容或工具，请使用原生格式"
-            self._record_error(400, message)
+            if not is_micro:
+                self._record_error(400, message)
             return web.json_response({"error":{"message":message}}, status=400)
         base, key = self.creds.connection(engine)
         headers = {"Authorization":"Bearer "+key, "Accept-Encoding":"identity",
@@ -949,10 +992,12 @@ class SeamLoopbackProxy:
         try:
             async with self._client.post(base+"/v1/chat/completions", json=payload, headers=headers,
                                          allow_redirects=False) as upstream:
-                self._http_status(upstream)
+                if not is_micro:
+                    self._http_status(upstream)
                 if upstream.status != 200:
                     status = upstream.status if upstream.status >= 400 else 502
-                    self._record_error(status, (await upstream.content.read(8192)).decode(errors="replace"))
+                    if not is_micro:
+                        self._record_error(status, (await upstream.content.read(8192)).decode(errors="replace"))
                     return web.json_response({"error":{"message":f"Chat Completions 返回 HTTP {upstream.status}"}}, status=status)
                 if stream:
                     downstream = web.StreamResponse(headers={"Content-Type":"text/event-stream", "Cache-Control":"no-cache"})
@@ -973,7 +1018,8 @@ class SeamLoopbackProxy:
                 await downstream.write(tail)
         except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
             error = dict(message="Chat Completions 请求中断或响应格式不完整", code="upstream_error")
-            self._record_error(502, error["message"])
+            if not is_micro:
+                self._record_error(502, error["message"])
             if downstream is None:
                 return web.json_response(dict(error=error), status=502)
             with contextlib.suppress(ConnectionError):
@@ -1034,9 +1080,7 @@ class SeamLoopbackProxy:
                     headers.pop(k, None)
 
         if is_inference:
-            self.telemetry.in_flight += 1
-            self.telemetry.last_activity_ts = time.time()
-            self._emit_telemetry()
+            self._begin_inference()
 
         anthropic_state: dict[str, int] = {}
         gemini_state: dict[str, int] | None = {} if is_gemini_gen else None
@@ -1064,7 +1108,8 @@ class SeamLoopbackProxy:
                     for k, v in upstream.headers.items()
                     if k.lower() not in _HOP_BY_HOP
                 }
-                self._http_status(upstream)
+                if is_inference:
+                    self._http_status(upstream)
 
                 if upstream.status >= 400:
                     err_bytes = await upstream.read()
@@ -1084,7 +1129,8 @@ class SeamLoopbackProxy:
                         return await self._handle_anthropic_via_responses(
                             request, parsed_anth_payload, is_micro=is_micro
                         )
-                    self._record_error(upstream.status, err_decoded)
+                    if is_inference:
+                        self._record_error(upstream.status, err_decoded)
                     return web.Response(status=upstream.status, headers=resp_headers, body=err_bytes)
 
                 ctype = upstream.headers.get("Content-Type", "").lower()
@@ -1102,12 +1148,12 @@ class SeamLoopbackProxy:
                             self.telemetry.last_activity_ts = now_s
                         sse_buf += chunk.decode("utf-8", errors="replace")
                         sse_buf = self._inspect_sse_buffer(
-                            sse_buf, anthropic_state, gemini_state, skip_usage=is_micro
+                            sse_buf, anthropic_state, gemini_state, skip_usage=not is_inference
                         )
                         await stream_resp.write(chunk)
                     if sse_buf:
                         self._inspect_sse_buffer(
-                            sse_buf + "\n", anthropic_state, gemini_state, skip_usage=is_micro
+                            sse_buf + "\n", anthropic_state, gemini_state, skip_usage=not is_inference
                         )
                     if gemini_state and gemini_state.get("seen") and not is_micro:
                         self.telemetry.last_response_has_tool_call = bool(gemini_state.get("tool_use", 0))
@@ -1141,7 +1187,8 @@ class SeamLoopbackProxy:
                         pass
                 return web.Response(status=upstream.status, headers=resp_headers, body=data)
         except Exception as exc:
-            self._record_error(502, f"HTTP upstream proxy error: {exc}")
+            if is_inference:
+                self._record_error(502, f"HTTP upstream proxy error: {exc}")
             return web.json_response({"error": {"message": f"seam proxy error: {exc}"}}, status=502)
         finally:
             if is_inference:

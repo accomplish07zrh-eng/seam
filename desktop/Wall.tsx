@@ -5,7 +5,7 @@ import { layout, type Band } from "./layout";
 
 export type Tile = {
   id:string; title:string; engine:string; state:()=>string; warning:boolean;
-  detail:string; fallback:string; output:Signal<string>;
+  detail:string; fallback:string; output:Signal<string>; retrying?:boolean;
 };
 
 type Actions={
@@ -30,7 +30,7 @@ function TileView(p:Actions & {item:Tile;lines:number}){
       <View class="flex-1" role="button" onPress={e=>p.open(p.item.id,e.pagePosition.x,e.pagePosition.y)}>
         <Text style={{numberOfLines:1}} class="text-[13px] font-semibold text-white">{p.item.title}</Text>
       </View>
-      <If when={!p.compact || p.item.warning}><Text style={{fontSize:11,color:p.item.warning?"#ffc09a":"#cdcdcd"}}>{p.item.state()}</Text></If>
+      <If when={!p.compact || p.item.warning || p.item.retrying}><Text style={{fontSize:11,color:p.item.warning?"#ffc09a":"#cdcdcd"}}>{p.item.state()}</Text></If>
       <View role="button" accessibilityLabel={pinned()?"取消固定":"固定到左上角"} onPress={()=>p.fix(pinned()?"":p.item.id)}
         class="h-[25px] w-[32px] rounded-full items-center justify-center hover:bg-[#595959]" style={{backgroundColor:pinned()?"#fafafa":"#303030"}}>
         <Text style={{fontSize:11,color:pinned()?"#171717":"#efefef"}}>{pinned()?"取消":"固定"}</Text>
@@ -40,7 +40,7 @@ function TileView(p:Actions & {item:Tile;lines:number}){
       tooltip={<Tooltip delay={600} class="bg-[#202020] w-[388px] rounded-[22px] p-4 gap-2" style={{boxShadow:"0px 10px 32px #00000040"}}>
         <Text class="text-white text-[15px] font-semibold" style={{numberOfLines:1}}>{p.item.title+"   ·   "+p.item.state()}</Text>
         <Each of={output().slice(-10)}>{line=><Text style={{numberOfLines:1,fontSize:13,fontFamily:"Consolas",color:"#eeeeee"}}>{line()}</Text>}</Each>
-        <Text class="text-[#bbbbbb] text-[12px]" style={{numberOfLines:1}}>{p.item.detail}</Text>
+        <Text class="text-[#bbbbbb] text-[12px]" style={{numberOfLines:3}}>{p.item.detail}</Text>
       </Tooltip>}
       onPress={e=>{
         clearTimeout(click);
