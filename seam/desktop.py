@@ -616,6 +616,7 @@ class Broker:
         self.tasks = {}
         self.supervisors = {}
         self.clients = {}
+        self.state_queues = {}
         self.watchers = {}
         self.pulse_clients = set()
         self.pulses = {}
@@ -1114,9 +1115,30 @@ class Broker:
                     group["cost"] = round(group["cost"] + row.get("cost", 0), 4)
         return list(groups.values())
 
-    async def publish(self):
-        prev = {}
+    async def send_state(self, ws, queue):
+        """Each window drains only its newest snapshot. Never wait on a window in the scheduler."""
+        previous = None
         previous_output = {}
+        sent_at = 0.0
+        try:
+            while not ws.closed:
+                raw, output = await queue.get()
+                queue.task_done()
+                if raw != previous or time.monotonic() - sent_at >= 4:
+                    await asyncio.wait_for(ws.send_str(raw), 2)
+                    previous, sent_at = raw, time.monotonic()
+                if ws in self.pulse_clients and output != previous_output:
+                    await asyncio.wait_for(ws.send_json(dict(type="pulse", lanes=output)), 2)
+                    previous_output = output
+        except (asyncio.TimeoutError, RuntimeError, ConnectionError):
+            pass
+        finally:
+            # A transport can cancel its writer even while the reader is still open.
+            if ws in self.state_queues and not ws.closed:
+                with contextlib.suppress(asyncio.TimeoutError, RuntimeError, ConnectionError):
+                    await asyncio.wait_for(ws.close(), 2)
+
+    async def publish(self):
         while True:
             m = memory()
             if m:
@@ -1173,21 +1195,11 @@ class Broker:
             elif time.monotonic() - self.last_active > (240 if self.services else 90):
                 self.done.set()
             output = self.recent_output(time.monotonic())
-            for ws in list(self.clients):
-                if not ws.closed and raw != prev.get(ws):
-                    try:
-                        await asyncio.wait_for(ws.send_str(raw), 2)
-                        prev[ws] = raw
-                    except (asyncio.TimeoutError, RuntimeError, ConnectionError):
-                        await ws.close()
-                if ws in self.pulse_clients and not ws.closed and output != previous_output.get(ws, {}):
-                    try:
-                        await asyncio.wait_for(ws.send_json(dict(type="pulse", lanes=output)), 2)
-                        previous_output[ws] = output
-                    except (asyncio.TimeoutError, RuntimeError, ConnectionError):
-                        await ws.close()
-            previous_output = {w:r for w,r in previous_output.items() if w in self.pulse_clients}
-            prev = {w: r for w, r in prev.items() if w in self.clients}
+            for queue in self.state_queues.values():
+                if queue.full():
+                    queue.get_nowait()
+                    queue.task_done()
+                queue.put_nowait((raw, output))
             await asyncio.sleep(.35)
 
     async def worker(self):
@@ -2053,6 +2065,7 @@ class Broker:
             raise web.HTTPForbidden()
         ws = web.WebSocketResponse(heartbeat=25,max_msg_size=12*1024*1024)
         await ws.prepare(request)
+        writer = None
         try:
             hello = await ws.receive_json(timeout=5)
             if not isinstance(hello, dict) or not secrets.compare_digest(hello.get("key", ""), self.key):
@@ -2071,6 +2084,8 @@ class Broker:
             await ws.send_json(dict(type="defaults",sharedControl=True,fleet=True, providerTools=True, historyTools=True, loggedHandoffs=True, batchV2=True, workflows=True, engineering=True, settings=desktop_defaults(self.home), studio=True,
                                     shortcuts=self.studio.options.get("shortcuts",{}),layout=self.studio.layouts.get(scope,{} if scope else self.studio.layout)))
             self.clients[ws] = set()
+            queue = self.state_queues[ws] = asyncio.Queue(maxsize=1)
+            writer = asyncio.create_task(self.send_state(ws, queue))
             if hello.get("pulse"):
                 self.pulse_clients.add(ws)
             if self.studio.sessions:
@@ -2100,6 +2115,10 @@ class Broker:
         finally:
             if ws in self.checks:
                 self.checks.pop(ws).cancel()
+            if writer is not None:
+                self.state_queues.pop(ws, None)
+                writer.cancel()
+                await asyncio.gather(writer, return_exceptions=True)
             self.pulse_clients.discard(ws)
             self.scopes.pop(ws,None)
             self.searches.pop(ws,None)

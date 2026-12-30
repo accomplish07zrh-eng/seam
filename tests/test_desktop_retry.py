@@ -128,3 +128,55 @@ def test_socket_disconnect_and_reconnect_without_usage(tmp_path):
                 assert len(sent) == 1 and proxy.telemetry.api_calls == 0
 
     asyncio.run(run())
+
+
+def test_cancelled_window_does_not_stop_scheduler_or_other_windows(tmp_path):
+    import json
+    from seam.desktop import Broker
+
+    async def run():
+        broker = Broker(tmp_path)
+        blocked = asyncio.Event()
+        messages = asyncio.Queue()
+
+        class Window:
+            closed = False
+
+            async def send_str(self, data):
+                if self is slow:
+                    await blocked.wait()
+                    raise asyncio.CancelledError()
+                await messages.put(json.loads(data)["tasks"][0]["state"])
+
+            async def close(self):
+                self.closed = True
+
+        slow, fast = Window(), Window()
+        task = dict(id="a", plan={}, title="lane", state="running")
+        broker.tasks["a"] = task
+        writers = []
+        for ws in (slow, fast):
+            queue = broker.state_queues[ws] = asyncio.Queue(maxsize=1)
+            writers.append(asyncio.create_task(broker.send_state(ws, queue)))
+        publisher = asyncio.create_task(broker.publish())
+        try:
+            for state in ("running", "retrying", "waiting"):
+                task["state"] = state
+                assert await asyncio.wait_for(messages.get(), 3) == state
+            queue = broker.state_queues[slow]
+            assert queue.qsize() == 1
+            assert json.loads(queue.get_nowait()[0])["tasks"][0]["state"] == "waiting"
+            blocked.set()
+            await until(lambda: slow.closed)
+            task["state"] = "completed"
+            assert await asyncio.wait_for(messages.get(), 3) == "completed"
+            assert broker.control.activity.states["a"][0] == "completed"
+            assert not publisher.done()
+        finally:
+            for job in [publisher, *writers]:
+                job.cancel()
+            await asyncio.gather(publisher, *writers, return_exceptions=True)
+            broker.tasks.clear()
+            await broker.close()
+
+    asyncio.run(run())

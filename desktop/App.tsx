@@ -11,6 +11,7 @@ import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { Application, FileDialog, Window } from "nsh/desktop";
 import process from "process";
 import { Wall, type Tile } from "./Wall";
+import { taskFeed } from "./taskFeed";
 import { nextAlert, sessionLimit, showApiSettings, tileDetail, type Output } from "./islandState";
 import { Island, type Memory } from "./Island";
 import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
@@ -191,7 +192,7 @@ function App() {
   const connected=new Set<string>();
   const overview=signal(true), paused=signal(false);
   const outputs=new Map<string, Tile["output"]>();
-  const stateLabel=(t:Task)=>!online()?"已断线":sessionLimit(t)?"已达会话上限":t.turnReviewPending?"短任务待复核":t.state==="idle" && output()[t.id]?"有输出":states[t.state]||t.state;
+  const stateLabel=(t:Task)=>!online()?"已断线":sessionLimit(t)?"已达会话上限":t.turnReviewPending?"短任务待复核":t.state==="waiting" && t.checkState==="requested"?"待验收":t.state==="idle" && output()[t.id]?"有输出":states[t.state]||t.state;
   const tiles=computed<Tile[]>(()=>filtered().map(t=>{
     const detail=isAI(t)
       ?"第 "+t.part+" 段   ·   上下文 "+pct(t)+"%   ·   "+(t.calls||0)+" 次请求"
@@ -276,10 +277,60 @@ function App() {
     if(next==="night" || next==="new" || next==="settings")send("report");
     if(next==="history") send("history");
   }
+  function updateTasks(rows:Task[]){
+    const ids=new Set(rows.map(t=>t.id));
+    for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
+    for(const t of rows) if(!outputs.has(t.id)) outputs.set(t.id,signal(""));
+    tasks.set(rows);
+    if (first || restoreView) {
+      const s=restoreView||initial;
+      if(s.primary && ids.has(s.primary)){
+        primary.set(s.primary);
+        secondary.set(s.secondary && ids.has(s.secondary)?s.secondary:"");
+      }
+      if(rows.length)page.set(s.terminal && primary()?"terminal":"studio");
+      first=false;restoreView=undefined;
+    }
+    if (primary() && !ids.has(primary()) && lastDeveloper && ids.has(lastDeveloper)){
+      primary.set(lastDeveloper);secondary.set("");
+    }
+    lastDeveloper=rows.find(t=>t.id===primary())?.reviewOf||"";
+    if (secondary() && !tasks().some(t=>t.id===secondary())) secondary.set("");
+    if (primary() && !rows.some(t=>t.id===primary())) {
+      primary.set(secondary());secondary.set("");if(!primary() && (page()==="terminal" || page()==="record")) go(rows.length?"studio":"new");
+    }
+  }
+  const syncNote=signal("");
+  async function readLocal(signal:AbortSignal, id?:string){
+    const response=await fetch("http://127.0.0.1:"+env.SEAM_DESKTOP_PORT+"/control",{
+      method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+env.SEAM_DESKTOP_KEY},
+      body:JSON.stringify({type:id?"get":"list",id,source:"cli",actor:"Seam Desktop"}),signal,redirect:"error"
+    });
+    if(!response.ok)throw Error();
+    return response.json();
+  }
+  const feedHealth=taskFeed(async signal=>{
+    const data=await readLocal(signal);
+    if(!Array.isArray(data.tasks))throw Error();
+    const known=new Map(tasks().map(t=>[t.id,t]));
+    // A newly opened window may never have received a full snapshot. Restore
+    // the plan once so verification keeps its reviewer and confirmation rules.
+    return Promise.all((data.tasks as Task[]).map(async t=>{
+      const old=known.get(t.id);
+      const info=old?.plan && old.sid===t.sid?old:await readLocal(signal,t.id);
+      return {...t,plan:info.plan,goal:info.goal??""} as Task;
+    }));
+  },rows=>{
+    output.set({});
+    updateTasks(rows);
+  },text=>syncNote.set(text));
+  const poll=setInterval(()=>{if(online() && shared())void feedHealth.check();},2000);
+  cleanup(()=>clearInterval(poll));
   function message(raw:string) {
     const m=JSON.parse(raw);
     if(m.receipt)outstanding.delete(m.receipt);
     if (m.type==="defaults") {
+      feedHealth.pushed();
       shared.set(!!m.sharedControl);
       engineering.set(!!m.engineering);workflows.set(!!m.workflows);modern.set(!!m.batchV2);fleet=!!m.fleet;loggedHandoffs.set(!!m.loggedHandoffs);toolsEnabled.set(!!m.providerTools && !!m.historyTools);
       if(first)bindings.set({...keys,...m.shortcuts});
@@ -308,28 +359,10 @@ function App() {
     } else if (m.type==="tasks") {
       notifications.set(m.notifications||0);
       if(shared()&&page()==="activity"&&m.activityCursor!==feed().cursor)send("activity");
-      const ids=new Set(m.tasks.map((t:Task)=>t.id));
-      for(const id of outputs.keys()) if(!ids.has(id)) outputs.delete(id);
-      for(const t of m.tasks) if(!outputs.has(t.id)) outputs.set(t.id,signal(""));
+      feedHealth.pushed();
       night.set(!!m.night);queuePaused.set(!!m.pausedQueue);
-      groupsInfo.set(m.batches||[]);tasks.set(m.tasks); memory.set(m.memory);warning.set(m.warning||"");today.set(m.today||0);
-      if (first || restoreView) {
-        const s=restoreView||initial;
-        if(s.primary && ids.has(s.primary)){
-          primary.set(s.primary);
-          secondary.set(s.secondary && ids.has(s.secondary)?s.secondary:"");
-        }
-        if(m.tasks.length)page.set(s.terminal && primary()?"terminal":"studio");
-        first=false;restoreView=undefined;
-      }
-      if (primary() && !ids.has(primary()) && lastDeveloper && ids.has(lastDeveloper)){
-        primary.set(lastDeveloper);secondary.set("");
-      }
-      lastDeveloper=(m.tasks.find((t:Task)=>t.id===primary()) as Task|undefined)?.reviewOf||"";
-      if (secondary() && !tasks().some(t=>t.id===secondary())) secondary.set("");
-      if (primary() && !m.tasks.some((t:Task)=>t.id===primary())) {
-        primary.set(secondary());secondary.set("");if(!primary() && (page()==="terminal" || page()==="record")) go(m.tasks.length?"studio":"new");
-      }
+      groupsInfo.set(m.batches||[]);memory.set(m.memory);warning.set(m.warning||"");today.set(m.today||0);
+      updateTasks(m.tasks);
     } else if(m.type==="recovery"){
       headReview.set(null);pending.set(m.rows);
       if(m.started.length){
@@ -398,12 +431,12 @@ function App() {
     ws.onopen=()=>send("hello",{key:env.SEAM_DESKTOP_KEY,workspace:env.SEAM_DESKTOP_CWD,pulse:true});
     ws.onmessage=e=>message(String(e.data));
     ws.onerror=e=>error.set(e.message);
-    ws.onclose=()=>{creating.set(false);planning.set("");online.set(false);connections.set([]);probe.set(null);today.set(-1);connecting.set(false);output.set({}); subscribed=""; connected.clear();first=true;
+    ws.onclose=()=>{feedHealth.pushed();creating.set(false);planning.set("");online.set(false);connections.set([]);probe.set(null);today.set(-1);connecting.set(false);output.set({}); subscribed=""; connected.clear();first=true;
       if(!closed) { error.set((outstanding.size?"有操作尚未确认，请核对，未自动重发。":"")+"正在重连，当前画面已暂停。若后台已退出，请重新打开 Seam 核对工作区。"); retry=setTimeout(connect,2000); }
     };
   }
   effect(()=>{visible();subscribe();});
-  wsClose=()=>{closed=true;clearTimeout(retry);clearTimeout(joinTimer);ws?.close();};
+  wsClose=()=>{feedHealth.pushed();closed=true;clearTimeout(retry);clearTimeout(joinTimer);ws?.close();};
   cleanup(wsClose);
   connect();
 
@@ -500,7 +533,7 @@ function App() {
           <If when={task()?.reviewOf}><Button tight label="返回开发任务" run={()=>openTask(task()!.reviewOf!)}/>
             <Text class="text-[12px] text-[#dedede]">独立审查中 · 仅供查看，原任务可取消</Text></If>
           <If when={task()?.plan?.strict&&!!task()?.pid}>
-            <Button tight label={task()?.state==="checking"?"取消验收":confirm()==="verify-"+id?"确认验收并消耗额度":task()?.checkState?"重新验收":"开始验收"}
+            <Button tight label={task()?.state==="checking"?"取消验收":confirm()==="verify-"+id?"确认验收并消耗额度":task()?.checkState && task()?.checkState!=="requested"?"重新验收":"开始验收"}
               run={()=>{
                 if(task()?.state==="checking"){send("cancel_lane",{id});return;}
                 if(task()?.plan?.reviewer&&confirm()!=="verify-"+id){confirm.set("verify-"+id);return;}
@@ -883,6 +916,7 @@ function App() {
       </If>
       <Button tight={tight()} label="＋ 新建" hot run={()=>go("new")}/>
     </View>
+    <If when={syncNote()}><Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{syncNote()}</Text></If>
     <If when={warning() || (online() && (!studio() || !loggedHandoffs() || !modern() || !workflows() || !engineering()) && receivedDefaults)}>
       <Text class="mx-4 py-2 text-[13px] text-[#9e4131]">{warning()||"旧后台仍在运行，部分工作流功能暂不可用。任务结束后关闭所有窗口，等待 90 秒再打开即可启用新版。"}</Text>
     </If>

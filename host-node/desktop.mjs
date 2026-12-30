@@ -27,7 +27,7 @@ function preview(slot) {
     if (!watched.has(slot.id) || sessions.get(slot.id) !== slot || !slot.live) return;
     const buffer = slot.live.screen.buffer.active;
     const lines = [];
-    for (let i = buffer.length - 1; i >= buffer.baseY && lines.length < 10; --i) {
+    for (let i = buffer.length - 1; i >= buffer.baseY && lines.length < 32; --i) {
       const text = buffer.getLine(i)?.translateToString(true).trim();
       if (text && !/^[─━═╭╮╰╯│ ]+$/.test(text)) lines.unshift(text);
     }
