@@ -171,6 +171,7 @@ function spawn(slot, cmd) {
 }
 
 function handle(cmd) {
+  if (cmd.type === "ping") return send("", "pong");
   if (cmd.type === "watch") {
     const next = new Set(cmd.ids);
     for(const slot of sessions.values())slot.slow=cmd.slow;

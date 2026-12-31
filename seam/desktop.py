@@ -618,6 +618,8 @@ class Broker:
         self.previews = {}
         self.node = None
         self.hosts = []
+        self.host_seen = {}
+        self.stalled = set()
         self.host_guards = {}
         self.owners = {}
         self.receipts = {}
@@ -667,6 +669,25 @@ class Broker:
         self.hosts.append(host)
         self.jobs.append(asyncio.create_task(self._run_job(lambda: self.read_host(host))))
         return host
+
+    async def responsive(self, host, timeout=3):
+        """A host blocked inside the native terminal library stays alive but never reads stdin."""
+        since = time.monotonic()
+        if since - self.host_seen.get(host, 0) < 1:
+            return True
+        host.stdin.write(b'{"type":"ping","id":""}\n')
+        while host.returncode is None and time.monotonic() - since < timeout:
+            if self.host_seen.get(host, 0) >= since:
+                return True
+            await asyncio.sleep(.05)
+        self.stalled.add(host)
+        return False
+
+    async def pick_host(self):
+        owned = list(self.owners.values())
+        free = [h for h in self.hosts if h.returncode is None and owned.count(h) < 4]
+        ready = await asyncio.gather(*(self.responsive(h) for h in free))
+        return next((h for h, ok in zip(free, ready) if ok), None) or await self.new_host()
 
     async def _run_job(self, run):
         while not self.done.is_set():
@@ -785,8 +806,7 @@ class Broker:
             payload.update(self.tasks[task_id].get("size", {}))
             async with self.spawn_lock:
                 if task_id not in self.owners:
-                    host = next((h for h in self.hosts if h.returncode is None and
-                                 list(self.owners.values()).count(h) < 4), None) or await self.new_host()
+                    host = await self.pick_host()
                     if task_id not in self.tasks:
                         return
                     self.owners[task_id] = host
@@ -796,7 +816,7 @@ class Broker:
             payload["attached"] = any(task_id in active for active in self.clients.values())
         if payload["type"]=="watch":
             payload["slow"]=launch_delay(memory())>.12
-        targets = list(self.hosts) if payload["type"] in ("watch","search") else [self.owners.get(task_id)]
+        targets = [h for h in self.hosts if h not in self.stalled] if payload["type"] in ("watch","search") else [self.owners.get(task_id)]
         for host in targets:
             if host and host.returncode is None:
                 host.stdin.write((json.dumps(dict(payload, id=task_id), ensure_ascii=False) + "\n").encode())
@@ -807,6 +827,8 @@ class Broker:
     async def read_host(self, host):
         try:
             async for line in host.stdout:
+                self.host_seen[host] = time.monotonic()
+                self.stalled.discard(host)
                 msg = json.loads(line)
                 tid, kind = msg["id"], msg["type"]
                 if kind == "pulse":
@@ -887,6 +909,8 @@ class Broker:
             if host not in self.hosts:
                 return
             self.hosts.remove(host)
+            self.host_seen.pop(host, None)
+            self.stalled.discard(host)
             guard = self.host_guards.pop(host,None)
             if guard:
                 guard.close()
@@ -1327,6 +1351,9 @@ class Broker:
         task = self.tasks.pop(tid, None)
         if task is None:
             return
+        # The same id may be reopened while this method waits. Take the old terminal now.
+        host = self.owners.pop(tid, None)
+        sup = self.supervisors.get(tid)
         self.blocked.discard(tid)
         if task.get("reviewOf"):
             status = None
@@ -1353,12 +1380,14 @@ class Broker:
         self.previews.pop(tid, None)
         for ids in self.watchers.values():
             ids.discard(tid)
-        if tid in self.owners:
+        self.pulses.pop(tid, None)
+        if self.supervisors.get(tid) is sup:
+            self.supervisors.pop(tid, None)
+        if host and host.returncode is None:
             with contextlib.suppress(ConnectionError):
-                await self.send(tid, type="stop")
-            self.pulses.pop(tid, None)
-            self.owners.pop(tid,None)
-        sup = self.supervisors.pop(tid, None)
+                host.stdin.write((json.dumps(dict(type="stop", id=tid)) + "\n").encode())
+                if host not in self.stalled:
+                    await host.stdin.drain()
         if sup:
             await sup.close()
 

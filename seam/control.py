@@ -54,6 +54,7 @@ LABELS = {
     "experience": "更新项目经验",
     "notebook": "修改模板",
 }
+RETRY_QUIET = 20
 READ = {
     "list",
     "status",
@@ -355,6 +356,18 @@ class Control:
             raise ValueError("请输入 1–32000 字的纯文本指令")
         return text
 
+    @staticmethod
+    def resumable(t, sup):
+        """The CLI gave up on a transient upstream failure and is back at its prompt."""
+        if not sup or t["state"] != "error" or t.get("monitorError"):
+            return False
+        tel = sup.proxy.telemetry
+        return bool(
+            (tel.stream_error or tel.last_status_code in (408, 429, 500, 502, 503, 504, 529))
+            and not tel.last_limit_reason
+            and not tel.in_flight
+        )
+
     def steer(self, t, msg, source, actor):
         """An unsent prompt belongs to this live PTY only. Never replay on reattach."""
         sup = self.b.supervisors.get(t["id"])
@@ -374,7 +387,10 @@ class Control:
             or t.get("permission")
             or t.get("loop")
             or t.get("budgetKey")
-            or t["state"] not in ("idle", "waiting", "running", "retrying")
+            or (
+                t["state"] not in ("idle", "waiting", "running", "retrying")
+                and not self.resumable(t, sup)
+            )
             or t.get("checkState") in ("checking", "requested", "repair")
         ):
             raise ValueError("终端有草稿或需先处理当前状态")
@@ -417,7 +433,7 @@ class Control:
             or t.get("checkState") in ("checking", "requested", "repair")
         ):
             self.drop(t, "终端已变化，补充指令未发送")
-        elif t["state"] in ("idle", "waiting") and not (
+        elif (t["state"] in ("idle", "waiting") or self.resumable(t, sup)) and not (
             sup.entered
             or t.get("inFlight")
             or t.get("permission")
@@ -426,9 +442,12 @@ class Control:
             or time.monotonic() < t.get("_submittedUntil", 0)
         ):
             tel = sup.proxy.telemetry
+            failed = self.resumable(t, sup)
             return not (
                 tel.in_flight
-                or tel.last_response_has_tool_call
+                # The failed follow-up will never answer that tool call. Wait past the CLI's own retries.
+                or (tel.last_response_has_tool_call and not failed)
+                or (failed and time.time() < max(tel.retry_after, tel.last_activity_ts + RETRY_QUIET))
                 or sup._second_turn_sent
                 or sup._rolling_lock.locked()
                 or sup._pending_safe_stop
@@ -479,7 +498,7 @@ class Control:
             or task.get("loop")
             or task.get("inFlight")
             or (
-                task["state"] not in ("idle", "waiting")
+                (task["state"] not in ("idle", "waiting") and not self.resumable(task, sup))
                 or task.get("budgetKey")
                 or task.get("checkState") in ("requested", "repair")
             )
