@@ -6,7 +6,7 @@ Windows x64 便携版解压后双击顶层 SeamDesktop.exe。源码版在项目�
 
 引擎名和 API 档案仍用 `gemini`。Seam 只启动数据目录下的平台程序，例如 Windows x64 的 `~/.seam/runtime/opencode/node_modules/opencode-windows-x64/bin/opencode.exe`。缺少时可在 PowerShell 执行 `npm install --prefix "$HOME/.seam/runtime/opencode" --ignore-scripts opencode-ai@1.19.6`。自定义了 Seam 数据目录时，请相应调整路径。用 `seam check` 核对程序位置和版本。
 
-每路每段在 `opencode_home/<会话 ID>/<段号>` 单独保存配置、缓存、临时文件、指令和原生数据库。启动时使用独立主目录，禁用外部插件、自动更新、分享、自动压缩、工具结果裁剪以及标题和摘要请求。启用 DLP 后，命中敏感内容的 Gemini 请求在本机拦截，以保持已发送历史原样。OpenCode 获得全部工具权限，隔离配置不限制它操作项目和本机文件。
+每路每段在 `opencode_home/<会话 ID>/<段号>` 单独保存配置、缓存、临时文件、指令和原生数据库。启动时使用独立主目录，禁用外部插件、自动更新、分享、自动压缩、工具结果裁剪以及标题和摘要请求。启用 DLP 后，敏感字面量按固定规则洗去，同样的历史每轮得到同样的结果。命令行 Git 沿用本机的提交身份。OpenCode 获得全部工具权限，隔离配置不限制它操作项目和本机文件。
 
 Seam 按已完成的助手消息和工具调用分别计数，包含发起工具的助手轮次。中断后用原生 ID 接回同一段，核对进度后手动继续。旧客户端的原生会话无法由 OpenCode 接回，升级前请先保存交接卡。
 

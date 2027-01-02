@@ -539,11 +539,6 @@ class SeamLoopbackProxy:
             cleaned, hits = redact_api_payload(payload)
             if hits:
                 self._record_redaction(hits)
-                if is_gemini:
-                    # OpenCode replays history verbatim. Never forward secrets or rewrite the conversation.
-                    message = "请求包含敏感内容，已在本机拦截，请清理后重试"
-                    self._record_error(400, message)
-                    raise web.HTTPBadRequest(text=message)
                 decoded_bytes = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return decoded_bytes, True, is_micro
 

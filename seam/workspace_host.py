@@ -450,8 +450,7 @@ class WorkspaceSupervisor:
             self._schedule_hud_push()
 
     def _on_proxy_redact(self, hits: list[str]) -> None:
-        self.notice = ("请求包含敏感内容，已在本机拦截" if self.engine == "gemini"
-                       else f"实时脱敏已洗净 {len(hits)} 处敏感字面量")
+        self.notice = f"实时脱敏已洗净 {len(hits)} 处敏感字面量"
         self._schedule_hud_push()
 
     def _on_proxy_error(self, status_code: int, body_text: str, limit_reason: str | None) -> None:

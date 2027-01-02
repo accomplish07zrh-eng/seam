@@ -488,8 +488,6 @@ class DesktopSupervisor(WorkspaceSupervisor):
             if t.last_limit_reason:
                 attention = True
                 notice = self.handoff_blocked or self.notice or "本段已到上游上限，请使用「请求交接」"
-            elif self.engine == "gemini" and (t.last_error or "").startswith("请求包含敏感内容"):
-                notice = t.last_error
             elif t.stream_error:
                 notice = "上次响应流中断，尚未收到新回复"
             else:

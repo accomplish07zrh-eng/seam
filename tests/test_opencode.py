@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 from contextlib import asynccontextmanager, closing
 
 import psutil
@@ -33,15 +34,26 @@ def test_no_path_fallback(tmp_path, monkeypatch):
     assert not missing.executable and str(opencode_path(tmp_path)) in missing.source
 
 
-def test_proxy_keeps_history_verbatim_or_blocks_locally(monkeypatch):
+def test_git_identity_survives_the_moved_home(tmp_path, monkeypatch):
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (tmp_path / ".gitconfig").write_text("[user]\n\tname = probe\n")
+    env = opencode_env(tmp_path / "lane")
+    out = subprocess.run(["git", "config", "--global", "user.name"], env=env, capture_output=True, text=True)
+    assert env["HOME"] != str(tmp_path) and out.stdout.strip() == "probe"
+
+
+def test_proxy_keeps_history_verbatim_and_scrubs_it_the_same_way_every_turn():
     proxy = SeamLoopbackProxy(SeamCredentials(), dlp_guard=True)
     path = f"/v1beta/models/{MODEL}:streamGenerateContent"
     raw = b'{ "contents" : [], "generationConfig":{"maxOutputTokens":128} }'
     assert proxy._maybe_scrub_json_bytes(raw, path) == (raw, True, False)
-    monkeypatch.setattr("seam.proxy.redact_api_payload", lambda payload: ({}, ["test rule"]))
-    with pytest.raises(web.HTTPBadRequest):
-        proxy._maybe_scrub_json_bytes(raw, path)
-    assert proxy.telemetry.last_status_code == 400
+    secret = "sk-" + "a1B2c3D4" * 6
+    turn = {"role": "user", "parts": [{"text": f"key {secret}"}]}
+    sent = [json.loads(proxy._maybe_scrub_json_bytes(json.dumps({"contents": history}).encode(), path)[0])["contents"]
+            for history in ([turn], [turn, {"role": "model", "parts": [{"text": "ok"}]}])]
+    assert secret not in str(sent) and sent[1][0] == sent[0][0]
+    assert proxy.telemetry.redacted_requests == 2
 
 
 def test_read_only_session_match(tmp_path):

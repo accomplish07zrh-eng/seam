@@ -522,6 +522,10 @@ def opencode_env(root: Path) -> dict[str, str]:
     for path in set(paths.values()):
         path.mkdir(parents=True, exist_ok=True)
     extra = {k: str(v) for k, v in paths.items()}
+    # The moved home would hide the user's Git identity from commits made by tools.
+    git = Path.home() / ".gitconfig"
+    if "GIT_CONFIG_GLOBAL" not in os.environ and git.is_file():
+        extra["GIT_CONFIG_GLOBAL"] = str(git)
     if os.name == "nt":
         extra.update(HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
     for setting in ("AUTOUPDATE", "MODELS_FETCH", "DEFAULT_PLUGINS", "PROJECT_CONFIG",
