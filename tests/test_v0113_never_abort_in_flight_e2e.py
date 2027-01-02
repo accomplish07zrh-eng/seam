@@ -73,6 +73,10 @@ def test_v0113_closing_turn_never_times_out_at_75s_while_in_flight_across_all_th
                 sup.proxy.telemetry.in_flight = 0
                 sup.proxy.telemetry.api_calls = 85
                 sup.proxy.telemetry.last_response_has_tool_call = False
+                sup.proxy.telemetry.last_input_tokens = 180_000
+                sup.proxy.telemetry.last_activity_ts = time.time()
+                await asyncio.sleep(1.1)
+                assert rollovers == [], f"{engine}: the finished card must settle before the Part is closed"
                 sup.proxy.telemetry.last_activity_ts = time.time() - 5.0
                 await asyncio.wait_for(rollover_ev.wait(), timeout=3.0)
                 assert len(rollovers) == 1

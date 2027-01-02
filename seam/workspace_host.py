@@ -730,7 +730,8 @@ class WorkspaceSupervisor:
                             if not timed_out and wait_elapsed >= 20.0:
                                 self.notice = f"等待本段AI写完交接卡({int(wait_elapsed)}s，绝不中途断流)…"
                         else:
-                            timed_out = wait_elapsed >= _CLOSING_HANDOFF_NO_START_TIMEOUT
+                            # Count silence, not total time: a card that took 50s to write has only just arrived.
+                            timed_out = now - max(self._second_turn_sent_at, t.last_activity_ts) >= _CLOSING_HANDOFF_NO_START_TIMEOUT
 
                         # NEVER abort an in-flight closing turn even at high tokens/calls!
                         emergency_now = (
