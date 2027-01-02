@@ -239,10 +239,10 @@ def save_credentials(creds: SeamCredentials, seam_home: Path | None = None) -> P
 
 def _ensure_patched_codex_catalog(codex_home: Path) -> Path | None:
     """Ensure self-contained Codex model catalog inside `~/.seam/codex_home` (zero ongoing touch to `~/.codex`)."""
+    from .config import SESSION_CAPS  # config imports this module
+
     target = codex_home / "seam-model-catalog.json"
-    if target.is_file():
-        return target
-    src = Path.home() / ".codex" / "cc-switch-model-catalog.json"
+    src = target if target.is_file() else Path.home() / ".codex" / "cc-switch-model-catalog.json"
     data: dict[str, Any] | None = None
     if src.exists():
         try:
@@ -254,7 +254,12 @@ def _ensure_patched_codex_catalog(codex_home: Path) -> Path | None:
     for m in data.get("models") or []:
         if isinstance(m, dict):
             m["auto_compact_token_limit"] = 9_999_999
-    target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Codex compacts at 90% of its own window whatever the line above says. Keep that past our handoff point.
+            for key in ("context_window", "max_context_window"):
+                m[key] = max(int(m.get(key) or 0), SESSION_CAPS["codex"].tokens * 11 // 10)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if src != target or target.read_text(encoding="utf-8") != text:
+        atomic_write_text(target, text)
     return target
 
 
@@ -306,10 +311,8 @@ def provision_codex_home(
     if resume_thread:
         _import_legacy_rollout(shared, codex_home, resume_thread)
     child_url = f"http://127.0.0.1:{proxy_port}{child_path}/v1"
-    catalog = shared / "seam-model-catalog.json"
-    if not catalog.exists():
-        with _file_lock(shared / ".catalog.lock"):
-            catalog = _ensure_patched_codex_catalog(shared)
+    with _file_lock(shared / ".catalog.lock"):
+        catalog = _ensure_patched_codex_catalog(shared)
     if creds.codex_format == "chat":
         supports_websockets = False
     model = model_override or creds.codex_model or DEFAULT_CODEX_MODEL

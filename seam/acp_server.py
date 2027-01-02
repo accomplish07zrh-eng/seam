@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, shared
-from .config import EngineName, HandoffThresholds, SeamSessionConfig
+from .config import EngineName, SeamSessionConfig
 from .isolation import default_seam_home
 from .orchestrator import DualEngineOrchestrator, OrchestratorHooks
 
@@ -285,7 +285,6 @@ class SeamAcpServer:
             cwd=cwd,
             engine=engine,
             seam_home=self.seam_home,
-            thresholds=HandoffThresholds(),
             goal_enabled=bool(pinned_goal.strip()),
             pinned_goal=pinned_goal.strip(),
             codex_cmd=self._codex_cmd,

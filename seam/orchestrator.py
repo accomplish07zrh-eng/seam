@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from .claude_runner import ClaudeStreamRunner
 from .config import (
+    thresholds_for,
     SeamSessionConfig,
     discover_claude_binary,
     discover_codex_binary,
@@ -90,7 +91,7 @@ class DualEngineOrchestrator:
         use_proxy: bool | None = None,
     ) -> None:
         self.config = config
-        self.config.thresholds = config.thresholds.normalized()
+        self.config.thresholds = (config.thresholds or thresholds_for(config.engine)).normalized()
         self.hooks = hooks or OrchestratorHooks()
         self.creds = creds or load_credentials(config.seam_home)
         # Skip loopback proxy automatically when custom mock commands are supplied in offline tests

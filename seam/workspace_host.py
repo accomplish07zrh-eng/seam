@@ -28,6 +28,8 @@ from .config import (
     discover_codex_binary,
     discover_gemini_binary,
     discover_seam_host_command,
+    soft_choice,
+    thresholds_for,
 )
 from .handoff import (
     HandoffPacket,
@@ -126,12 +128,8 @@ class WorkspaceSupervisor:
         self.dlp_guard = bool(prefs.get("dlp_guard", True)) if dlp_guard else False
         self.auto_enabled = bool(prefs.get("auto_enabled", True))
         self.guard_two_turns = bool(prefs.get("guard_two_turns", True))
-        soft_calls = int(prefs.get("soft_calls", 85))
-        soft_tokens = int(prefs.get("soft_tokens", 215_000))
-        if thresholds is not None:
-            self.thresholds = thresholds.normalized()
-        else:
-            self.thresholds = self._thresholds_from_soft(soft_calls, soft_tokens)
+        self.soft_choice = soft_choice(prefs.get("soft_calls"), prefs.get("soft_tokens"))
+        self._fixed_thresholds = thresholds.normalized() if thresholds is not None else None
 
         # No upper cap on max_auto_rollovers! `< 0` means unlimited (`∞`), `0` disables auto-rollover, `>= 1` exact limit.
         if max_auto_rollovers is not None:
@@ -237,20 +235,10 @@ class WorkspaceSupervisor:
             self._last_sessions_refresh = now
         return self._cached_recent_sessions[:limit]
 
-    @staticmethod
-    def _thresholds_from_soft(soft_calls: int, soft_tokens: int) -> HandoffThresholds:
-        sc = max(25, min(92, soft_calls))
-        st = max(100_000, min(235_000, soft_tokens))
-        return HandoffThresholds(
-            idle_prerotate_calls=max(5, sc - 10),
-            idle_prerotate_tokens=max(80_000, st - 30_000),
-            soft_calls=sc,
-            soft_tokens=st,
-            hard_calls=min(96, sc + 8),
-            hard_tokens=min(244_000, st + 20_000),
-            no_extra_call_calls=min(98, sc + 12),
-            no_extra_call_tokens=min(247_000, st + 28_000),
-        ).normalized()
+    @property
+    def thresholds(self) -> HandoffThresholds:
+        """Follows the current engine, so switching engines never keeps the other one's limits."""
+        return self._fixed_thresholds or thresholds_for(self.engine, *self.soft_choice)
 
     def _prefs_path(self) -> Path:
         return self.seam_home / "prefs.json"
@@ -274,8 +262,8 @@ class WorkspaceSupervisor:
                     "auto_enabled": self.auto_enabled,
                     "guard_two_turns": self.guard_two_turns,
                     "max_auto_rollovers": self.max_auto_rollovers,
-                    "soft_calls": self.thresholds.soft_calls,
-                    "soft_tokens": self.thresholds.soft_tokens,
+                    "soft_calls": self.soft_choice[0],
+                    "soft_tokens": self.soft_choice[1],
                     "dlp_guard": self.dlp_guard,
                 },
                 ensure_ascii=False,
@@ -746,7 +734,7 @@ class WorkspaceSupervisor:
                         )
                         if completed or timed_out or emergency_now:
                             # Source prevention: if AI at soft-idle watermark confirms `<task_complete>true</task_complete>`,
-                            # stay cleanly in THIS Part (already >= 85 calls & >= 2 user turns) instead of spawning a 3-call Part N+1!
+                            # stay cleanly in THIS Part (already past the soft watermark & >= 2 user turns) instead of spawning a 3-call Part N+1!
                             if completed and self._closing_allow_complete and not emergency_now:
                                 self._jsonl_cache_key = None
                                 self._sync_native_jsonl_metadata()
@@ -784,7 +772,7 @@ class WorkspaceSupervisor:
                                 self.notice = f"已达连续续接上限({self._auto_max_label()})，请点 [立即换段]"
 
                     elif self.auto_enabled and not self._part_confirmed_complete and self._auto_ready():
-                        # 1. Emergency no-extra-call ceiling (97 calls / 243K): wait for in_flight == 0 first, NEVER abort mid-stream!
+                        # 1. Emergency no-extra-call ceiling : wait for in_flight == 0 first, NEVER abort mid-stream!
                         if hit_no_extra and not self._hard_stop_triggered:
                             reason = (
                                 f"emergency_calls={t.api_calls}/{self.thresholds.no_extra_call_calls}"
@@ -811,7 +799,7 @@ class WorkspaceSupervisor:
                             else:
                                 self.notice = f"已达连续上限({self._auto_max_label()})，请点 [立即换段]"
 
-                        # 2. Runaway busy agent hitting hard watermark (93 calls / 235K):
+                        # 2. Runaway busy agent hitting hard watermark :
                         #    NEVER abort an in-flight upstream response! Wait for `in_flight == 0` (hooked at ~ms in on_telemetry),
                         #    then cancel only local tool execution via Esc and ask closing AI for a real <handoff_packet>!
                         elif hit_hard or (self.close_during_tools and hit_soft and (
@@ -840,7 +828,7 @@ class WorkspaceSupervisor:
                             else:
                                 self.notice = f"已达连续上限({self._auto_max_label()})，请点 [立即换段]"
 
-                        # 3. Normal soft watermark (85 calls / 215K) & truly idle:
+                        # 3. Normal soft watermark  & truly idle:
                         #    ALWAYS ask closing AI to write a genuine <handoff_packet> + <opening_line> before rollover!
                         elif hit_soft and truly_idle:
                             reason = (

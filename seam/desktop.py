@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from .config import discover_claude_binary, discover_codex_binary, discover_gemini_binary
+from .config import SESSION_CAPS, soft_choice, discover_claude_binary, discover_codex_binary, discover_gemini_binary
 from .isolation import (
     SEAM_SECRET_ENV, _file_lock, WindowsProcessJobGuard, atomic_write_text, build_isolated_env,
     load_credentials, secrets_path,
@@ -118,10 +118,9 @@ def save_connection(home, msg, inherit=True):
 def desktop_defaults(home):
     prefs = WorkspaceSupervisor.load_prefs(home)
     limit = max(-1, int(prefs.get("max_auto_rollovers", 5)))
-    levels = WorkspaceSupervisor._thresholds_from_soft(
-        int(prefs.get("soft_calls", 85)), int(prefs.get("soft_tokens", 215_000)))
+    calls, tokens = soft_choice(prefs.get("soft_calls"), prefs.get("soft_tokens"))
     return dict(auto=bool(prefs.get("auto_enabled", True)) and limit != 0, limit=limit,
-                softCalls=levels.soft_calls, softTokens=levels.soft_tokens)
+                softCalls=calls, softTokens=tokens)
 
 
 def validate_settings(fields):
@@ -135,9 +134,9 @@ def validate_settings(fields):
         elif key == "limit":
             valid = type(value) is int and value >= -1
         elif key == "softCalls":
-            valid = type(value) is int and 25 <= value <= 92
+            valid = type(value) is int and (value == 0 or 25 <= value <= max(c.calls for c in SESSION_CAPS.values()))
         elif key == "softTokens":
-            valid = type(value) is int and 100_000 <= value <= 235_000
+            valid = type(value) is int and (value == 0 or 100_000 <= value <= max(c.tokens for c in SESSION_CAPS.values()))
         else:
             valid = False
         if not valid:
@@ -227,7 +226,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
 
     def settings(self):
         return dict(auto=self.auto_enabled, limit=self.max_auto_rollovers,
-                    softCalls=self.thresholds.soft_calls, softTokens=self.thresholds.soft_tokens)
+                    softCalls=self.soft_choice[0], softTokens=self.soft_choice[1])
 
     def configure(self, fields):
         validate_settings(fields)
@@ -240,9 +239,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
                 enabled = False
         self.max_auto_rollovers = limit
         self.auto_enabled = enabled
-        self.thresholds = self._thresholds_from_soft(
-            fields.get("softCalls", self.thresholds.soft_calls),
-            fields.get("softTokens", self.thresholds.soft_tokens))
+        self.soft_choice = soft_choice(
+            fields.get("softCalls", self.soft_choice[0]), fields.get("softTokens", self.soft_choice[1]))
         self.goal_enabled = fields.get("goalEnabled", self.goal_enabled)
         self.pinned_goal = fields.get("goal", self.pinned_goal).strip()
         if not enabled:
@@ -472,7 +470,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
         elif self._second_turn_sent or self._closing_interrupt_in_progress:
             stage = "rolling"
         exhausted = self.auto_enabled and not self._has_auto_budget()
-        near = t.api_calls >= self.thresholds.soft_calls - 10 or t.last_input_tokens >= self.thresholds.soft_tokens - 25000
+        near = t.api_calls >= self.thresholds.soft_calls - 10 or t.last_input_tokens >= self.thresholds.idle_prerotate_tokens
         missing = self._pending_requirement() if near and self.auto_enabled and not exhausted else ""
         notice = self.notice
         attention = False
@@ -579,7 +577,9 @@ class DesktopSupervisor(WorkspaceSupervisor):
                          attention=attention, inFlight=bool(t.in_flight), http=0 if t.stream_error else t.last_status_code,
                          streamError=t.stream_error, consecutiveErrors=t.consecutive_errors, inputTokens=t.total_input_tokens,
                          outputTokens=t.total_output_tokens, ready=not self._pending_requirement(),
-                         **self.settings(), used=self.auto_used, part=self.part_index, calls=t.api_calls,
+                         **self.settings(), caps=dict(calls=SESSION_CAPS[self.engine].calls, tokens=SESSION_CAPS[self.engine].tokens,
+                                                      softCalls=self.thresholds.soft_calls, softTokens=self.thresholds.soft_tokens),
+                         used=self.auto_used, part=self.part_index, calls=t.api_calls,
                          tokens=t.last_input_tokens, cachedTokens=t.last_cached_tokens if t.last_input_tokens else None,
                          cacheRate=t.cache_hit_rate, notice=notice, goal=self.pinned_goal, goalEnabled=self.goal_enabled,
                          manual=self.manual, users=self._logged_turns(), limitReached=bool(t.last_limit_reason), automatic=self._part_auto_user_turns,
@@ -611,6 +611,7 @@ class Broker:
         self.tasks = {}
         self.supervisors = {}
         self.clients = {}
+        self.site_reads = {}
         self.state_queues = {}
         self.watchers = {}
         self.pulse_clients = set()
@@ -699,6 +700,24 @@ class Broker:
                 traceback.print_exc()
                 # A failed memory sample or UI update must not take down running terminals.
                 await asyncio.sleep(1)
+
+    async def read_site(self):
+        """Text of the Pirten page open in a Seam window, read once for this call and never stored."""
+        token = secrets.token_hex(8)
+        reply = self.site_reads[token] = asyncio.get_running_loop().create_future()
+        try:
+            for ws in list(self.clients):
+                with contextlib.suppress(ConnectionError, RuntimeError):
+                    await ws.send_json(dict(type="site", request=token))
+                with contextlib.suppress(asyncio.TimeoutError):
+                    row = await asyncio.wait_for(asyncio.shield(reply), 10)
+                    if row.get("text"):
+                        return dict(url=redact_text(str(row.get("url", ""))), title=redact_text(str(row.get("title", ""))),
+                                    text=redact_text(str(row["text"])))
+                reply = self.site_reads[token] = asyncio.get_running_loop().create_future()
+        finally:
+            self.site_reads.pop(token, None)
+        raise ValueError("请先在 Seam 窗口打开「Pirten」页")
 
     def sanitize(self, tid, text):
         sup = self.supervisors.get(tid)
@@ -1690,6 +1709,11 @@ class Broker:
                 stat=await asyncio.to_thread(projects.git,cwd,"diff","--stat",old.splitlines()[-1],"HEAD")
                 dirty=await asyncio.to_thread(projects.git,cwd,"status","--short","-uall")
                 await ws.send_json(dict(type="inspect_head",sid=msg["sid"],head=now,text=(stat+"\n"+dirty)[:5000]))
+            return
+        if op == "site_text":
+            future = self.site_reads.get(msg.get("request"))
+            if future and not future.done():
+                future.set_result(msg)
             return
         if op == "layout":
             self.studio.update_layout(msg, self.tasks, self.scopes.get(ws,""))

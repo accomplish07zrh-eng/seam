@@ -12,6 +12,9 @@ import pytest
 from seam.config import BinaryInfo
 from seam.desktop import Broker, DesktopSupervisor
 from seam.isolation import SeamCredentials
+from seam.config import thresholds_for
+
+AT = thresholds_for("codex")
 
 
 @asynccontextmanager
@@ -83,10 +86,10 @@ def test_first_message_then_closing_turn_twice(tmp_path):
             for part in (1, 2):
                 sup.task.update(state="idle")
                 t = first_turn(sup, manual=part == 1)
-                t.api_calls = 85 if part == 1 else 34
-                t.last_input_tokens = 215000 if part == 2 else 183009
+                t.api_calls = AT.soft_calls if part == 1 else 34
+                t.last_input_tokens = AT.soft_tokens if part == 2 else 183009
                 if part == 1:
-                    # A continuous tool loop must request the card at 85, not drain the session.
+                    # A continuous tool loop must request the card at the soft point, not drain the session.
                     t.last_response_has_tool_call = True
                     t.in_flight = 1
                     await until(lambda: sup._pending_safe_stop is not None)
@@ -127,7 +130,7 @@ def test_missing_log_never_counts_as_confirmed_turn(tmp_path):
     async def run():
         async with lane(tmp_path) as (sup, sent):
             t = first_turn(sup)
-            t.api_calls = 85
+            t.api_calls = AT.soft_calls
             await until(lambda: sent[-1]["type"] == "submit_pty_prompt")
             t.api_calls += 1
             t.last_activity_ts = time.time() - 10
@@ -144,7 +147,7 @@ def test_limit_fallback_is_local_and_preserves_terminal(tmp_path):
         async with lane(tmp_path) as (sup, sent):
             t = first_turn(sup, count=106)
             t.api_calls = 102
-            sup.proxy._record_error(400, "当前会话已达 100 轮上限，请新开会话继续")
+            sup.proxy._record_error(400, "当前会话已达 130 轮上限，请新开会话继续")
             await sup._push_hud_state()
             assert sup.task["limitReached"] and sup.task["attention"]
             assert "已保存" in sup.task["notice"]
@@ -161,7 +164,7 @@ def test_automatic_card_guards(tmp_path, field):
     async def run():
         async with lane(tmp_path) as (sup, sent):
             t = first_turn(sup, count=15 if field == "activity" else 16)
-            t.api_calls = 97 if field == "emergency" else 85
+            t.api_calls = AT.no_extra_call_calls if field == "emergency" else AT.soft_calls
             if field == "failed":
                 sup.task["state"] = "failed"
             elif field == "paused":
@@ -180,7 +183,7 @@ def test_changed_conditions_while_waiting(tmp_path):
     async def run():
         async with lane(tmp_path) as (sup, sent):
             t = first_turn(sup)
-            t.api_calls = 85
+            t.api_calls = AT.soft_calls
             t.in_flight = 1
             t.last_response_has_tool_call = True
             await until(lambda: sup._pending_safe_stop is not None)
@@ -214,7 +217,7 @@ def test_request_is_not_the_fallback_goal(tmp_path):
     async def run():
         async with lane(tmp_path) as (sup, sent):
             t = first_turn(sup)
-            t.api_calls = 85
+            t.api_calls = AT.soft_calls
             await until(lambda: sent[-1]["type"] == "submit_pty_prompt")
             finish(sup, t, sent[-1]["text"], "no structured packet")
             await until(lambda: sup.part_index == 2)
@@ -264,7 +267,7 @@ def test_late_main_id_replaces_unverified_candidate_only(tmp_path):
             assert not proxy.telemetry.observed_thread_ids
             proxy._observe_thread_identity(headers={"session_id": transient})
             proxy._observe_thread_identity(payload={"prompt_cache_key": child})
-            proxy.telemetry.api_calls = 85
+            proxy.telemetry.api_calls = AT.soft_calls
             assert sup._sync_native_jsonl_metadata() == (None, [])
             await sup._push_hud_state()
             assert not sup.native_thread_id and not sup.task["turnProgress"]["logged"]
@@ -284,7 +287,7 @@ def test_late_main_id_replaces_unverified_candidate_only(tmp_path):
     asyncio.run(run())
 
 
-def test_transient_id_recovers_own_rollout_and_hands_off_at_215k(tmp_path):
+def test_transient_id_recovers_own_rollout_and_hands_off_at_the_token_limit(tmp_path):
     async def run():
         async with lane(tmp_path) as (sup, sent):
             transient, main, other, old, child, wrong = (str(uuid.uuid4()) for _ in range(6))
@@ -312,7 +315,7 @@ def test_transient_id_recovers_own_rollout_and_hands_off_at_215k(tmp_path):
             finally:
                 db.close()
             t = sup.proxy.telemetry
-            t.api_calls, t.last_input_tokens = 34, 215000
+            t.api_calls, t.last_input_tokens = 34, AT.soft_tokens
             t.last_status_code, t.last_activity_ts = 200, time.time() - 10
             await until(lambda: sent[-1]["type"] == "submit_pty_prompt")
             assert sup.task["turnProgress"]["total"] == 16 and sup._logged_turns() == 1

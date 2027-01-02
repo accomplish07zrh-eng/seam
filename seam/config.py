@@ -18,8 +18,25 @@ _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?")
 
 
 @dataclass(frozen=True)
+class SessionCap:
+    """Upstream ceiling of one session: assistant turns (always <= calls, so turns bind) and input tokens."""
+
+    calls: int
+    tokens: int
+
+
+# The only place that states Pirten's ceilings. Everything else is derived from here.
+# Claude Code talks to GPT models, but its own client window stays near 250K.
+SESSION_CAPS: dict[str, SessionCap] = {
+    "codex": SessionCap(130, 400_000),
+    "claude": SessionCap(130, 250_000),
+    "gemini": SessionCap(140, 1_000_000),
+}
+
+
+@dataclass(frozen=True)
 class HandoffThresholds:
-    """Watermarks tuned for Pirten's 100-call / 250K-token ceiling (zero /compact)."""
+    """Handoff watermarks (zero /compact). Use `thresholds_for` for an engine's own numbers."""
 
     idle_prerotate_calls: int = 75
     idle_prerotate_tokens: int = 185_000
@@ -53,6 +70,29 @@ class HandoffThresholds:
         )
 
 
+def soft_choice(calls: int | None, tokens: int | None) -> tuple[int, int]:
+    """A saved handoff point; 0 follows the engine. 85 / 215K was the old fixed default, never a choice."""
+    calls, tokens = int(calls or 0), int(tokens or 0)
+    return (0 if calls == 85 else calls, 0 if tokens == 215_000 else tokens)
+
+
+def thresholds_for(engine: str, soft_calls: int = 0, soft_tokens: int = 0) -> HandoffThresholds:
+    """Ask for the handoff at 85% of the cap, stop tool loops a little later, never spend the last few calls."""
+    cap = SESSION_CAPS[engine]
+    calls = max(25, min(cap.calls * 92 // 100, soft_calls or -(-cap.calls * 85 // 100)))
+    tokens = max(100_000, min(cap.tokens * 92 // 100, soft_tokens or cap.tokens * 85 // 100))
+    return HandoffThresholds(
+        idle_prerotate_calls=max(5, calls - 10),
+        idle_prerotate_tokens=max(80_000, tokens - cap.tokens * 12 // 100),
+        soft_calls=calls,
+        soft_tokens=tokens,
+        hard_calls=min(cap.calls * 96 // 100, calls + 8),
+        hard_tokens=min(cap.tokens * 96 // 100, tokens + cap.tokens * 7 // 100),
+        no_extra_call_calls=min(cap.calls * 98 // 100, calls + 12),
+        no_extra_call_tokens=min(cap.tokens * 98 // 100, tokens + cap.tokens * 11 // 100),
+    ).normalized()
+
+
 @dataclass
 class BinaryInfo:
     engine: EngineName
@@ -72,7 +112,7 @@ class SeamSessionConfig:
     cwd: Path
     engine: EngineName = "codex"
     seam_home: Path = field(default_factory=default_seam_home)
-    thresholds: HandoffThresholds = field(default_factory=HandoffThresholds)
+    thresholds: HandoffThresholds | None = None
     model: str | None = None
     effort: str | None = None
     sandbox: str = "danger-full-access"

@@ -76,6 +76,7 @@ READ = {
     "git",
     "inspect_skill",
     "capabilities",
+    "site",
 }
 OPS = (
     {"watch", "wait", "inbox", "unwatch"}
@@ -280,7 +281,7 @@ class Control:
             "childCalls childInput childOutput cachedTokens cacheRate manual automatic agentTurns users tools replies inFlight notice "
             "permission loop stalled attention checkState checkNote budgetKey budgetSummary branch http "
             "limitReached streamError consecutiveErrors turnProgress turnReviewPending "
-            "verifiedHead reviewOf reviewId auto limit softCalls softTokens goalEnabled label pendingInstruction instructionError"
+            "verifiedHead reviewOf reviewId auto limit softCalls softTokens caps goalEnabled label pendingInstruction instructionError"
         )
         data = {k: task[k] for k in fields.split() if k in task}
         data["revision"] = task.get("revision", 0)
@@ -796,6 +797,8 @@ class Control:
                 settings=desktop_defaults(self.b.home),
                 turnPolicy=workflow.TURN_POLICY,
             )
+        if op == "site":
+            return await self.b.read_site()
         if op == "list":
             return dict(
                 tasks=[

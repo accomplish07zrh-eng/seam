@@ -93,14 +93,14 @@ _UPSTREAM_LIMIT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "单会话轮次/调用上限",
         re.compile(
-            r"100\s*(?:轮|次)|(?:调用|轮次).*?(?:上限|超限)|新开(?:一个)?会话|please start a new session",
+            r"1\d0\s*(?:轮|次)|(?:调用|轮次).*?(?:上限|超限)|新开(?:一个)?会话|please start a new session",
             re.IGNORECASE,
         ),
     ),
     (
         "上下文长度超限",
         re.compile(
-            r"context[_ ]?length[_ ]?exceeded|maximum context length|250k|输入(?:长度|上下文).*?超限",
+            r"context[_ ]?length[_ ]?exceeded|maximum context length|(?:250|400)k|输入(?:长度|上下文).*?超限",
             re.IGNORECASE,
         ),
     ),

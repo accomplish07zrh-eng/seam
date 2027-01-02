@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, shared
-from .config import EngineName, HandoffThresholds, SeamSessionConfig
+from .config import EngineName, SeamSessionConfig
 from .isolation import default_seam_home
 from .orchestrator import DualEngineOrchestrator, OrchestratorHooks
 from .store import delete_session_globally, find_session_globally, list_all_sessions, restore_deleted_session
@@ -297,7 +297,6 @@ class SeamMcpServer:
                 cwd=cwd,
                 engine=engine,
                 seam_home=self.seam_home,
-                thresholds=HandoffThresholds(),
                 model=args.get("model"),
                 dlp_guard=bool(args.get("dlp_guard", True)),
                 max_auto_rollovers=int(args.get("max_auto_rollovers", 5)),

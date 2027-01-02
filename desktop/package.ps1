@@ -1,5 +1,5 @@
 # Windows x64. Run in the source checkout with NSH, Node, Bun, Python and PyInstaller installed.
-param([switch]$ReuseUI)
+param([switch]$ReuseUI, [string]$WebView2Loader = "$env:ProgramFiles/Microsoft Office/root/Office16/WebView2Loader.dll")
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 function Assert-BuildSuccess {
@@ -13,6 +13,11 @@ if (-not $ReuseUI) {
     nsh package desktop --target windows -o desktop/dist
     Assert-BuildSuccess
 }
+# NSH's prebuilt runner loads this DLL by name and does not ship it. Without it the Pirten page cannot open.
+if ((Get-AuthenticodeSignature -LiteralPath $WebView2Loader).SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') {
+    throw "Pass -WebView2Loader with Microsoft's x64 WebView2Loader.dll (NuGet: Microsoft.Web.WebView2)"
+}
+Copy-Item -LiteralPath $WebView2Loader -Destination 'desktop/dist/Seam' -Force
 $dist = Join-Path $PSScriptRoot 'dist'
 $build = Join-Path $PSScriptRoot 'target'
 $out = Join-Path $dist 'SeamDesktop'

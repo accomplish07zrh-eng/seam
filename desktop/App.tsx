@@ -16,6 +16,7 @@ import { nextAlert, sessionLimit, showApiSettings, tileDetail, type Output } fro
 import { Island, type Memory } from "./Island";
 import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
 import { islandLeft, railWidth, reorder } from "./layout";
+import { Pirten } from "./Pirten";
 import { Connections, type Connection, type Probe } from "./Connections";
 import { History, type HistoryPage } from "./History";
 
@@ -31,10 +32,10 @@ type Task = Settings & {
   inheritError?:string; plan?:{batch?:string;ref?:string;reviewer?:string; strict?:boolean;workflow?:string;repairs?:number;inherited?:{head:string}[];mode?:string;port?:number;after?:string[];root?:string};branch?:string;conflicts?:string[];changed?:number;gitError?:string;
   id: string; sid?: string; engine: string; title: string; label: string; cwd: string;
   state: string; notice?: string; attention?:boolean; retry?:boolean; retrySwap?:boolean; pid?: number; rss?:number; part: number; used: number;
-  calls: number; tokens: number; cachedTokens?:number|null; cacheRate?:number|null; replies: number; tools: number; automatic: number;
+  calls: number; tokens: number; caps?:{calls:number;tokens:number}; cachedTokens?:number|null; cacheRate?:number|null; replies: number; tools: number; automatic: number;
   manual: number; users: number; model: string; effort: string;
 };
-type Page = "activity" | "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night" | "acceptance";
+type Page = "activity" | "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night" | "acceptance" | "pirten";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
   ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
@@ -48,7 +49,7 @@ const title = (t: Task) => t.label || (t.title === "新会话" ? t.cwd.split(/[\
 const color = (t: Task) => ["error","failed"].includes(t.state) ? "#bf4039" :
   t.state === "running" ? "#111111" : t.state === "idle" ? "#535353" : "#535353";
 const tokenCount = (n:number) => n<1000?String(n):Math.round(n/100)/10+"K";
-const pct = (t: Task) => Math.min(100, Math.round((t.tokens || 0) / 2500));
+const pct = (t: Task) => Math.min(100, Math.round((t.tokens || 0) * 100 / (t.caps?.tokens || 250000)));
 const panel = "rounded-[26px] border border-[#ffffffbb] bg-[#ffffff99]";
 const sub = "text-[12px] text-[#535353]";
 const input = "h-[46px] rounded-[18px] px-4 text-[14px] text-[#111111] bg-[#ffffffba] border border-[#ffffffac]";
@@ -120,7 +121,7 @@ function App() {
   let recent:string[]=[];
   let previous:Page="new";
   const engine=signal("codex"), cwd=signal(env.SEAM_DESKTOP_CWD||""), name=signal("");
-  const defaults=signal<Settings>({auto:true,limit:5,goal:"",goalEnabled:false,softCalls:85,softTokens:215000});
+  const defaults=signal<Settings>({auto:true,limit:5,goal:"",goalEnabled:false,softCalls:0,softTokens:0});
   const setup=signal(draftOf(defaults()));
   let receivedDefaults=false,fleet=false;
   const record=signal(""), recordTitle=signal(""), trailId=signal(""), archivedTrail=signal(false);
@@ -266,13 +267,16 @@ function App() {
     saveLayout({primary:id,secondary:secondary(),terminal:true});
     setTimeout(()=>screens.get(id)?.focus(),60);
   }
+  // The page stays mounted once opened, so switching tabs never reloads it.
+  const siteOpen=signal(false);
+  let readSite:(()=>Promise<{url:string;title:string;text:string}>)|undefined;
   function go(next:Page) {
     focus.set(false);
     if(next==="settings"){
       if(page()!=="settings") previous=page();
       savedEngine.set("");profileDraft.set(profile());probe.set(null);connections.set([]);send("connections",{profile:profile()});
     }
-    confirm.set(""); error.set(""); page.set(next);
+    confirm.set(""); error.set(""); page.set(next);if(next==="pirten")siteOpen.set(true);
     if(next==="studio" && !first && !restoreView && tasks().length) saveLayout({terminal:false});
     if(next==="acceptance")send("acceptance");
     if(next==="night" || next==="new" || next==="settings")send("report");
@@ -343,6 +347,9 @@ function App() {
       connecting.set(false); online.set(true); error.set(""); subscribe();
       if(m.batchV2)send("notebook");
       send("report");if(page()==="history") send("history",{trash:history().trash});if(page()==="settings") send("connections",{profile:profile()});
+    } else if(m.type==="site"){
+      void (readSite?readSite():Promise.reject(new Error("closed")))
+        .then(value=>send("site_text",{request:m.request,...value}),()=>send("site_text",{request:m.request}));
     } else if(m.type==="notebook"){
       notebook.set(m.names);
       if(m.draft){
@@ -638,10 +645,10 @@ function App() {
             <Gauge value={pct(t())}/>
             <View class="flex-1 gap-1">
               <Text class={sub}>当前上下文</Text>
-              <Text class="text-[15px] text-[#111111]">{tokenCount(t().tokens||0)+" / 250K"}</Text>
+              <Text class="text-[15px] text-[#111111]">{tokenCount(t().tokens||0)+" / "+tokenCount(t().caps?.tokens||250000)}</Text>
               <Text class={sub}>{"缓存命中  "+(t().cachedTokens==null?"—":tokenCount(t().cachedTokens!))}</Text>
               <Text class={sub}>{"本段命中率  "+(t().cacheRate==null?"—":Math.round(t().cacheRate!*1000)/10+"%")}</Text>
-              <Text class={sub}>{(t().calls||0)+" / 100 次请求"}</Text>
+              <Text class={sub}>{(t().calls||0)+" / "+(t().caps?.calls||100)+" 次请求"}</Text>
             </View>
           </View>
           <View class={panel+" gap-2 p-3"}>
@@ -902,8 +909,8 @@ function App() {
       <View class="flex-row items-center gap-2" style={{width:narrow()?38:tight()?124:196}}>
         <Mark/><If when={!narrow()}><Text class="text-[23px] text-[#111111] font-semibold">Seam</Text></If>
       </View>
-      <Nav index={["studio","history","terminal"].indexOf(page())} terminal={!!current()}
-        go={i=>i===2?openTask(primary()):go(i===0?"studio":"history")}/>
+      <Nav index={["studio","history","pirten","terminal"].indexOf(page())} terminal={!!current()}
+        go={i=>i===3?openTask(primary()):go((["studio","history","pirten"] as const)[i]!)}/>
       <View class="flex-1 min-w-0 h-[40px]" style={{zIndex:20}}
         onLayout={e=>slot.set({x:e.bounds.origin.x,width:e.bounds.size.width})}>
         <View class="absolute top-0 items-center" style={{width:capsuleWidth(),
@@ -1017,6 +1024,9 @@ function App() {
       <If when={page()==="acceptance" && reviewData()}><Acceptance data={reviewData()!} comparison={comparison()} compare={id=>{comparison.set({id,text:"读取中…"});if(id)send("candidate",{id});}} send={send} back={back}/></If>
       <If when={page()==="night" && report()}><Night trail={workflows()?id=>openTrail(id,true):undefined} report={report()!} rows={summary()} open={openTask} back={back} save={options=>send("policy",{options})}/></If>
       <If when={page()==="new"}><NewTask/></If>
+      <If when={siteOpen()}><View class="flex-1 min-w-0" style={{display:page()==="pirten"?"flex":"none"}}>
+        <Pirten ready={read=>{readSite=read;}}/>
+      </View></If>
       <View class="flex-row gap-3 flex-1 min-w-0" style={{display:page()==="terminal"?"flex":"none"}}>
         <Each of={visible()} key={id=>id}>{id=><TerminalPane id={id()}/>}</Each>
         <If when={current() && !current()?.reviewOf && !focus() && inspector() && !secondary() && isAI(current()!)}>

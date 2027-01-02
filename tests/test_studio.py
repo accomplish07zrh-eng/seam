@@ -137,7 +137,7 @@ def test_alerts_never_resubmit(tmp_path):
             sup.creds=SeamCredentials(api_key="sk-fake")
             task.update(state="idle")
             t=sup.proxy.telemetry
-            t.api_calls=80
+            t.api_calls=sup.thresholds.soft_calls-5
             await sup._push_hud_state()
             assert "尚未匹配本路会话记录" in task["notice"] and task["attention"]
             assert not task["turnProgress"]["logged"]
@@ -145,7 +145,7 @@ def test_alerts_never_resubmit(tmp_path):
             sup._last_jsonl_summary=NativeJsonlSummary("native",0,"","","",False,[],[],[])
             await sup._push_hud_state()
             assert task["turnProgress"]["logged"] and "还需 2" in task["notice"] and task["attention"]
-            t.api_calls=86
+            t.api_calls=sup.thresholds.soft_calls+1
             sup.manual=1
             sup._last_jsonl_summary=NativeJsonlSummary("native",1,"start","start","",False,[],[],[])
             await sup._push_hud_state()
@@ -166,7 +166,7 @@ def test_alerts_never_resubmit(tmp_path):
             assert "没有响应" in task["notice"]
             assert len(sent)==1 and t.in_flight==1
             sup._second_turn_sent=True
-            sup._second_turn_baseline_calls=86
+            sup._second_turn_baseline_calls=sup.thresholds.soft_calls+1
             await sup._rollover_native_part(reason="timeout",is_auto=True)
             assert sup.part_index==1 and sup._second_turn_sent
             t.in_flight=0

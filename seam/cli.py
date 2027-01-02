@@ -13,7 +13,7 @@ from . import __version__
 from .acp_server import run_acp_server_cli
 from .config import (
     EngineName,
-    HandoffThresholds,
+    thresholds_for,
     discover_claude_binary,
     discover_codex_binary,
     discover_gemini_binary,
@@ -61,8 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Start in 🎯Goal mode (optionally with an initial pinned goal string)",
     )
-    p.add_argument("--soft-calls", type=int, default=None, help="Soft rollover call threshold (default: saved pref or 85)")
-    p.add_argument("--soft-tokens", type=int, default=None, help="Soft rollover input token threshold (default: 215000)")
+    p.add_argument("--soft-calls", type=int, default=None, help="Soft rollover call threshold (default: saved pref or 85%% of the engine's cap)")
+    p.add_argument("--soft-tokens", type=int, default=None, help="Soft rollover input token threshold (default: 85%% of the engine's cap)")
     p.add_argument("command", nargs="?", default=None, help="Subcommand: control | desktop | codex | claude | gemini | continue | resume | sessions | lineage | delete | clean | check | config | mcp-server | acp")
     p.add_argument("args", nargs=argparse.REMAINDER, help="Subcommand arguments")
     return p
@@ -281,10 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resume_query = items[0]["session_id"]
 
     thresholds = (
-        HandoffThresholds(
-            soft_calls=ns.soft_calls if ns.soft_calls is not None else 85,
-            soft_tokens=ns.soft_tokens if ns.soft_tokens is not None else 215_000,
-        ).normalized()
+        thresholds_for(initial_engine or "codex", ns.soft_calls or 0, ns.soft_tokens or 0)
         if (ns.soft_calls is not None or ns.soft_tokens is not None)
         else None
     )

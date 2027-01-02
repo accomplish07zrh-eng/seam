@@ -63,8 +63,8 @@ export function Nav(p:{index:number;go:(n:number)=>void;terminal:boolean}) {
   effect(()=>{void tab.play({keyframes:{translateX:[Math.max(p.index,0)*84],scaleX:[p.index<0?.65:1],opacity:[p.index<0?0:1]},spring});});
   return <View class="flex-row p-[4px] items-center" style={{...glass,borderRadius:27}}>
     <View class="absolute left-[4px] w-[84px] h-[36px] rounded-full bg-[#181818]" style={{...tab.style,boxShadow:"0px 3px 10px #00000023"}}/>
-    <Each of={["工作室","历史","终端"]}>{(label,i)=>
-      <If when={i()!==2||p.terminal}>
+    <Each of={["工作室","历史","Pirten","终端"]}>{(label,i)=>
+      <If when={i()!==3||p.terminal}>
         <View class="w-[84px] h-[36px] items-center justify-center" role="button" onPress={()=>p.go(i())}>
           <Text style={{color:p.index===i()?"#ffffff":"#484848",fontSize:14,fontWeight:"600"}}>{label()}</Text>
         </View>

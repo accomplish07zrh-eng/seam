@@ -82,7 +82,7 @@ def test_exact_resume_with_budget(tmp_path):
             assert sup.proxy.telemetry.last_input_tokens == 121000
             assert sup._part_auto_user_turns == 1
             assert not sup.guard_two_turns
-            sup.proxy.telemetry.last_input_tokens = 220000
+            sup.proxy.telemetry.last_input_tokens = sup.thresholds.soft_tokens + 5000
             assert not sup._auto_ready()
             sup.manual = 2
             from types import SimpleNamespace
@@ -330,10 +330,10 @@ def test_desktop_independent_settings_rollover_and_resume(tmp_path):
 
 def test_desktop_defaults_and_invalid_settings(tmp_path):
     from seam.desktop import desktop_defaults, validate_settings
-    assert desktop_defaults(tmp_path) == dict(auto=True, limit=5, softCalls=85, softTokens=215000)
+    assert desktop_defaults(tmp_path) == dict(auto=True, limit=5, softCalls=0, softTokens=0)
     (tmp_path / "prefs.json").write_text('{"max_auto_rollovers":0,"soft_calls":99,"soft_tokens":50000}')
-    assert desktop_defaults(tmp_path) == dict(auto=False, limit=0, softCalls=92, softTokens=100000)
-    for fields in [None, {"limit": -2}, {"limit": True}, {"limit": 3.5}, {"auto": "yes"}, {"softCalls": 93},
-                   {"softTokens": 250000}, {"goal": False}, {"used": 4}, {"manual": 2}]:
+    assert desktop_defaults(tmp_path) == dict(auto=False, limit=0, softCalls=99, softTokens=50000)
+    for fields in [None, {"limit": -2}, {"limit": True}, {"limit": 3.5}, {"auto": "yes"}, {"softCalls": 141},
+                   {"softTokens": 1000001}, {"goal": False}, {"used": 4}, {"manual": 2}]:
         with pytest.raises(ValueError):
             validate_settings(fields)
