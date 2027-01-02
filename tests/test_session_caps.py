@@ -7,7 +7,7 @@ from seam.config import SESSION_CAPS, soft_choice, thresholds_for
 from seam.isolation import _ensure_patched_codex_catalog
 
 
-@pytest.mark.parametrize("engine, calls, tokens", [("codex", 111, 340_000), ("gemini", 119, 850_000)])
+@pytest.mark.parametrize("engine, calls, tokens", [("codex", 85, 212_500), ("gemini", 119, 850_000)])
 def test_default_handoff_follows_the_engine(engine, calls, tokens):
     t, cap = thresholds_for(engine), SESSION_CAPS[engine]
     assert (t.soft_calls, t.soft_tokens) == (calls, tokens)
@@ -32,7 +32,7 @@ def test_old_fixed_default_is_not_a_choice():
 def test_switching_engine_switches_limits(tmp_path):
     from seam.workspace_host import WorkspaceSupervisor
     sup = WorkspaceSupervisor(cwd=tmp_path, seam_home=tmp_path, initial_engine="codex")
-    assert sup.thresholds.soft_calls == 111
+    assert sup.thresholds.soft_calls == 85
     sup.engine = "gemini"
     assert sup.thresholds.soft_calls == 119
 
@@ -63,10 +63,10 @@ def test_adjusting_one_level_leaves_the_other_automatic(tmp_path, monkeypatch):
 
     async def run():
         await sup._handle_action("adjust_calls", "-5")
-        assert (sup.thresholds.soft_calls, sup.thresholds.soft_tokens) == (106, 340_000)
+        assert (sup.thresholds.soft_calls, sup.thresholds.soft_tokens) == (80, 212_500)
         await sup._handle_action("adjust_tokens", "-40000")
-        assert (sup.thresholds.soft_calls, sup.thresholds.soft_tokens) == (106, 300_000)
+        assert (sup.thresholds.soft_calls, sup.thresholds.soft_tokens) == (80, 172_500)
         sup.engine = "gemini"
-        assert sup.thresholds.soft_calls == 106
+        assert sup.thresholds.soft_calls == 80
 
     asyncio.run(run())

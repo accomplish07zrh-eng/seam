@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 from typing import Any
 
 # Values that represent code types, boolean/null literals, or variable references — NEVER redact these.
@@ -244,8 +245,16 @@ def _scrub_high_entropy_lines(text: str, hits: list[str]) -> str:
 
 def redact_secrets(text: str) -> tuple[str, list[str]]:
     """Aggressively redact credential & auth-header patterns while preserving normal source code."""
+    out, hits = _redact(text)
+    return out, list(hits)
+
+
+# Every request carries the whole conversation again. Scrubbing 600 KB takes seconds on the one event loop
+# that also drains all terminals, so each text is scanned once.
+@lru_cache(maxsize=16384)
+def _redact(text: str) -> tuple[str, tuple[str, ...]]:
     if not text:
-        return "", []
+        return "", ()
     hits: list[str] = []
     out = text
     for name, pattern in _SECRET_PATTERNS:
@@ -300,7 +309,7 @@ def redact_secrets(text: str) -> tuple[str, list[str]]:
             out = pattern.sub(_repl_full, out)
 
     out = _scrub_high_entropy_lines(out, hits)
-    return out, hits
+    return text if out == text else out, tuple(hits)
 
 
 def redact_text(text: str) -> str:

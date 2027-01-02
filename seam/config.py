@@ -27,10 +27,9 @@ class SessionCap:
 
 
 # The only place that states Pirten's ceilings. Everything else is derived from here.
-# Claude Code talks to GPT models, but its own client window stays near 250K.
 SESSION_CAPS: dict[str, SessionCap] = {
-    "codex": SessionCap(130, 400_000),
-    "claude": SessionCap(130, 250_000),
+    "codex": SessionCap(100, 250_000),
+    "claude": SessionCap(100, 250_000),
     "gemini": SessionCap(140, 1_000_000),
 }
 
