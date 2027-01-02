@@ -47,3 +47,26 @@ def test_existing_codex_catalog_gets_room_for_the_cap(tmp_path):
     before = path.stat().st_mtime_ns
     _ensure_patched_codex_catalog(tmp_path)
     assert path.stat().st_mtime_ns == before
+
+
+def test_adjusting_one_level_leaves_the_other_automatic(tmp_path, monkeypatch):
+    import asyncio
+
+    from seam.workspace_host import WorkspaceSupervisor
+
+    sup = WorkspaceSupervisor(cwd=tmp_path, seam_home=tmp_path, initial_engine="codex")
+
+    async def quiet():
+        pass
+
+    monkeypatch.setattr(sup, "_push_hud_state", quiet)
+
+    async def run():
+        await sup._handle_action("adjust_calls", "-5")
+        assert (sup.thresholds.soft_calls, sup.thresholds.soft_tokens) == (106, 340_000)
+        await sup._handle_action("adjust_tokens", "-40000")
+        assert (sup.thresholds.soft_calls, sup.thresholds.soft_tokens) == (106, 300_000)
+        sup.engine = "gemini"
+        assert sup.thresholds.soft_calls == 106
+
+    asyncio.run(run())
