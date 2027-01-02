@@ -1331,17 +1331,13 @@ class WorkspaceSupervisor:
             await self._push_hud_state()
         elif name == "adjust_calls":
             delta = int(arg) if arg.lstrip("-+").isdigit() else 0
-            self.thresholds = self._thresholds_from_soft(
-                self.thresholds.soft_calls + delta, self.thresholds.soft_tokens
-            )
+            self.soft_choice = (self.thresholds.soft_calls + delta, self.soft_choice[1])
             self._save_prefs()
             self.notice = f"换段轮次水位 → {self.thresholds.soft_calls} 轮"
             await self._push_hud_state()
         elif name == "adjust_tokens":
             delta = int(arg) if arg.lstrip("-+").isdigit() else 0
-            self.thresholds = self._thresholds_from_soft(
-                self.thresholds.soft_calls, self.thresholds.soft_tokens + delta
-            )
+            self.soft_choice = (self.soft_choice[0], self.thresholds.soft_tokens + delta)
             self._save_prefs()
             self.notice = f"上下文水位 → {self.thresholds.soft_tokens // 1000}K"
             await self._push_hud_state()
@@ -1462,7 +1458,7 @@ class WorkspaceSupervisor:
                 self.notice = f"连续续接上限 → {self._auto_max_label()}"
                 await self._push_hud_state()
         elif cmd in ("calls", "soft-calls") and rest.isdigit():
-            self.thresholds = self._thresholds_from_soft(int(rest), self.thresholds.soft_tokens)
+            self.soft_choice = (int(rest), self.soft_choice[1])
             self._save_prefs()
             self.notice = f"换段轮次水位 → {self.thresholds.soft_calls} 轮"
             await self._push_hud_state()
@@ -1472,7 +1468,7 @@ class WorkspaceSupervisor:
                 val = int(cleaned)
                 if val < 1000:
                     val *= 1000
-                self.thresholds = self._thresholds_from_soft(self.thresholds.soft_calls, val)
+                self.soft_choice = (self.soft_choice[0], val)
                 self._save_prefs()
                 self.notice = f"上下文水位 → {self.thresholds.soft_tokens // 1000}K"
                 await self._push_hud_state()
