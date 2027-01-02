@@ -798,7 +798,7 @@ class Control:
                 turnPolicy=workflow.TURN_POLICY,
             )
         if op == "site":
-            return await self.b.read_site()
+            return await self.b.read_site(str(msg.get("path") or ""), str(msg.get("click") or ""))
         if op == "list":
             return dict(
                 tasks=[

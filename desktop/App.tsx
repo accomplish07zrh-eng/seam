@@ -16,7 +16,7 @@ import { nextAlert, sessionLimit, showApiSettings, tileDetail, type Output } fro
 import { Island, type Memory } from "./Island";
 import { Groups, Recovery, type Candidate, type SavedLayout } from "./Workspace";
 import { islandLeft, railWidth, reorder } from "./layout";
-import { Pirten } from "./Pirten";
+import { Pirten, type ReadSite } from "./Pirten";
 import { Connections, type Connection, type Probe } from "./Connections";
 import { History, type HistoryPage } from "./History";
 
@@ -269,7 +269,14 @@ function App() {
   }
   // The page stays mounted once opened, so switching tabs never reloads it.
   const siteOpen=signal(false);
-  let readSite:(()=>Promise<{url:string;title:string;text:string}>)|undefined;
+  let readSite:ReadSite|undefined;
+  /** Read the Pirten page, opening it behind the current one if nobody has yet. */
+  const site:ReadSite=async to=>{
+    siteOpen.set(true);
+    for(let i=0;!readSite&&i<30;i++)await new Promise<void>(done=>{setTimeout(done,500);});
+    if(!readSite)throw new Error("Pirten 页没能打开，请在 Seam 里点开看看");
+    return readSite(to);
+  };
   function go(next:Page) {
     focus.set(false);
     if(next==="settings"){
@@ -348,8 +355,8 @@ function App() {
       if(m.batchV2)send("notebook");
       send("report");if(page()==="history") send("history",{trash:history().trash});if(page()==="settings") send("connections",{profile:profile()});
     } else if(m.type==="site"){
-      void (readSite?readSite():Promise.reject(new Error("closed")))
-        .then(value=>send("site_text",{request:m.request,...value}),()=>send("site_text",{request:m.request}));
+      void site({path:m.path as string,click:m.click as string})
+        .then(value=>send("site_text",{request:m.request,...value}),e=>send("site_text",{request:m.request,error:String((e as Error).message||"")}));
     } else if(m.type==="notebook"){
       notebook.set(m.names);
       if(m.draft){

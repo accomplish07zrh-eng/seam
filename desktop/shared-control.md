@@ -97,7 +97,7 @@ seam control submit TASK_ID --actor QA --revision REV --part PART --text "Check 
 
 Use the task ID, not the native session ID. Re-read `get` immediately before submitting. Pass its current `revision` and `part`. A changed revision or segment rejects the edit. Submit only to ready tasks with no pending draft. A shell submission runs one command. A successful write receipt means the terminal received the input. Check the task separately for its outcome. External input does not increment the manual submission count.
 
-`site` returns the text of the Pirten page open in a Seam window (sign in there yourself). It is read for that call only, credentials are redacted, and nothing is stored.
+`site` returns the text of the Pirten page open in a Seam window (sign in there yourself). It also lists the page's links and buttons. `--json '{"path":"/dashboard"}'` opens that page first and `--json '{"click":"查看判卷明细"}'` presses the control with exactly that label. It never types into the page. The text is read for that call only, credentials are redacted, and nothing is stored.
 
 Use `list.cursor` for a baseline. Save the returned event cursor and drain pages while `more` is true. On `gap`, refresh the list. The broker retains 512 activity entries. The desktop shows the most recent 100. Use `requestId` for an identical retry of a write by the same actor on the same broker. The cache is bounded and in memory. After a disconnect inspect the task before repeating any action.
 

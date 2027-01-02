@@ -701,19 +701,21 @@ class Broker:
                 # A failed memory sample or UI update must not take down running terminals.
                 await asyncio.sleep(1)
 
-    async def read_site(self):
-        """Text of the Pirten page open in a Seam window, read once for this call and never stored."""
+    async def read_site(self, path="", click=""):
+        """The Pirten page in a Seam window, after opening `path` or pressing the control labelled `click`. Never stored."""
         token = secrets.token_hex(8)
         reply = self.site_reads[token] = asyncio.get_running_loop().create_future()
         try:
             for ws in list(self.clients):
                 with contextlib.suppress(ConnectionError, RuntimeError):
-                    await ws.send_json(dict(type="site", request=token))
+                    await ws.send_json(dict(type="site", request=token, path=path, click=click))
                 with contextlib.suppress(asyncio.TimeoutError):
-                    row = await asyncio.wait_for(asyncio.shield(reply), 10)
+                    row = await asyncio.wait_for(asyncio.shield(reply), 25)
                     if row.get("text"):
                         return dict(url=redact_text(str(row.get("url", ""))), title=redact_text(str(row.get("title", ""))),
-                                    text=redact_text(str(row["text"])))
+                                    **{k: [redact_text(str(v)) for v in row.get(k) or []] for k in ("links", "buttons")}, text=redact_text(str(row["text"])))
+                    if row.get("error"):
+                        raise ValueError(redact_text(str(row["error"]))[:200])
                 reply = self.site_reads[token] = asyncio.get_running_loop().create_future()
         finally:
             self.site_reads.pop(token, None)
