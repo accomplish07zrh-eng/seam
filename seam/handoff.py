@@ -1,4 +1,4 @@
-"""Dual-engine in-memory handoff prompts, `<gateway_hygiene>` shield, and Codex/Claude JSONL transcript extractor."""
+"""In-memory handoff prompts, `<gateway_hygiene>` shield, and native transcript extractors."""
 
 from __future__ import annotations
 
@@ -74,6 +74,7 @@ class NativeJsonlSummary:
     entries: list[dict[str, str]]
     assistant_replies: int = 0
     tool_calls: int = 0
+    interrupted: bool = False
 
 
 def build_dlp_guard_instructions() -> str:
@@ -616,9 +617,6 @@ def list_native_jsonls(engine: str, engine_home: Path) -> list[Path]:
     if engine == "claude":
         proj_root = engine_home / "projects"
         return list(proj_root.rglob("*.jsonl")) if proj_root.is_dir() else []
-    if engine == "gemini":
-        tmp_root = engine_home / ".gemini" / "tmp"
-        return list(tmp_root.rglob("session-*.jsonl")) if tmp_root.is_dir() else []
     return []
 
 
@@ -698,28 +696,18 @@ def find_latest_native_jsonl(
     expected_session_id: str | None = None,
     expected_cwd: Path | None = None,
 ) -> Path | None:
-    """Locate THIS Part's exact native Codex, Claude Code, or Gemini CLI JSONL (safe across parallel terminals!)."""
+    """Locate THIS Part's exact native Codex or Claude Code JSONL (safe across parallel terminals!)."""
     candidates = list_native_jsonls(engine, engine_home)
     if not candidates:
         return None
-    # 1. Deterministic exact session UUID match (Claude `--session-id`, Gemini `--session-id`, or Codex proxy-observed thread_id!)
+    # 1. Deterministic exact session UUID match (Claude `--session-id`, or Codex proxy-observed thread_id!)
     # CRITICAL: When `expected_session_id` is explicitly provided and its JSONL does NOT exist yet on disk,
     # return None immediately — NEVER fall through and steal another parallel terminal's JSONL!
     if expected_session_id:
         eid = expected_session_id.lower()
-        eid_short = eid[:8]
         for p in candidates:
             if p.stem.lower() == eid or eid in p.name.lower():
                 return p
-        if engine == "gemini" and len(eid_short) >= 8:
-            for p in candidates:
-                if eid_short in p.name.lower():
-                    try:
-                        first_line = p.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-                        if str(json.loads(first_line).get("sessionId") or "").lower() == eid:
-                            return p
-                    except Exception:
-                        return p
         return None
     # 2. Prefer strictly newly-created JSONL files (not present before this Part spawned)
     if exclude_paths:
@@ -757,7 +745,6 @@ _SYNTHETIC_USER_PREFIXES = (
     "<local-command-stdout",
     "<local-command-stderr",
     "<system-reminder",
-    "<session_context",
     "<task-notification",
     "# agents.md instructions",
     "[request interrupted by user",
@@ -779,7 +766,6 @@ def is_synthetic_user_preamble(text: str) -> bool:
             "<command-name>",
             "<local-command-stdout",
             "<environment_context",
-            "<session_context",
         )
     ):
         return True
@@ -795,7 +781,7 @@ def _mine_tool_metadata(
     touched_files: list[str],
     recent_commands: list[dict[str, Any]],
 ) -> None:
-    """Extract real modified file paths & shell commands from Codex/Claude/Gemini tool invocations."""
+    """Extract real modified file paths & shell commands from Codex/Claude/OpenCode tool invocations."""
     name_l = (tool_name or "").strip().lower()
     args_obj: dict[str, Any] = {}
     raw_str = ""
@@ -817,7 +803,7 @@ def _mine_tool_metadata(
             touched_files.append(ps)
 
     if name_l in ("edit", "write", "multiedit", "write_file", "replace", "edit_file", "notebookedit"):
-        for k in ("file_path", "path", "target_file", "notebook_path"):
+        for k in ("file_path", "filePath", "path", "target_file", "notebook_path"):
             if args_obj.get(k):
                 _add_file(args_obj[k])
     elif name_l == "apply_patch":
@@ -830,10 +816,75 @@ def _mine_tool_metadata(
             recent_commands.append({"command": cmd[:220], "exit_code": None})
 
 
+def opencode_summary(root: Path, cwd: Path, expected_id: str = "") -> NativeJsonlSummary | None:
+    """Read one consistent snapshot of this part's own database, including its live WAL."""
+    path = root / "data" / "opencode" / "opencode.db"
+    if not path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+            db.execute("BEGIN")
+            # Never guess by timestamp. Subagents have a parent and cannot own the lane.
+            matches = [sid for sid, directory in db.execute(
+                "SELECT id, directory FROM session WHERE parent_id IS NULL AND (? = '' OR id = ?)",
+                (expected_id, expected_id),
+            ) if Path(directory) == cwd.resolve()]
+            if len(matches) != 1:
+                return None
+            sid = matches[0]
+            messages = db.execute(
+                "SELECT id, data FROM message WHERE session_id=? ORDER BY time_created, id", (sid,)
+            ).fetchall()
+            # Avoid loading tool output, attachments and reasoning into the HUD.
+            parts: dict[str, list[dict]] = {}
+            for mid, data in db.execute(
+                """SELECT message_id, json_remove(data, '$.state.output', '$.state.metadata', '$.state.attachments')
+                   FROM part WHERE session_id=?
+                   AND json_extract(data, '$.type') IN ('text','tool') ORDER BY time_created, id""", (sid,)
+            ):
+                parts.setdefault(mid, []).append(json.loads(data))
+        result = NativeJsonlSummary(sid, 0, "", "", "", False, [], [], [])
+        for mid, raw in messages:
+            msg = json.loads(raw)
+            role = msg["role"]
+            blocks = parts.get(mid, [])
+            text = "\n".join(p["text"] for p in blocks if p["type"] == "text"
+                             and not p.get("synthetic") and not p.get("ignored")).strip()
+            # A pending user turn, a killed stream or a tool step has no deliverable answer.
+            result.interrupted = True
+            result.last_assistant_text = ""
+            if role == "user":
+                result.total_user_turns += 1
+                result.first_user_prompt = result.first_user_prompt or text
+                result.last_user_prompt = text
+            elif role == "assistant":
+                if msg.get("finish") and not msg.get("error") and msg["time"].get("completed"):
+                    result.assistant_replies += 1
+                    if msg["finish"] == "stop":
+                        result.interrupted = False
+                        result.last_assistant_text = text
+                for p in blocks:
+                    if p["type"] == "tool":
+                        name, args = p["tool"], p["state"].get("input", {})
+                        result.tool_calls += 1
+                        _mine_tool_metadata(name, args, result.touched_files, result.recent_commands)
+                        result.entries.append({"role": "tool", "text": f"{name}({str(args)[:180]})"})
+            if text:
+                result.entries.append({"role": role, "text": text})
+        result.entries = result.entries[-36:]
+        result.recent_commands = result.recent_commands[-12:]
+        result.touched_files = result.touched_files[-24:]
+        result.has_handoff_packet = bool(_PACKET_RE.search(result.last_assistant_text))
+        return result
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        # A database being created or migrated is not evidence of a completed turn.
+        return None
+
+
 def parse_native_jsonl_summary(
     engine: str, jsonl_path: Path, limit: int = 48
 ) -> NativeJsonlSummary:
-    """Scan the ENTIRE native Codex / Claude Code / Gemini CLI JSONL cleanly without dropping Turn #1.
+    """Scan the ENTIRE native Codex / Claude Code JSONL cleanly without dropping Turn #1.
 
     Accurately counts ALL real user turns (excluding synthetic preambles & Codex dual emissions),
     captures the true first & latest user prompts, mines real touched files & shell commands for
@@ -887,37 +938,7 @@ def parse_native_jsonl_summary(
         if not isinstance(obj, dict):
             continue
 
-        if engine == "gemini":
-            if not session_id and obj.get("sessionId"):
-                session_id = str(obj["sessionId"])
-                continue
-            otype = str(obj.get("type") or "")
-            content = obj.get("content")
-            text_parts: list[str] = []
-            if isinstance(content, str):
-                text_parts.append(content)
-            elif isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("text"):
-                        text_parts.append(str(block["text"]))
-                    elif isinstance(block, str):
-                        text_parts.append(block)
-            joined = "\n".join(t.strip() for t in text_parts if t.strip()).strip()
-            if otype == "user":
-                _append_user(joined)
-            elif otype in ("gemini", "assistant", "model"):
-                tcalls = obj.get("toolCalls")
-                if isinstance(tcalls, list):
-                    for tc in tcalls:
-                        if isinstance(tc, dict):
-                            tname = str(tc.get("name") or "")
-                            _mine_tool_metadata(tname, tc.get("args"), touched_files, recent_commands)
-                            all_entries.append(
-                                {"role": "tool", "text": f"{tname}({str(tc.get('args'))[:180]})"}
-                            )
-                if joined:
-                    _append_assistant(joined)
-        elif engine == "claude":
+        if engine == "claude":
             if not session_id and obj.get("sessionId"):
                 session_id = str(obj["sessionId"])
             if obj.get("isMeta") is True:
@@ -1013,6 +1034,6 @@ def parse_native_jsonl_summary(
 
 
 def parse_native_jsonl_entries(engine: str, jsonl_path: Path, limit: int = 36) -> tuple[str | None, list[dict[str, str]]]:
-    """Parse native Codex, Claude Code, or Gemini CLI JSONL into normalized transcript entries + session_id."""
+    """Parse native Codex or Claude Code JSONL into normalized transcript entries + session_id."""
     summary = parse_native_jsonl_summary(engine, jsonl_path, limit=limit)
     return summary.session_id, summary.entries

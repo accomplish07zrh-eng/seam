@@ -1,9 +1,9 @@
-"""100% isolated profile & secret provisioning under `~/.seam/` (NEVER touches `~/.codex`, `~/.claude`, or `~/.gemini`).
+"""100% isolated profile & secret provisioning under `~/.seam/` (NEVER touches `~/.codex`, `~/.claude`, or external OpenCode profiles).
 
 Security guarantee:
 - Real upstream URLs & per-engine API keys live ONLY in `~/.seam/secrets.json` (outside any Git repository).
 - Isolated `CODEX_HOME` (`~/.seam/codex_home/lanes/<session>`), `CLAUDE_CONFIG_DIR` (`~/.seam/claude_home`), and
-  `GEMINI_CLI_HOME` (`~/.seam/gemini_home`) receive ONLY a placeholder token (`SEAM_PROXY_MANAGED`)
+  `XDG_DATA_HOME` (`~/.seam/opencode_home`) receive ONLY a placeholder token (`SEAM_PROXY_MANAGED`)
   and point to seam's per-terminal loopback proxy via private configuration or per-process env/CLI args.
 - Shared config files NEVER store dynamic proxy ports or per-terminal models so parallel terminals
   never clobber each other; all config writes are atomic & lock-guarded.
@@ -510,86 +510,67 @@ def provision_claude_home(
     return claude_home, child_env
 
 
-def provision_gemini_home(
-    *,
-    proxy_port: int,
-    creds: SeamCredentials,
-    seam_home: Path | None = None,
-    trust_cwd: Path | None = None,
-    disable_auto_compact: bool = True,
-    model_override: str | None = None,
-) -> tuple[Path, dict[str, str]]:
-    """Create/refresh 100% isolated `~/.seam/gemini_home` (`GEMINI_CLI_HOME`, NEVER touches global `~/.gemini`).
+def opencode_env(root: Path) -> dict[str, str]:
+    """Isolate Bun, OpenCode and its tooling, including version probes."""
+    home, tmp = root / "home", root / "tmp"
+    paths = dict(
+        HOME=home, USERPROFILE=home, PWD=home, OPENCODE_TEST_HOME=home,
+        APPDATA=home / "Roaming", LOCALAPPDATA=home / "Local",
+        TEMP=tmp, TMP=tmp, TMPDIR=tmp, XDG_DATA_HOME=root / "data",
+        XDG_CONFIG_HOME=root / "config", XDG_CACHE_HOME=root / "cache", XDG_STATE_HOME=root / "state",
+    )
+    for path in set(paths.values()):
+        path.mkdir(parents=True, exist_ok=True)
+    extra = {k: str(v) for k, v in paths.items()}
+    if os.name == "nt":
+        extra.update(HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
+    for setting in ("AUTOUPDATE", "MODELS_FETCH", "DEFAULT_PLUGINS", "PROJECT_CONFIG",
+                    "CLAUDE_CODE", "EXTERNAL_SKILLS", "LSP_DOWNLOAD"):
+        extra["OPENCODE_DISABLE_" + setting] = "1"
+    return build_isolated_env(extra, strip=("OPENCODE_", "XDG_", "GOOGLE_", "GEMINI_"))
 
-    Shared `.gemini/settings.json` holds only static onboarding/trust/anti-compact defaults;
-    dynamic proxy port & model are passed strictly in per-process env + CLI args.
-    """
-    home = seam_home or default_seam_home()
-    gemini_home = home / "gemini_home"
-    dot_gemini = gemini_home / ".gemini"
-    dot_gemini.mkdir(parents=True, exist_ok=True)
 
-    model = model_override or creds.gemini_model or DEFAULT_GEMINI_MODEL
-    settings: dict[str, Any] = {
-        "general": {
-            "enableAutoUpdate": False,
-            "enableAutoUpdateNotification": False,
-        },
-        "ui": {
-            "theme": "Default",
-            "autoThemeSwitching": False,
-            "hideTips": True,
-            "showHomeDirectoryWarning": False,
-            "showCompatibilityWarnings": False,
-            "useAlternateBuffer": False,
-        },
-        "model": {
-            "compressionThreshold": 0.99 if disable_auto_compact else 0.5,
-            "skipNextSpeakerCheck": True,
-            "disableLoopDetection": True,
-        },
-        "security": {
-            "auth": {"selectedType": "gemini-api-key"},
-            "folderTrust": {"enabled": False},
-        },
-        "telemetry": {"enabled": False},
+def opencode_home(home: Path, session_id: str, part: int) -> Path:
+    return home.resolve() / "opencode_home" / session_id / str(part)
+
+
+def provision_opencode(
+    root: Path, cwd: Path, proxy_port: int, model: str, instructions: str, *, resume: bool,
+) -> dict[str, str]:
+    env = opencode_env(root)
+    env["PWD"] = str(cwd.resolve())  # Bun may prefer an inherited PWD over the process cwd.
+    rules = root / "instructions.md"
+    # Keep exactly the original instructions (including the previous handoff) on resume.
+    if not resume:
+        atomic_write_text(rules, instructions)
+    elif not rules.is_file():
+        raise ValueError("原 OpenCode 会话的指令文件缺失，已取消恢复")
+    config = {
+        "enabled_providers": ["google"],
+        "provider": {"google": {
+            "options": {"baseURL": f"http://127.0.0.1:{proxy_port}/v1beta", "apiKey": PROXY_PLACEHOLDER_TOKEN},
+            "models": {model: {"name": model, "tool_call": True}},
+        }},
+        "instructions": [rules.as_posix()],
+        "agent": {"title": {"disable": True}, "summary": {"disable": True}},
+        "compaction": {"auto": False, "prune": False},
+        "autoupdate": False, "share": "disabled", "permission": "allow",
     }
-    with _file_lock(gemini_home / ".config.lock"):
-        atomic_write_text(
-            dot_gemini / "settings.json",
-            json.dumps(settings, ensure_ascii=False, indent=2),
-        )
-        # Clean up stale projects.json.*.tmp artifacts left if unselected launcher panes were terminated mid-write
-        cutoff = time.time() - 20.0
-        for stale_tmp in dot_gemini.glob("projects.json.*.tmp"):
-            try:
-                if stale_tmp.stat().st_mtime < cutoff:
-                    stale_tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    child_env = {
-        "GEMINI_CLI_HOME": str(gemini_home),
-        "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{proxy_port}",
-        "GEMINI_API_KEY": PROXY_PLACEHOLDER_TOKEN,
-        "GEMINI_DEFAULT_AUTH_TYPE": "gemini-api-key",
-        "GEMINI_MODEL": model,
-        "NO_BROWSER": "1",
-    }
-    return gemini_home, child_env
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+    return env
 
 
 SEAM_SECRET_ENV = {"SEAM_DESKTOP_KEY", "SEAM_API_KEY", "SEAM_CLAUDE_API_KEY", "SEAM_GEMINI_API_KEY"}
 
 
-def build_isolated_env(extra_env: dict[str, str]) -> dict[str, str]:
+def build_isolated_env(extra_env: dict[str, str], *, strip: tuple[str, ...] = ()) -> dict[str, str]:
     """Merge isolated engine env on top of OS environment, stripping ALL ambient Codex/Claude/Gemini API vars."""
     env: dict[str, str] = {}
-    strip_prefixes = ("OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_", "GEMINI_", "GOOGLE_GEMINI_", "GOOGLE_API_KEY", "GOOGLE_VERTEX_")
-    for k, v in os.environ.items():
+    strip_prefixes = strip + ("OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_", "GEMINI_", "GOOGLE_GEMINI_", "GOOGLE_API_KEY", "GOOGLE_VERTEX_")
+    for k in os.environ:
         if k.upper() in SEAM_SECRET_ENV or k.upper().startswith(strip_prefixes):
             continue
-        env[k] = v
+        env[k] = os.environ[k]
     # Guarantee rich TrueColor terminal detection & direct loopback access bypassing external HTTP_PROXY
     env["TERM"] = "xterm-256color"
     env["COLORTERM"] = "truecolor"
@@ -694,14 +675,14 @@ class WindowsProcessJobGuard:
 
 
 def verify_global_configs_untouched(seam_home: Path | None = None) -> dict[str, Any]:
-    """Sanity-check that seam_home is strictly disjoint from global ~/.codex, ~/.claude, and ~/.gemini."""
+    """Sanity-check that seam_home is strictly disjoint from global ~/.codex, ~/.claude, and external OpenCode data."""
     home = (seam_home or default_seam_home()).resolve()
     global_codex = (Path.home() / ".codex").resolve()
     global_claude = (Path.home() / ".claude").resolve()
-    global_gemini = (Path.home() / ".gemini").resolve()
+    global_gemini = Path.home() / ".local" / "share" / "opencode"
     codex_home = (home / "codex_home").resolve()
     claude_home = (home / "claude_home").resolve()
-    gemini_home = (home / "gemini_home").resolve()
+    gemini_home = (home / "opencode_home").resolve()
     return {
         "seam_home": str(home),
         "codex_home": str(codex_home),
@@ -712,5 +693,4 @@ def verify_global_configs_untouched(seam_home: Path | None = None) -> dict[str, 
         "gemini_isolated": gemini_home != global_gemini and global_gemini not in gemini_home.parents,
         "global_codex_exists": global_codex.exists(),
         "global_claude_exists": global_claude.exists(),
-        "global_gemini_exists": global_gemini.exists(),
     }

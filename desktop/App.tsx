@@ -38,7 +38,7 @@ type Task = Settings & {
 type Page = "activity" | "new" | "studio" | "terminal" | "history" | "record" | "settings" | "recovery" | "groups" | "keys" | "find" | "night" | "acceptance" | "pirten";
 const engines = [
   ["codex", "Codex"], ["claude", "Claude Code"],
-  ["gemini", "Gemini CLI"], ["powershell", "PowerShell"],
+  ["gemini", "OpenCode (Gemini)"], ["powershell", "PowerShell"],
   ["cmd", "CMD"], ["wsl", "WSL"],
 ];
 const states: Record<string,string> = { checking:"验收中",completed:"已完成",waiting: "待处理", running: "工作中", idle: "就绪", rolling: "正在交接",

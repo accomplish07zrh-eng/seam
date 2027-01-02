@@ -1,12 +1,12 @@
 """Python supervisor bridging Loopback DLP Proxy + Native JSONL Watcher + Double-Buffered Split Host IPC.
 
 v0.1.4 capabilities:
-- Tri-engine 100% isolated native terminal host (Codex + Claude Code + Gemini CLI).
+- Tri-engine 100% isolated native terminal host (Codex + Claude Code + OpenCode).
 - Bulletproof `guard_two_turns` barrier (waits for the 2nd turn to actually run and settle before rolling over).
 - Real human turns automatically reset `auto_used` consecutive rollover counter.
 - Cached `recent_sessions` list (no 2Hz full disk/Win32 OpenProcess polling).
 - Per-session live model & reasoning effort inheritance without first-turn sidebar overwrite races.
-- Claude `--append-system-prompt-file` + Gemini proxy-side `systemInstruction` appendix (zero Windows argv limit risk).
+- Claude `--append-system-prompt-file` + OpenCode instructions file (zero Windows argv limit risk).
 - Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) preventing orphan ConPTY child processes.
 """
 
@@ -46,6 +46,7 @@ from .handoff import (
     is_synthetic_user_preamble,
     list_native_jsonls,
     parse_native_jsonl_summary,
+    opencode_summary,
     render_sanitized_transcript,
 )
 from .metrics import parse_cooldown_resume_ts
@@ -58,7 +59,8 @@ from .isolation import (
     load_credentials,
     provision_claude_home,
     provision_codex_home,
-    provision_gemini_home,
+    opencode_home,
+    provision_opencode,
 )
 from .proxy import SeamLoopbackProxy
 from .store import (
@@ -195,7 +197,7 @@ class WorkspaceSupervisor:
         self._bound_jsonl_path: Path | None = None
         self._pre_spawn_jsonls: set[str] = set()
         self._dual_claude_uuid: str = ""
-        self._dual_gemini_uuid: str = ""
+        self._dual_gemini_store: SessionStore | None = None
         self._dual_codex_store: SessionStore | None = None
         self._last_deleted: dict[str, Any] | None = None  # {"session_id", "title", "until"}
 
@@ -379,6 +381,11 @@ class WorkspaceSupervisor:
 
     def _on_proxy_telemetry(self, t: Any) -> None:
         """React instantaneously (~ms) when an in-flight upstream call completes so we catch fast local tools BEFORE they fire another API call!"""
+        if self.engine == "gemini" and t.in_flight and not self.native_thread_id and self.store:
+            # Bind on the first request, even if the process exits before the next HUD tick.
+            self._sync_native_jsonl_metadata()
+            if self.native_thread_id:
+                self._persist_active_part(status="active")
         self._schedule_hud_push()
         if (
             self._pending_safe_stop is not None
@@ -443,7 +450,8 @@ class WorkspaceSupervisor:
             self._schedule_hud_push()
 
     def _on_proxy_redact(self, hits: list[str]) -> None:
-        self.notice = f"实时脱敏已洗净 {len(hits)} 处敏感字面量"
+        self.notice = ("请求包含敏感内容，已在本机拦截" if self.engine == "gemini"
+                       else f"实时脱敏已洗净 {len(hits)} 处敏感字面量")
         self._schedule_hud_push()
 
     def _on_proxy_error(self, status_code: int, body_text: str, limit_reason: str | None) -> None:
@@ -608,7 +616,7 @@ class WorkspaceSupervisor:
                 if self._last_deleted and now >= float(self._last_deleted.get("until") or 0):
                     self._last_deleted = None
 
-                # Live JSONL sync every 2s -> persists title, thread_id, and exact full-file user_turns!
+                # Live native transcript sync every 2s -> persists title, thread_id, and exact full-file user_turns!
                 if now - self._last_jsonl_sync >= 2.0:
                     self._last_jsonl_sync = now
                     self._sync_native_jsonl_metadata()
@@ -943,7 +951,7 @@ class WorkspaceSupervisor:
         effort: str,
         resume_native_id: str | None = None,
         fresh_session_uuid: str | None = None,
-        codex_store: SessionStore | None = None,
+        launcher: bool = False,
         visible_prompt: str | None = None,
         handoff_packet: HandoffPacket | None = None,
     ) -> dict[str, Any] | None:
@@ -965,7 +973,7 @@ class WorkspaceSupervisor:
         if engine == "codex":
             if not self.codex_bin.executable:
                 return None
-            store = codex_store or self.store
+            store = self._dual_codex_store if launcher else self.store
             assert store is not None
             ch, extra_env = provision_codex_home(
                 lane_id=store.session_id,
@@ -1063,36 +1071,25 @@ class WorkspaceSupervisor:
                 "model": model,
             }
 
-        # Gemini CLI (`@google/gemini-cli`) — 100% isolated via GEMINI_CLI_HOME + loopback proxy injection!
         if not self.gemini_bin.executable:
             return None
-        gh, extra_env = provision_gemini_home(
-            proxy_port=self.proxy.port,
-            creds=self.creds,
-            seam_home=self.seam_home,
-            trust_cwd=cwd,
-            disable_auto_compact=True,
-            model_override=model,
-        )
-        env = build_isolated_env(extra_env)
-        # Invisible handoff / goal / DLP hygiene rides via loopback proxy `systemInstruction` append!
-        self.proxy.set_gemini_system_append(invisible_instr)
-        args = [*self.gemini_bin.args_prefix, "--yolo", "--skip-trust", "-m", model]
+        store = self._dual_gemini_store if launcher else self.store
+        assert store is not None
+        root = opencode_home(self.seam_home, store.session_id, 1 if launcher else self.part_index)
+        args = ["--pure", "--model", f"google/{model}"]
         if resume_native_id:
-            args.extend(["--resume", resume_native_id])
-        else:
-            if fresh_session_uuid:
-                args.extend(["--session-id", fresh_session_uuid])
-            if prompt_arg:
-                args.extend(["-i", prompt_arg])
+            if not opencode_summary(root, cwd, resume_native_id):
+                raise ValueError("找不到匹配的 OpenCode 会话，请核对工作目录和原生记录")
+            args.extend(["--session", resume_native_id])
+        elif prompt_arg:
+            args.extend(["--prompt", prompt_arg])
         return {
             "engine": "gemini",
             "program": self.gemini_bin.executable,
             "args": args,
             "cwd": str(cwd),
-            "env": env,
-            "engine_home": str(gh),
-            "session_uuid": fresh_session_uuid or resume_native_id or "",
+            "env": provision_opencode(root, cwd, self.proxy.port, model, invisible_instr, resume=bool(resume_native_id)),
+            "engine_home": str(root),
             "version": self.gemini_bin.version,
             "model": model,
         }
@@ -1101,11 +1098,11 @@ class WorkspaceSupervisor:
         self.proxy.engine = None
         self._dual_codex_store = SessionStore(cwd=self.cwd, engine="codex", seam_home=self.seam_home)
         self._dual_claude_uuid = str(uuid.uuid4())
-        self._dual_gemini_uuid = str(uuid.uuid4())
+        self._dual_gemini_store = SessionStore(cwd=self.cwd, engine="gemini", seam_home=self.seam_home)
 
         codex_spec = self._build_native_spawn_spec(
             "codex", cwd=self.cwd, model=self.creds.codex_model, effort=self.creds.codex_effort,
-            codex_store=self._dual_codex_store,
+            launcher=True,
         )
         claude_spec = self._build_native_spawn_spec(
             "claude",
@@ -1119,7 +1116,7 @@ class WorkspaceSupervisor:
             cwd=self.cwd,
             model=self.creds.gemini_model,
             effort="high",
-            fresh_session_uuid=self._dual_gemini_uuid,
+            launcher=True,
         )
         all_sessions = self._get_recent_sessions(force=True, limit=12)
         await self._send_cmd(
@@ -1199,11 +1196,7 @@ class WorkspaceSupervisor:
         self.part_index = 1
         self.part_user_turns = 0
         self._part_auto_user_turns = 0
-        self.native_thread_id = (
-            self._dual_claude_uuid
-            if engine == "claude"
-            else (self._dual_gemini_uuid if engine == "gemini" else "")
-        )
+        self.native_thread_id = self._dual_claude_uuid if engine == "claude" else ""
         self._pre_spawn_jsonls = set()
         self._bound_jsonl_path = None
         self.session_title = "新会话"
@@ -1233,18 +1226,15 @@ class WorkspaceSupervisor:
         self._jsonl_cache_key = None
         self._engine_home = self.seam_home / f"{engine}_home"
         self.proxy.reset_part_telemetry()
-        if engine == "gemini":
-            self.proxy.set_gemini_system_append(
-                build_invisible_rollover_instructions(None, pinned_goal=None, dlp_guard=self.dlp_guard)
-            )
-        else:
-            self.proxy.set_gemini_system_append(None)
         if engine == "codex" and self._dual_codex_store is not None:
             self.store = self._dual_codex_store
             self._engine_home = self.seam_home / "codex_home" / "lanes" / self.store.session_id
+        elif engine == "gemini" and self._dual_gemini_store is not None:
+            self.store = self._dual_gemini_store
+            self._engine_home = opencode_home(self.seam_home, self.store.session_id, 1)
         else:
             self.store = SessionStore(cwd=self.cwd, engine=engine, seam_home=self.seam_home, lazy=True)
-        self._dual_codex_store = None
+        self._dual_codex_store = self._dual_gemini_store = None
         self._invalidate_sessions_cache()
         await self._push_hud_state()
 
@@ -1580,7 +1570,6 @@ class WorkspaceSupervisor:
         self._part_auto_user_turns = 0
         self.notice = ""
         self.proxy.reset_part_telemetry()
-        self.proxy.set_gemini_system_append(None)
         self._invalidate_sessions_cache()
 
         target_cwd = self.cwd
@@ -1721,7 +1710,7 @@ class WorkspaceSupervisor:
 
         fresh_uuid = (
             str(uuid.uuid4())
-            if (self.engine in ("claude", "gemini") and not resume_native_id)
+            if (self.engine == "claude" and not resume_native_id)
             else None
         )
         self.native_thread_id = resume_native_id or fresh_uuid or ""
@@ -1737,7 +1726,8 @@ class WorkspaceSupervisor:
             handoff_packet=handoff_packet,
         )
         if spec is None:
-            await self._send_cmd({"type": "toast", "text": f"未找到本机 {self.engine} 可执行文件"})
+            message = self.gemini_bin.source if self.engine == "gemini" else f"未找到本机 {self.engine} 可执行文件"
+            await self._send_cmd({"type": "toast", "text": message})
             return
         self._engine_home = Path(spec["engine_home"])
         self._pre_spawn_jsonls = {
@@ -1766,6 +1756,13 @@ class WorkspaceSupervisor:
     def _sync_native_jsonl_metadata(self) -> tuple[str | None, list[dict[str, str]]]:
         if self._engine_home is None:
             return None, []
+        if self.engine == "gemini":
+            summary = opencode_summary(self._engine_home, self.store.cwd if self.store else self.cwd,
+                                       self.native_thread_id)
+            self._last_jsonl_summary = summary
+            if not summary:
+                return self.native_thread_id or None, []
+            return self._sync_summary(summary)
         # Resumed and verified threads stay pinned, even when helper requests arrive later.
         if self.engine == "codex" and not self.native_thread_id and not self._bound_jsonl_path:
             if self.proxy is None:
@@ -1809,6 +1806,9 @@ class WorkspaceSupervisor:
             self._last_jsonl_summary = summary
             self._jsonl_cache_key = cache_key
 
+        return self._sync_summary(summary)
+
+    def _sync_summary(self, summary: NativeJsonlSummary) -> tuple[str | None, list[dict[str, str]]]:
         if summary.session_id and not self.native_thread_id:
             self.native_thread_id = summary.session_id
         user_count = summary.total_user_turns
@@ -1976,7 +1976,8 @@ class WorkspaceSupervisor:
         if self.store is None or self.proxy is None:
             return
         t = self.proxy.telemetry
-        if t.api_calls == 0 and status == "active" and self.session_title in ("", "新会话"):
+        if (t.api_calls == 0 and status == "active" and self.session_title in ("", "新会话")
+                and not (self.engine == "gemini" and self.native_thread_id)):
             return
         self.store.record_part(
             {

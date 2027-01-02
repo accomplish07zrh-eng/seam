@@ -194,6 +194,7 @@ class DesktopSupervisor(WorkspaceSupervisor):
         missing = self._pending_requirement() if is_auto else ""
         if self._second_turn_sent and not t.last_limit_reason and (
             self.task.get("permission") or t.last_status_code >= 400 or
+            (self.engine == "gemini" and (not self._last_jsonl_summary or self._last_jsonl_summary.interrupted)) or
             t.api_calls <= (self._second_turn_baseline_calls or 0)
         ):
             self.handoff_blocked = "未收到交接回复，已保留原终端。请检查授权或接口，再点「请求交接」。"
@@ -351,6 +352,9 @@ class DesktopSupervisor(WorkspaceSupervisor):
 
     def _auto_ready(self):
         t = self.proxy.telemetry
+        if (self.engine == "gemini" and not t.last_status_code and self._last_jsonl_summary
+                and self._last_jsonl_summary.interrupted):
+            return False
         if self.meter and self.meter.blocked():
             return False
         if self.task.get("checkState") in ("checking", "requested", "passed"):
@@ -484,6 +488,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
             if t.last_limit_reason:
                 attention = True
                 notice = self.handoff_blocked or self.notice or "本段已到上游上限，请使用「请求交接」"
+            elif self.engine == "gemini" and (t.last_error or "").startswith("请求包含敏感内容"):
+                notice = t.last_error
             elif t.stream_error:
                 notice = "上次响应流中断，尚未收到新回复"
             else:
@@ -494,6 +500,8 @@ class DesktopSupervisor(WorkspaceSupervisor):
             stage, notice = "waiting", "终端可能正在等待授权，请打开并核对操作"
         elif self.task.get("loop"):
             stage,notice="waiting","检测到重复错误，请核对终端后继续"
+        elif self.engine == "gemini" and s and s.interrupted and stage == "idle" and not t.in_flight and not t.last_status_code:
+            stage, notice, attention = "waiting", "上次 OpenCode 回合中断，已接回原会话，请核对后继续", True
         elif self.handoff_blocked:
             stage, notice, attention = "waiting", self.handoff_blocked, True
         elif t.in_flight and t.last_activity_ts and time.time()-t.last_activity_ts >= 180:
@@ -820,7 +828,7 @@ class Broker:
             return
         if payload["type"] == "spawn_pty":
             self.tasks[task_id]["swapping"] = bool(payload.get("seamless_swap"))
-            payload["monitor"] = self.tasks[task_id].get("engine") in AI
+            payload["monitor"] = self.tasks[task_id].get("engine") in ("codex", "claude")
             payload["env"] = clean_env(payload["env"])
             payload["env"].update(projects.lane_env(self.home,task_id,self.tasks[task_id].get("plan",{})))
             payload["env"].update(self.tasks[task_id].get("_reviewEnv", {}))
@@ -1875,7 +1883,10 @@ class Broker:
                         asyncio.to_thread(discover_gemini_binary, self.home)))
                 if "jobs" in msg:
                     for engine in selected:
-                        if not self.binaries[AI.index(engine)].executable:
+                        binary = self.binaries[AI.index(engine)]
+                        if not binary.executable:
+                            if engine == "gemini":
+                                raise ValueError(binary.source)
                             raise ValueError(f"未找到本机 {engine}，请先安装或切换引擎")
             plan = dict(mode=mode, after=after, profile=profile, **options)
             if mode != "shared":

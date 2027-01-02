@@ -169,12 +169,10 @@ class SeamMcpServer:
         seam_home: Path | None = None,
         codex_cmd: list[str] | None = None,
         claude_cmd: list[str] | None = None,
-        gemini_cmd: list[str] | None = None,
     ) -> None:
         self.seam_home = (seam_home or default_seam_home()).resolve()
         self._codex_cmd = codex_cmd
         self._claude_cmd = claude_cmd
-        self._gemini_cmd = gemini_cmd
         self.desktop_only = False
         self.actor = "agent"
         self._sessions: dict[str, _ManagedSession] = {}
@@ -305,7 +303,6 @@ class SeamMcpServer:
                 session_title=args.get("title") or None,
                 codex_cmd=self._codex_cmd,
                 claude_cmd=self._claude_cmd,
-                gemini_cmd=self._gemini_cmd,
             )
             ms_holder: list[_ManagedSession] = []
 
@@ -331,7 +328,7 @@ class SeamMcpServer:
                 "session_id": sid,
                 "engine": orch.config.engine,
                 "cwd": str(orch.config.cwd),
-                "isolated_home": str(self.seam_home / (f"{orch.config.engine}_home")),
+                "isolated_home": str(orch._engine_home if orch.config.engine == "gemini" else self.seam_home / f"{orch.config.engine}_home"),
                 "info": info,
             }
 

@@ -1,8 +1,9 @@
-"""Configuration, dual-engine (Codex + Claude Code) binary discovery, thresholds, and shell summarizer."""
+"""Configuration, native client discovery, thresholds, and shell summarizer."""
 
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from .isolation import default_seam_home
+from .isolation import default_seam_home, opencode_env
 
 EngineName = Literal["codex", "claude", "gemini"]
 
@@ -99,12 +100,6 @@ class BinaryInfo:
     executable: str | None
     version: str
     source: str
-    args_prefix: list[str] = field(default_factory=list)
-
-    def base_cmd(self) -> list[str]:
-        if not self.executable:
-            return []
-        return [self.executable, *self.args_prefix]
 
 
 @dataclass
@@ -129,7 +124,6 @@ class SeamSessionConfig:
     session_title: str | None = None
     codex_cmd: list[str] | None = None
     claude_cmd: list[str] | None = None
-    gemini_cmd: list[str] | None = None
 
 
 def _parse_version_key(version_text: str) -> tuple[int, int, int, int, str]:
@@ -151,6 +145,7 @@ def _probe_version(cmd: str | list[str], *, env: dict[str, str] | None = None) -
             text=True,
             timeout=6,
             env=env,
+            cwd=env.get("PWD") if env else None,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         out = (proc.stdout or proc.stderr or "").strip().splitlines()
@@ -262,60 +257,21 @@ def discover_claude_binary() -> BinaryInfo:
     return BinaryInfo(engine="claude", executable=best[1], version=best[2], source=best[3])
 
 
+def opencode_path(home: Path) -> Path:
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    name = "opencode.exe" if system == "windows" else "opencode"
+    return home.resolve() / "runtime" / "opencode" / "node_modules" / f"opencode-{system}-{arch}" / "bin" / name
+
+
 def discover_gemini_binary(seam_home: Path | None = None) -> BinaryInfo:
-    """Discover Gemini CLI (`@google/gemini-cli`), preferring isolated `~/.seam/runtime/gemini` via direct node.exe."""
     home = (seam_home or default_seam_home()).resolve()
-    node_bin = shutil.which("node.exe") or shutil.which("node")
-    candidates: list[tuple[str, list[str], str]] = []
-    seen: set[str] = set()
-
-    def _add(exe: str, prefix: list[str], source: str) -> None:
-        key = (exe + "|" + "|".join(prefix)).lower()
-        if key not in seen and Path(exe).is_file():
-            seen.add(key)
-            # A portable build can find .\node.exe. ConPTY launches in the project directory.
-            candidates.append((str(Path(exe).resolve()), prefix, source))
-
-    # 1. Isolated seam-managed Gemini CLI runtime (direct `node bundle/gemini.js`, zero .cmd wrapper quirks)
-    isolated_js = home / "runtime" / "gemini" / "node_modules" / "@google" / "gemini-cli" / "bundle" / "gemini.js"
-    if node_bin and isolated_js.is_file():
-        _add(node_bin, [str(isolated_js)], "seam-isolated-runtime")
-
-    # 2. Global PATH fallback (resolving npm gemini.cmd to bundle/gemini.js when present)
-    for name in ("gemini.exe", "gemini.cmd", "gemini"):
-        found = shutil.which(name)
-        if not found:
-            continue
-        if os.name == "nt" and found.lower().endswith(".cmd") and node_bin:
-            bundle = Path(found).parent / "node_modules" / "@google" / "gemini-cli" / "bundle" / "gemini.js"
-            if bundle.is_file():
-                _add(node_bin, [str(bundle)], "npm-bundle")
-                continue
-        _add(found, [], "path")
-
-    # Always probe with isolated GEMINI_CLI_HOME so `--version` NEVER touches global ~/.gemini!
-    probe_env = dict(os.environ)
-    iso_g_home = home / "gemini_home"
-    iso_g_home.mkdir(parents=True, exist_ok=True)
-    probe_env["GEMINI_CLI_HOME"] = str(iso_g_home)
-    probe_env["NO_BROWSER"] = "1"
-
-    best: tuple[tuple[int, int, int, int, str], str, list[str], str, str] | None = None
-    for exe, prefix, source in candidates:
-        ver = _probe_version([exe, *prefix], env=probe_env)
-        key = _parse_version_key(ver)
-        if best is None or key > best[0]:
-            best = (key, exe, prefix, ver, source)
-
-    if best is None:
-        return BinaryInfo(engine="gemini", executable=None, version="not-found", source="missing")
-    return BinaryInfo(
-        engine="gemini",
-        executable=best[1],
-        version=best[3],
-        source=best[4],
-        args_prefix=best[2],
-    )
+    exe = opencode_path(home)
+    if not exe.is_file():
+        return BinaryInfo("gemini", None, "not-found", f"缺少 Seam 专用 OpenCode 程序 {exe}")
+    version = _probe_version(str(exe), env=opencode_env(home / "opencode_home" / "probe"))
+    return BinaryInfo("gemini", str(exe), version, "seam-isolated-runtime")
 
 
 def discover_seam_host_command() -> list[str] | None:

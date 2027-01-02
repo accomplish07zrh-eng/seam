@@ -1,4 +1,4 @@
-"""CLI entrypoint for `seam` — Tri-engine (Codex + Claude Code + Gemini CLI) split-pane terminal & MCP/ACP subagent host."""
+"""CLI entrypoint for `seam` — Tri-engine (Codex + Claude Code + OpenCode) split-pane terminal & MCP/ACP subagent host."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from .workspace_host import WorkspaceSupervisor
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="seam",
-        description="seam — Tri-engine (Codex + Claude Code + Gemini CLI) isolated native TUI + vertical HUD + MCP/ACP subagent",
+        description="seam — Tri-engine (Codex + Claude Code + OpenCode) isolated native TUI + vertical HUD + MCP/ACP subagent",
     )
     p.add_argument("--version", action="version", version=f"seam {__version__}")
     p.add_argument("--cwd", type=Path, default=Path.cwd(), help="Working directory (default: current dir)")
@@ -83,7 +83,6 @@ def _cmd_check(seam_home: Path) -> int:
         "claude": {"executable": claude.executable, "version": claude.version, "source": claude.source},
         "gemini": {
             "executable": gemini.executable,
-            "args_prefix": gemini.args_prefix,
             "version": gemini.version,
             "source": gemini.source,
         },

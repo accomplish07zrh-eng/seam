@@ -1,4 +1,4 @@
-"""Transparent local loopback HTTP/SSE + WebSocket proxy for Codex, Claude Code & Gemini CLI.
+"""Transparent local loopback HTTP/SSE + WebSocket proxy for Codex, Claude Code & OpenCode.
 
 Capabilities:
 1. 100% isolated per-engine upstream auth injection: child CLI processes only hold `SEAM_PROXY_MANAGED`;
@@ -7,9 +7,7 @@ Capabilities:
 2. Live last-millisecond code-safe DLP scrubbing on outbound OpenAI Responses (`/v1/responses`,
    HTTP POST & WebSocket), Anthropic Messages (`/v1/messages`), and Gemini GenerateContent
    (`/v1beta/models/...:streamGenerateContent` / `:generateContent`) payloads.
-3. Optional invisible Gemini `systemInstruction` append for lossless rollover handoff packets & pinned goals
-   without modifying Gemini CLI's official core system prompt.
-4. Unified tri-engine telemetry: parses real `usage` / `usageMetadata`, filters out lightweight background
+3. Unified tri-engine telemetry: parses real `usage` / `usageMetadata`, filters out lightweight background
    helper micro-calls so they never corrupt context watermarks or `api_calls`, strictly parses WS JSON
    `type == "response.create"`, and catches HTTP 4xx/5xx Pirten DLP / no-compact / limit errors immediately.
 """
@@ -171,7 +169,6 @@ class SeamLoopbackProxy:
         self.telemetry = ProxyTelemetrySnapshot()
         self.port: int = 0
         self._child_path = ""
-        self._gemini_system_append: str = ""
         self._use_responses_bridge: bool = False
         self._bridge_session_id: str = str(uuid.uuid4())
         self._app: web.Application | None = None
@@ -182,10 +179,6 @@ class SeamLoopbackProxy:
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
-
-    def set_gemini_system_append(self, text: str | None) -> None:
-        """Set invisible systemInstruction appendix injected on outbound Gemini calls (empty clears)."""
-        self._gemini_system_append = (text or "").strip()
 
     @staticmethod
     def _is_gemini_path(path: str) -> bool:
@@ -215,13 +208,6 @@ class SeamLoopbackProxy:
                 and req_model == self.creds.claude_small_model
                 and self.creds.claude_small_model != self.creds.claude_model
             ):
-                return True
-        is_gemini = SeamLoopbackProxy._is_gemini_path(p) or ("contents" in payload and "input" not in payload)
-        if is_gemini:
-            has_tools = bool(payload.get("tools"))
-            gcfg = payload.get("generationConfig") if isinstance(payload.get("generationConfig"), dict) else {}
-            max_tok = int(gcfg.get("maxOutputTokens") or 0)
-            if not has_tools and 0 < max_tok <= 1024:
                 return True
         is_responses = "/responses" in p or ("input" in payload and "messages" not in payload and "contents" not in payload)
         if is_responses and not payload.get("tools"):
@@ -458,19 +444,10 @@ class SeamLoopbackProxy:
         rel = request.raw_path.lstrip("/")
         target = base + rel
         # Never forward `?key=...` query param on Gemini routes (Pirten explicitly requires header auth!)
-        if is_gemini:
-            if "pirten.com" in base.lower() and self.creds.gemini_model:
-                # Pirten Gemini group only serves configured gemini_model (e.g. gemini-4-neon-high);
-                # rewrite any internal flash/flash-lite probe path so it never triggers unsupported-model HTTP 400!
-                m_mod = _GEMINI_MODEL_PATH_RE.search(target)
-                if m_mod:
-                    req_m = m_mod.group(1)
-                    if req_m.lower() != self.creds.gemini_model.lower() and "flash" in req_m.lower():
-                        target = target[: m_mod.start(1)] + self.creds.gemini_model + target[m_mod.end(1) :]
-            if "?" in target:
-                sp = urlsplit(target)
-                q_items = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k.lower() != "key"]
-                target = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q_items), sp.fragment))
+        if is_gemini and "?" in target:
+            sp = urlsplit(target)
+            q_items = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k.lower() != "key"]
+            target = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q_items), sp.fragment))
         return target
 
     def _build_upstream_headers(self, request: web.Request, *, is_ws: bool = False) -> dict[str, str]:
@@ -522,7 +499,7 @@ class SeamLoopbackProxy:
     def _maybe_scrub_json_bytes(
         self, raw_body: bytes, path: str, content_encoding: str = ""
     ) -> tuple[bytes, bool, bool]:
-        """Decompress JSON, detect helper micro-calls, sniff model/effort, inject Gemini appendix, and scrub DLP.
+        """Decompress JSON, detect helper micro-calls, sniff model/effort and check DLP.
 
         Returns `(body_bytes, stripped_encoding, is_micro_call)`.
         """
@@ -558,37 +535,17 @@ class SeamLoopbackProxy:
             if "/responses" in path.lower():
                 self._observe_thread_identity(payload=payload)
 
-        mutated = False
-        # Inject invisible Gemini handoff / pinned-goal / hygiene instructions cleanly without touching core system prompt
-        if is_gemini and not is_micro and self._gemini_system_append:
-            sys_inst = payload.get("systemInstruction")
-            if isinstance(sys_inst, dict):
-                parts = sys_inst.get("parts")
-                if not isinstance(parts, list):
-                    parts = []
-                    sys_inst["parts"] = parts
-                already = any(
-                    isinstance(p, dict) and self._gemini_system_append in str(p.get("text") or "")
-                    for p in parts
-                )
-                if not already:
-                    parts.append({"text": self._gemini_system_append})
-                    mutated = True
-            else:
-                payload["systemInstruction"] = {"parts": [{"text": self._gemini_system_append}]}
-                mutated = True
-
         if self.dlp_guard:
             cleaned, hits = redact_api_payload(payload)
             if hits:
                 self._record_redaction(hits)
-                payload = cleaned
-                mutated = True
-
-        if not mutated:
-            return decoded_bytes, True, is_micro
-        out_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return out_bytes, True, is_micro
+                if is_gemini:
+                    # OpenCode replays history verbatim. Never forward secrets or rewrite the conversation.
+                    message = "请求包含敏感内容，已在本机拦截，请清理后重试"
+                    self._record_error(400, message)
+                    raise web.HTTPBadRequest(text=message)
+                decoded_bytes = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return decoded_bytes, True, is_micro
 
     def _maybe_scrub_ws_text(self, text: str, headers: Any = None) -> tuple[str, bool]:
         """Scrub outbound WebSocket JSON frame and strictly report whether `payload.type == 'response.create'`."""
@@ -1027,6 +984,8 @@ class SeamLoopbackProxy:
         base, key = self.creds.connection(engine)
         headers = {"Authorization":"Bearer "+key, "Accept-Encoding":"identity",
                    "Accept":"text/event-stream" if stream else "application/json"}
+        if engine == "gemini" and "User-Agent" in request.headers:
+            headers["User-Agent"] = request.headers["User-Agent"]
         reply = ChatReply(engine, payload["model"], custom, namespaces)
         downstream = None
         try:
@@ -1073,7 +1032,6 @@ class SeamLoopbackProxy:
         path_l = request.path.lower()
         is_anthropic_messages = request.method.upper() == "POST" and "/messages" in path_l and not path_l.endswith("/count_tokens")
         is_count_tokens = request.method.upper() == "POST" and path_l.endswith("/count_tokens")
-        is_gemini_count_tokens = request.method.upper() == "POST" and self._is_gemini_path(path_l) and ":counttokens" in path_l
         is_gemini_gen = self._is_gemini_path(path_l) and (
             ":generatecontent" in path_l or ":streamgeneratecontent" in path_l
         )
@@ -1083,16 +1041,13 @@ class SeamLoopbackProxy:
             or ("/responses" in path_l)
         )
 
-        # Fast local fallback for `/v1/messages/count_tokens` and Gemini `:countTokens` on Pirten
+        # Fast local fallback for `/v1/messages/count_tokens` on Pirten
         engine = self._request_engine(request.path)
         chat = getattr(self.creds, engine+"_format") == "chat"
         if is_count_tokens and (self.creds.claude_format in ("responses","chat") or (
                 self.creds.claude_format == "auto" and (self._use_responses_bridge or
                 "pirten.com" in self.creds.effective_claude_upstream().lower()))):
             return web.json_response({"input_tokens": max(1, len(raw_body) // 4)}, status=200)
-        if is_gemini_count_tokens and (chat or "pirten.com" in self.creds.effective_gemini_upstream().lower()):
-            return web.json_response({"totalTokens": max(1, len(raw_body) // 4)}, status=200)
-
         parsed_anth_payload: dict[str, Any] | None = None
         if raw_body:
             body_to_send, stripped_enc, is_micro = self._maybe_scrub_json_bytes(

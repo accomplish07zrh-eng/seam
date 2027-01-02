@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * seam-host-node (v0.1.15) — Master-Grade Tri-Native Split Host (Codex + Claude Code + Gemini CLI)
+ * seam-host-node (v0.1.15) — Master-Grade Tri-Native Split Host (Codex + Claude Code + OpenCode)
  * & 4-Layer Progressive Vertical Dock.
  *
  * Craft highlights:
  * - Zero-flash double-buffered rollover (`seamless_swap`) + width-safe ANSI scrollback clipping
  *   + guaranteed TCP IPC flush on exit so final scrollback is never dropped.
- * - Live Tri-Native Split Launcher: Codex [1] | Claude Code [2] | Gemini CLI [3] side-by-side.
+ * - Live Tri-Native Split Launcher: Codex [1] | Claude Code [2] | OpenCode [3] side-by-side.
  * - Optional 1-click/F10 mouse-capture pause (`[复制]`) so users can select/copy native left-pane
  *   text cleanly without holding Shift.
  */
@@ -406,14 +406,6 @@ function isTrailingComposerLine(plain) {
     t.includes("What should Claude do instead?") ||
     t.includes("esc to interrupt") ||
     t.includes("ctrl+o to expand") ||
-    t.includes("Type your message") ||
-    t.includes("YOLO mode") ||
-    t.includes("YOLO Ctrl+Y") ||
-    t.includes("workspace (/directory)") ||
-    t.includes("no sandbox") ||
-    (/\bsandbox\b/.test(t) && (t.includes("/model") || t.includes("gemini-"))) ||
-    t.includes("Request cancelled.") ||
-    t.includes("auto-accept") ||
     t.includes("ctrl+c to cancel")
   ) {
     return true;
@@ -431,10 +423,6 @@ function isLeadingSplashLine(plain) {
     t.includes("API Usage Billing") ||
     t.includes("OpenAI Codex") ||
     t.includes("permissions:") ||
-    t.includes("YOLO mode") ||
-    t.includes("Gemini CLI") ||
-    t.includes("Authenticated with") ||
-    t.includes("Tips for getting started") ||
     t.includes("with max effort") ||
     t.includes("with xhigh effort") ||
     t.includes("with high effort") ||
@@ -442,12 +430,10 @@ function isLeadingSplashLine(plain) {
     /^[A-Za-z]:\\[^\s]{0,160}$/.test(t) ||
     /^~[\\/][^\s]{0,160}$/.test(t) ||
     /^\/[^\s]{0,160}$/.test(t) ||
-    /^gpt-[\d.]+-/.test(t) ||
-    /^gemini-[\d.]+-/.test(t)
+    /^gpt-[\d.]+-/.test(t)
   ) {
     return true;
   }
-  // Claude Code & Gemini CLI ASCII logo lines carry block-art prefix + banner text
   if (/[▖▗▘▙▚▛▜▝▞▟█▀▄]{2,}/.test(t)) return true;
   return false;
 }
@@ -464,8 +450,6 @@ function detectLeadingBannerRows(inst) {
       t.includes("OpenAI Codex") ||
       t.includes("permissions:") ||
       t.includes("API Usage Billing") ||
-      t.includes("Gemini CLI") ||
-      t.includes("Authenticated with") ||
       /[▖▗▘▙▚▛▜▝▞▟█▀▄]{2,}/.test(t)
     ) {
       sawBanner = true;
@@ -706,16 +690,13 @@ function spawnWorkspacePty(cmd) {
               t.includes("›") ||
               t.includes("❯") ||
               t.includes("OpenAI Codex") ||
-              t.includes("Claude Code") ||
-              t.includes("Gemini CLI") ||
-              t.includes("Type your message") ||
-              t.includes("YOLO")
+              t.includes("Claude Code")
             ) {
               hasPrompt = true;
             }
           }
         }
-        const maxWait = cmd.engine === "gemini" ? 7500 : 4500;
+        const maxWait = 4500;
         if ((hasPostBannerContent && elapsed >= 700) || (hasPrompt && nonEmpty >= 3 && elapsed >= 1500) || elapsed >= maxWait) {
           finishSwap();
         }
@@ -887,14 +868,14 @@ function renderXtermRow(buf, y, width, reusableCell) {
   return out + RST;
 }
 
-// --- Screen 1: LIVE Tri-Native Split Screen (Codex | Claude Code | Gemini CLI) ---
+// --- Screen 1: LIVE Tri-Native Split Screen (Codex | Claude Code | OpenCode) ---
 function renderDualNativeLauncher(lay) {
   const { cols, rows, engines, widths, bodyRows } = lay;
   const out = [];
   const metaMap = {
     codex: { label: "CODEX", key: "1", selBg: BG_SEL_CODEX },
     claude: { label: "CLAUDE CODE", key: "2", selBg: BG_SEL_CLAUDE },
-    gemini: { label: "GEMINI CLI", key: "3", selBg: BG_SEL_GEMINI },
+    gemini: { label: "OPENCODE", key: "3", selBg: BG_SEL_GEMINI },
   };
 
   let hdrLine = "";
@@ -1900,7 +1881,7 @@ function handleRawInput(chunkBuf) {
       return;
     }
 
-    // Forward 100% of remaining raw bytes verbatim straight to the real native Codex / Claude Code / Gemini CLI PTY!
+    // Forward 100% of remaining raw bytes verbatim straight to the real native Codex / Claude Code / OpenCode PTY!
     if (state.activePty && state.activePty.alive) {
       if (state.scrollOffset > 0) {
         state.scrollOffset = 0;
