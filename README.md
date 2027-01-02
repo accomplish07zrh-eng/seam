@@ -6,6 +6,6 @@ Seam helps coding agents continue long tasks on free, community-run AI gateways 
 
 As a session nears either limit, Seam asks the agent to summarize its progress and next steps. A new session picks up from that summary.
 
-Run multiple tasks in parallel with Codex, Claude Code, or Gemini CLI.
+Run multiple tasks in parallel with Codex, Claude Code, or OpenCode (Gemini).
 
 [Dispatch named tasks, steer running agents and collect their results](desktop/shared-control.md) · [Desktop guide (in Chinese)](desktop/README.md)

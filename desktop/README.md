@@ -1,6 +1,14 @@
 # Seam Desktop 0.2.29 预览版
 
-Windows x64 便携版解压后双击顶层 SeamDesktop.exe。源码版在项目目录运行 `seam desktop`。新建页默认显示当前目录。点路径框右边的「选择文件夹」打开系统选择器，也可以直接输入或粘贴路径。取消选择会保留原路径。打开后在原生终端输入任务。AI 引擎沿用 Seam 的本机配置、密钥、代理和执行权限，可能直接修改工作目录，请仅选择可信项目。便携包不含 AI 引擎和凭据。Codex、Claude Code 需在本机安装，Gemini 支持 Seam 的独立运行时。WSL 需提前安装发行版。
+Windows x64 便携版解压后双击顶层 SeamDesktop.exe。源码版在项目目录运行 `seam desktop`。新建页默认显示当前目录。点路径框右边的「选择文件夹」打开系统选择器，也可以直接输入或粘贴路径。取消选择会保留原路径。打开后在原生终端输入任务。AI 引擎沿用 Seam 的本机配置、密钥、代理和执行权限，可能直接修改工作目录，请仅选择可信项目。便携包不含 AI 引擎和凭据。Codex、Claude Code 需在本机安装，Gemini 通过 Seam 专用的 OpenCode 运行。WSL 需提前安装发行版。
+
+## Gemini 的 OpenCode 运行时
+
+引擎名和 API 档案仍用 `gemini`。Seam 只启动数据目录下的平台程序，例如 Windows x64 的 `~/.seam/runtime/opencode/node_modules/opencode-windows-x64/bin/opencode.exe`。缺少时可在 PowerShell 执行 `npm install --prefix "$HOME/.seam/runtime/opencode" --ignore-scripts opencode-ai@1.19.6`。自定义了 Seam 数据目录时，请相应调整路径。用 `seam check` 核对程序位置和版本。
+
+每路每段在 `opencode_home/<会话 ID>/<段号>` 单独保存配置、缓存、临时文件、指令和原生数据库。启动时使用独立主目录，禁用外部插件、自动更新、分享、自动压缩、工具结果裁剪以及标题和摘要请求。启用 DLP 后，命中敏感内容的 Gemini 请求在本机拦截，以保持已发送历史原样。OpenCode 获得全部工具权限，隔离配置不限制它操作项目和本机文件。
+
+Seam 按已完成的助手消息和工具调用分别计数，包含发起工具的助手轮次。中断后用原生 ID 接回同一段，核对进度后手动继续。旧客户端的原生会话无法由 OpenCode 接回，升级前请先保存交接卡。
 
 ## 请求状态
 
