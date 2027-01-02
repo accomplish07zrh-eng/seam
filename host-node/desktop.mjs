@@ -170,6 +170,16 @@ function spawn(slot, cmd) {
   });
 }
 
+// How often the end of a paste, or a CLI's stand-in for a long one, shows on screen.
+function pasteMarks(term, text) {
+  const buffer = term.screen.buffer.active;
+  let shown = "";
+  for (let i = buffer.baseY; i < buffer.length; ++i) shown += buffer.getLine(i)?.translateToString(true) ?? "";
+  shown = shown.replace(/\s/g, "");
+  const tail = text.replace(/\s/g, "").slice(-12);
+  return (tail ? shown.split(tail).length - 1 : 0) + (shown.match(/\[Pasted/g)?.length ?? 0);
+}
+
 function handle(cmd) {
   if (cmd.type === "ping") return send("", "pong");
   if (cmd.type === "watch") {
@@ -242,11 +252,14 @@ function handle(cmd) {
       t.proc.write(cmd.text);
       acknowledge(true);
       break;
-    case "submit_pty_prompt":
-      if (!t || t.closed || slot.pending || (cmd.token && (t.permission || t.loop))) return acknowledge(false);
-      t.proc.write("\x1b[200~" + (cmd.multiline ? cmd.text : cmd.text.replace(/[\r\n]+/g, " ")) + "\x1b[201~");
-      setTimeout(() => {
-        if (t.closed || slot.live !== t || slot.pending || (cmd.token && (t.permission || t.loop))) return acknowledge(false);
+    case "submit_pty_prompt": {
+      const blocked = () => t.closed || slot.live !== t || slot.pending || (cmd.token && (t.permission || t.loop));
+      if (!t || blocked()) return acknowledge(false);
+      const text = cmd.multiline ? cmd.text : cmd.text.replace(/[\r\n]+/g, " ");
+      const before = pasteMarks(t, text), started = Date.now();
+      t.proc.write("\x1b[200~" + text + "\x1b[201~");
+      const enter = () => {
+        if (blocked()) return acknowledge(false);
         try {
           t.proc.write("\r");
           acknowledge(true);
@@ -254,8 +267,15 @@ function handle(cmd) {
           if (cmd.token) acknowledge(false);
           else send(id, "error", {message:e.message});
         }
-      }, 350);
+      };
+      // A busy CLI may take seconds to draw the paste. Enter sent earlier is lost and the prompt stays unsent.
+      const wait = () => {
+        if (!blocked() && pasteMarks(t, text) <= before && Date.now() - started < 5000) setTimeout(wait, 100);
+        else setTimeout(enter, 350);
+      };
+      setTimeout(wait, 100);
       break;
+    }
     case "stop": destroy(slot); break;
   }
 }

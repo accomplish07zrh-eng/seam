@@ -83,3 +83,24 @@ def test_other_errors_still_need_attention(tmp_path, change):
                 await call(op, text="continue")
 
     run_lane(tmp_path, body)
+
+
+@pytest.mark.parametrize("op", ["steer", "submit"])
+def test_review_comments_reach_a_delivered_lane(tmp_path, op):
+    async def body(b, t, sup, sent, call):
+        tel = sup.proxy.telemetry
+        tel.last_status_code = 200
+        tel.last_response_has_tool_call = False
+        tel.last_activity_ts = time.time() - 60
+        t.update(pid=101, state="completed", inFlight=False, part=1)
+        sup._part_confirmed_complete = True
+        t["plan"] = {"strict": True}
+        with pytest.raises(ValueError):
+            await call(op, text="merge main and rerun the tests")
+        t["plan"] = {}
+        await call(op, text="merge main and rerun the tests")
+        await b.control.deliver(t)
+        assert [m["text"] for m in sent if m["type"] == "submit_pty_prompt"] == ["merge main and rerun the tests"]
+        assert not sup._part_confirmed_complete
+
+    run_lane(tmp_path, body)

@@ -318,7 +318,7 @@ class Control:
         future = self.receipts[token] = asyncio.get_running_loop().create_future()
         try:
             await self.b.send(tid, type="screen", token=token, lines=lines)
-            text = await asyncio.wait_for(future, 4)
+            text = await asyncio.wait_for(future, 10)
             return dict(id=tid, text=self.b.sanitize(tid, text)[-40000:])
         finally:
             self.receipts.pop(token, None)
@@ -337,7 +337,7 @@ class Control:
                 await self.b.send(
                     task["id"], type="send_pty_input", text=text, token=token
                 )
-            if not await asyncio.wait_for(future, 4):
+            if not await asyncio.wait_for(future, 10):
                 task["_typing"] = True
                 raise ValueError("终端已切换或暂不可写，请检查草稿")
         except (TimeoutError, ConnectionError) as exc:
@@ -356,6 +356,11 @@ class Control:
         ):
             raise ValueError("请输入 1–32000 字的纯文本指令")
         return text
+
+    @staticmethod
+    def reviewable(t):
+        """Delivered, terminal still open: review comments belong in the same session."""
+        return t["state"] == "completed" and bool(t.get("pid")) and not t.get("plan", {}).get("strict")
 
     @staticmethod
     def resumable(t, sup):
@@ -390,6 +395,7 @@ class Control:
             or t.get("budgetKey")
             or (
                 t["state"] not in ("idle", "waiting", "running", "retrying")
+                and not self.reviewable(t)
                 and not self.resumable(t, sup)
             )
             or t.get("checkState") in ("checking", "requested", "repair")
@@ -430,11 +436,12 @@ class Control:
             or job["pid"] != t.get("pid")
             or t.get("swapping")
             or t.get("_typing")
-            or t["state"] in ("rolling", "failed", "completed", "checking")
+            or t["state"] in ("rolling", "failed", "checking")
+            or (t["state"] == "completed" and not self.reviewable(t))
             or t.get("checkState") in ("checking", "requested", "repair")
         ):
             self.drop(t, "终端已变化，补充指令未发送")
-        elif (t["state"] in ("idle", "waiting") or self.resumable(t, sup)) and not (
+        elif (t["state"] in ("idle", "waiting") or self.reviewable(t) or self.resumable(t, sup)) and not (
             sup.entered
             or t.get("inFlight")
             or t.get("permission")
@@ -499,7 +506,7 @@ class Control:
             or task.get("loop")
             or task.get("inFlight")
             or (
-                (task["state"] not in ("idle", "waiting") and not self.resumable(task, sup))
+                (task["state"] not in ("idle", "waiting") and not self.reviewable(task) and not self.resumable(task, sup))
                 or task.get("budgetKey")
                 or task.get("checkState") in ("requested", "repair")
             )
@@ -520,6 +527,7 @@ class Control:
             await self.write_terminal(task, text, sup)
             # Do not accept a stale completion marker before this new turn reaches the native log.
             sup._checked_turn = (sup.part_index, sup.part_user_turns)
+            sup._part_confirmed_complete = False
             task["turnReviewPending"] = False
             task["agentTurns"] = task.get("agentTurns", 0) + 1
             task["_submittedUntil"] = time.monotonic() + 2
