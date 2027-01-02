@@ -1,4 +1,4 @@
-"""Offline E2E tests for seam v0.1.13 across ALL THREE engines (Codex + Claude Code + Gemini CLI):
+"""Offline E2E tests for seam v0.1.13 across ALL THREE engines (Codex + Claude Code + OpenCode):
 IRON LAW: NEVER abort an in-flight upstream HTTP/SSE/WS response (`in_flight > 0`)!
 1. Closing handoff turn taking > 75s (e.g. 150s thinking on 235K tokens) with `in_flight == 1` MUST NOT time out or kill the PTY!
 2. Hard watermark (`hard_calls`/`hard_ctx`) & Emergency ceiling (`no_extra_call`) while `in_flight == 1` MUST NOT send Esc mid-stream;

@@ -1,13 +1,12 @@
-"""Offline E2E & unit tests for seam v0.1.10 across ALL THREE engines (Codex 0.180 + Claude 2.1.358 + Gemini 0.74.1):
+"""Offline E2E & unit tests for seam v0.1.10 across ALL THREE engines (Codex 0.180 + Claude 2.1.358 + OpenCode):
 1. Lightweight closing confirmation (no re-verification, no tool loops, zero zombie rollover at 84->85 calls).
 2. Anti-keyboard-hijack (`user_typing` IPC heartbeat + 45s idle wait + 15s countdown cancellation).
-3. Tri-engine JSONL accuracy:
+3. Codex and Claude JSONL accuracy:
    - Claude `[Request interrupted by user]` excluded from real user turns.
    - Codex `0.180` `task_complete.last_agent_message` & `custom_tool_call` `exec` mined cleanly.
-   - Gemini `0.74.1` `<session_context>`, `info Request cancelled.`, and `$rewindTo` handled cleanly.
 4. Codex `0.180` background task-title micro-call excluded from `api_calls` & `observed_thread_id`.
 5. `<opening_line>` meta-phrase stripping & sentence-boundary truncation.
-6. Tri-engine `host-node/host.mjs` splash-banner suppression & dead composer stripping (Codex wrapped title + Gemini composer + Claude composer).
+6. `host-node/host.mjs` splash-banner suppression & dead composer stripping (Codex wrapped title + Claude composer).
 """
 
 from __future__ import annotations
@@ -157,8 +156,8 @@ def test_v0110_user_typing_cancels_countdown_and_prevents_keyboard_hijack(tmp_pa
     asyncio.run(_run())
 
 
-def test_v0110_tri_engine_jsonl_accuracy_and_codex_title_micro_call_filter(tmp_path: Path):
-    """Verify Claude interrupt filtering, Codex 0.180 task_complete+exec+title micro-call, and Gemini Esc rewind JSONL."""
+def test_v0110_jsonl_accuracy_and_codex_title_micro_call_filter(tmp_path: Path):
+    """Verify Claude interrupt filtering, Codex 0.180 task_complete+exec+title micro-call."""
     # 1. Claude JSONL with `[Request interrupted by user]` MUST NOT inflate user turns
     cl_jsonl = tmp_path / "claude.jsonl"
     cl_jsonl.write_text(
@@ -199,28 +198,6 @@ def test_v0110_tri_engine_jsonl_accuracy_and_codex_title_micro_call_filter(tmp_p
     assert cx_sum.total_user_turns == 1
     assert cx_sum.has_handoff_packet is True
     assert any("render_test.py" in c["command"] for c in cx_sum.recent_commands)
-
-    # 3. Gemini 0.74.1 JSONL with `<session_context>`, `info Request cancelled.`, `$rewindTo`, and 2 real turns
-    gm_jsonl = tmp_path / "session-2026-gm.jsonl"
-    gm_jsonl.write_text(
-        "\n".join(
-            [
-                json.dumps({"sessionId": "gm-uuid-1234", "kind": "main"}),
-                json.dumps({"id": "1", "type": "user", "content": [{"text": "<session_context>\nThis is the Gemini CLI.</session_context>"}]}),
-                json.dumps({"id": "2", "type": "user", "content": [{"text": "帮我检查 Gemini 代理逻辑"}]}),
-                json.dumps({"id": "3", "type": "info", "content": "Request cancelled."}),
-                json.dumps({"$rewindTo": "2"}),
-                json.dumps({"id": "4", "type": "user", "content": [{"text": "已收到本阶段交付物与验收结果，核对无误确认收口；无需再调用工具、修改代码或重复跑测试，简短回复确认即可。"}]}),
-                json.dumps({"id": "5", "type": "gemini", "content": "收到，本阶段已收口。"}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    gm_sum = parse_native_jsonl_summary("gemini", gm_jsonl)
-    assert gm_sum.session_id == "gm-uuid-1234"
-    assert gm_sum.total_user_turns == 2
-    assert gm_sum.last_assistant_text == "收到，本阶段已收口。"
 
     # 4. Codex 0.180 background task-title micro-call filter in SeamLoopbackProxy
     proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
@@ -272,14 +249,11 @@ def test_v0110_tri_engine_jsonl_accuracy_and_codex_title_micro_call_filter(tmp_p
     assert phrase.endswith("。")
 
 
-def test_v0110_host_mjs_tri_engine_splash_and_composer_strip():
-    """Verify host-node/host.mjs strips real Codex 0.180, Claude 2.1.358, and Gemini 0.74.1 splash & composer lines."""
+def test_v0110_host_mjs_splash_and_composer_strip():
+    """Verify host-node/host.mjs strips real Codex 0.180, and Claude 2.1.358 splash & composer lines."""
     host_js = Path(__file__).resolve().parent.parent / "host-node" / "host.mjs"
     src = host_js.read_text(encoding="utf-8")
     assert "user_typing" in src
-    assert "YOLO Ctrl+Y" in src
-    assert "workspace (/directory)" in src
-    assert "Authenticated with" in src
 
     # Extract and execute the exact helper functions from host.mjs via Node on REAL captured screen outputs!
     node_script = r"""
@@ -296,19 +270,9 @@ const { isTrailingComposerLine, isLeadingSplashLine } = mod.exports;
 for (const ln of [
   "  >_ OpenAI Codex (v0.180.0-alpha.5.1)",
   "     ~\\AppData\\Local\\Temp\\seam-tri-probe\\work",
-  "  permissions: YOLO mode",
+  "  permissions: full access",
 ]) {
   if (!isLeadingSplashLine(ln)) throw new Error("Codex splash missed: " + ln);
-}
-
-// Gemini 0.74.1 splash (exact captured lines!)
-for (const ln of [
-  " ▝▜▄     Gemini CLI v0.74.1",
-  "   ▝▜▄",
-  "  ▗▟▀    Authenticated with gemini-api-key /auth",
-  " ▝▀    ",
-]) {
-  if (!isLeadingSplashLine(ln)) throw new Error("Gemini splash missed: " + ln);
 }
 
 // Real content MUST NOT be stripped as splash
@@ -320,25 +284,6 @@ for (const ln of [
   if (isLeadingSplashLine(ln)) throw new Error("False positive splash: " + ln);
 }
 
-// Gemini 0.74.1 composer (exact captured lines!)
-for (const ln of [
-  "                                                                                     ? for shortcuts",
-  "────────────────────────────────────────────────────────────────────────────────────────────────────",
-  " YOLO Ctrl+Y",
-  "▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
-  " *   Type your message or @path/to/file",
-  "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
-  " workspace (/directory)                                           sandbox                    /model",
-  " C:\\Users\\alice\\AppData\\Local\\Temp\\work                          no sandbox     gemini-4-neon-high",
-  " ℹ Request cancelled.",
-]) {
-  if (!isTrailingComposerLine(ln)) throw new Error("Gemini composer missed: " + ln);
-}
-
-// Real Gemini reply MUST stop composer strip!
-if (isTrailingComposerLine(" ✦ 收到并确认完成 (turn #2)")) {
-  throw new Error("False positive composer on Gemini reply!");
-}
 console.log("HOST_MJS_TRI_ENGINE_OK");
 """
     proc = subprocess.run(

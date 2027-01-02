@@ -1,8 +1,6 @@
 """Offline E2E tests for seam v0.1.7:
 1. True zero-seam visual rollover in `host.mjs`: strips Part N dead composer chrome on archive
-   AND suppresses Part N+1 repeated Claude/Codex/Gemini startup splash banners.
-2. Gemini CLI hardening: `disableLoopDetection: true`, stale `projects.json.*.tmp` cleanup,
-   local `:countTokens` fallback, Pirten hidden `flash` submodel rewrite, and ACP `gemini_cmd` wiring.
+   AND suppresses Part N+1 repeated Claude/Codex startup splash banners.
 """
 
 from __future__ import annotations
@@ -15,13 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-import aiohttp
-
-from seam.acp_server import SeamAcpServer
 from seam.config import discover_seam_host_command
-from seam.isolation import PROXY_PLACEHOLDER_TOKEN, SeamCredentials, provision_gemini_home
-from seam.proxy import SeamLoopbackProxy
-from tests.mock_pirten import MockPirtenServer
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 
@@ -153,56 +145,3 @@ def test_v017_zero_seam_rollover_strips_dead_composer_and_suppresses_repeated_sp
             await srv.wait_closed()
 
     asyncio.run(_run())
-
-
-def test_v017_gemini_hardening_loop_detection_tmp_cleanup_count_tokens_and_acp(tmp_path: Path):
-    """Gemini settings disable loop detection, clean stale tmp files, proxy handles :countTokens & flash rewrite, ACP passes gemini_cmd."""
-    dot_gem = tmp_path / "gemini_home" / ".gemini"
-    dot_gem.mkdir(parents=True)
-    stale = dot_gem / "projects.json.dead-beef.tmp"
-    stale.write_text("stale", encoding="utf-8")
-    old_ts = time.time() - 120
-    os.utime(stale, (old_ts, old_ts))
-
-    creds = SeamCredentials(
-        upstream_url="https://api.pirten.com",
-        api_key="sk-main",
-        gemini_upstream_url="https://api.pirten.com",
-        gemini_api_key="sk-gem",
-        gemini_model="gemini-4-neon-high",
-    )
-    gh, _env = provision_gemini_home(proxy_port=19999, creds=creds, seam_home=tmp_path)
-    cfg = json.loads((gh / ".gemini" / "settings.json").read_text(encoding="utf-8"))
-    assert cfg["model"]["disableLoopDetection"] is True
-    assert cfg["model"]["skipNextSpeakerCheck"] is True
-    assert not stale.exists()
-
-    # ACP server accepts gemini_cmd cleanly
-    acp = SeamAcpServer(seam_home=tmp_path, default_engine="gemini", gemini_cmd=["echo", "mock"])
-    assert acp._gemini_cmd == ["echo", "mock"]
-
-    # Proxy Pirten Gemini `:countTokens` local fallback + flash submodel rewrite
-    proxy_pirten = SeamLoopbackProxy(creds, dlp_guard=True)
-    class _FakeReq:
-        path = "/v1beta/models/gemini-2.5-flash-lite:generateContent"
-        raw_path = "/v1beta/models/gemini-2.5-flash-lite:generateContent?key=LEAKED"
-    rewritten = proxy_pirten._upstream_target_url(_FakeReq())  # type: ignore[arg-type]
-    assert "/models/gemini-4-neon-high:generateContent" in rewritten
-    assert "key=" not in rewritten
-
-    async def _test_count_tokens():
-        pport = await proxy_pirten.start()
-        try:
-            async with aiohttp.ClientSession() as cli:
-                async with cli.post(
-                    f"http://127.0.0.1:{pport}/v1beta/models/gemini-4-neon-high:countTokens",
-                    headers={"x-goog-api-key": PROXY_PLACEHOLDER_TOKEN},
-                    json={"contents": [{"role": "user", "parts": [{"text": "hello world"}]}]},
-                ) as resp:
-                    assert resp.status == 200
-                    data = await resp.json()
-                    assert data["totalTokens"] > 0
-        finally:
-            await proxy_pirten.stop()
-
-    asyncio.run(_test_count_tokens())

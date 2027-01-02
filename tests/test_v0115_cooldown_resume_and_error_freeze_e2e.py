@@ -1,4 +1,4 @@
-"""Offline E2E & unit tests for seam v0.1.15 across ALL THREE engines (Codex + Claude Code + Gemini CLI):
+"""Offline E2E & unit tests for seam v0.1.15 across ALL THREE engines (Codex + Claude Code + OpenCode):
 1. `parse_cooldown_resume_ts` accurately parses Pirten's exact 403 Beijing suspension wording (both halfwidth/fullwidth parens, midnight wraparound, WS 400 wrapper, and relative Retry-After).
 2. ANY upstream error (`last_status_code >= 400`, e.g. HTTP 403 on `N01` at 45 calls) strictly FREEZES the 45s lightweight closing confirmation so seam NEVER sends "已收到交付物" right after a 403!
 3. When a temporary cooldown (`停到 HH:MM`) expires, seam auto-resumes cleanly in-place (with `user_typing` cancel and max-3 retry cap), and pauses closing-handoff timeouts during cooldown!

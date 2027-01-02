@@ -226,18 +226,6 @@ def test_handoff_stitches_real_pty_output(tmp_path):
     asyncio.run(run())
 
 
-def test_portable_gemini_resolves_node_before_changing_cwd(tmp_path, monkeypatch):
-    from seam.config import discover_gemini_binary
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "node.exe").touch()
-    js = tmp_path / "runtime/gemini/node_modules/@google/gemini-cli/bundle/gemini.js"
-    js.parent.mkdir(parents=True)
-    js.touch()
-    monkeypatch.setattr("seam.config.shutil.which", lambda name: "./node.exe" if name=="node.exe" else None)
-    monkeypatch.setattr("seam.config._probe_version", lambda *args, **kw: "1.0")
-    binary = discover_gemini_binary(tmp_path)
-    assert binary.executable == str(tmp_path / "node.exe")
-
 def test_desktop_independent_settings_rollover_and_resume(tmp_path):
     async def run():
         broker = Broker(tmp_path)

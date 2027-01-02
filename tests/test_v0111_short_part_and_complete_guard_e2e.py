@@ -1,4 +1,4 @@
-"""Offline E2E tests for seam v0.1.12 across ALL THREE engines (Codex 0.180 + Claude 2.1.358 + Gemini 0.74.1):
+"""Offline E2E tests for seam v0.1.12 across ALL THREE engines (Codex 0.180 + Claude 2.1.358 + OpenCode):
 1. Source prevention: soft-idle watermark (85..92 calls) lets AI reply `<task_complete>true</task_complete>` to stay
    cleanly in the current Part instead of spawning a pointless 3-call Part N+1!
 2. `< 15` calls silence across ANY Part (Part 1, Part 2, Part 3):
@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 from seam.config import HandoffThresholds
@@ -38,12 +40,13 @@ def test_v0111_soft_idle_task_complete_cancels_unnecessary_rollover_across_all_t
         for engine in ("codex", "claude", "gemini"):
             seam_home = tmp_path / f".seam_complete_{engine}"
             sid = f"11111111-2222-3333-4444-{engine.ljust(12, '0')[:12]}"
+            root = seam_home / f"{engine}_home"
 
             if engine == "claude":
                 jdir = seam_home / "claude_home" / "projects" / "D--dev"
                 jdir.mkdir(parents=True)
                 jpath = jdir / f"{sid}.jsonl"
-                def _write_jsonl(done: bool) -> None:
+                def _write_history(done: bool) -> None:
                     lines = [
                         json.dumps({"type": "user", "sessionId": sid, "message": {"role": "user", "content": "主任务"}}),
                         json.dumps({"type": "assistant", "sessionId": sid, "message": {"role": "assistant", "content": [{"type": "text", "text": "已完成全部任务"}]}}),
@@ -56,7 +59,7 @@ def test_v0111_soft_idle_task_complete_cancels_unnecessary_rollover_across_all_t
                 jdir = seam_home / "codex_home" / "sessions" / "2026" / "12" / "28"
                 jdir.mkdir(parents=True)
                 jpath = jdir / f"rollout-2026-12-28T16-00-00-{sid}.jsonl"
-                def _write_jsonl(done: bool) -> None:
+                def _write_history(done: bool) -> None:
                     lines = [
                         json.dumps({"type": "session_meta", "payload": {"id": sid}}),
                         json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "主任务"}]}}),
@@ -66,22 +69,32 @@ def test_v0111_soft_idle_task_complete_cancels_unnecessary_rollover_across_all_t
                         lines.append(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "软水位确认"}]}}))
                         lines.append(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "<task_complete>true</task_complete> 本阶段已全部交付收口。"}}))
                     jpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            else:
-                jdir = seam_home / "gemini_home" / ".gemini" / "tmp" / "work" / "chats"
-                jdir.mkdir(parents=True)
-                jpath = jdir / f"session-2026-12-28T16-00-{sid[:8]}.jsonl"
-                def _write_jsonl(done: bool) -> None:
-                    lines = [
-                        json.dumps({"sessionId": sid, "kind": "main"}),
-                        json.dumps({"id": "u1", "type": "user", "content": [{"text": "主任务"}]}),
-                        json.dumps({"id": "a1", "type": "gemini", "content": "已完成全部任务"}),
-                    ]
-                    if done:
-                        lines.append(json.dumps({"id": "u2", "type": "user", "content": [{"text": "软水位确认"}]}))
-                        lines.append(json.dumps({"id": "a2", "type": "gemini", "content": "<task_complete>true</task_complete> 本阶段已全部交付收口。"}))
-                    jpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-            _write_jsonl(done=False)
+            else:
+                root = seam_home / "opencode_home" / sid / "1"
+                path = root / "data/opencode/opencode.db"
+                path.parent.mkdir(parents=True)
+                with closing(sqlite3.connect(path)) as db:
+                    db.executescript("""
+                        CREATE TABLE session(id, parent_id, directory);
+                        CREATE TABLE message(id, session_id, time_created, data);
+                        CREATE TABLE part(id, session_id, message_id, time_created, data);
+                    """)
+                    db.execute("INSERT INTO session VALUES(?, NULL, ?)", (sid, str(tmp_path)))
+                    db.commit()
+
+                def _write_history(done: bool) -> None:
+                    n = 3 if done else 1
+                    answer = "<task_complete>true</task_complete> 已交付" if done else "已完成全部任务"
+                    with closing(sqlite3.connect(path)) as db:
+                        for i, role, text in ((n, "user", "软水位确认" if done else "主任务"), (n+1, "assistant", answer)):
+                            msg = dict(role=role, finish="stop", time=dict(completed=i))
+                            db.execute("INSERT INTO message VALUES(?,?,?,?)", (i, sid, i, json.dumps(msg)))
+                            part = json.dumps(dict(type="text", text=text))
+                            db.execute("INSERT INTO part VALUES(?,?,?,?,?)", (i, sid, i, i, part))
+                        db.commit()
+
+            _write_history(done=False)
 
             sup = WorkspaceSupervisor(
                 cwd=tmp_path,
@@ -92,7 +105,7 @@ def test_v0111_soft_idle_task_complete_cancels_unnecessary_rollover_across_all_t
             )
             sup.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
             sup.store = SessionStore(cwd=tmp_path, engine=engine, seam_home=seam_home, lazy=False)  # type: ignore[arg-type]
-            sup._engine_home = seam_home / f"{engine}_home"
+            sup._engine_home = root
             sup.native_thread_id = sid
             sup.part_index = 1
             sup.part_user_turns = 1
@@ -127,7 +140,7 @@ def test_v0111_soft_idle_task_complete_cancels_unnecessary_rollover_across_all_t
                 assert sup._closing_allow_complete is True
 
                 # AI replies `<task_complete>true</task_complete>` in 1 call (86 -> 87) and settles idle!
-                _write_jsonl(done=True)
+                _write_history(done=True)
                 sup.proxy.telemetry.api_calls = 87
                 sup.proxy.telemetry.in_flight = 0
                 sup.proxy.telemetry.last_response_has_tool_call = False

@@ -1,4 +1,4 @@
-"""Offline E2E regression tests for seam v0.1.4: all P0/P1 design-review fixes + 3rd engine Gemini CLI."""
+"""Offline E2E regression tests for seam v0.1.4: all P0/P1 design-review fixes + 3rd engine OpenCode."""
 
 from __future__ import annotations
 
@@ -12,14 +12,10 @@ from pathlib import Path
 import aiohttp
 
 from seam.config import HandoffThresholds, discover_seam_host_command
-from seam.handoff import find_latest_native_jsonl, parse_native_jsonl_entries
 from seam.isolation import (
     PROXY_PLACEHOLDER_TOKEN,
     SeamCredentials,
-    build_isolated_env,
     provision_claude_home,
-    provision_gemini_home,
-    verify_global_configs_untouched,
 )
 from seam.proxy import SeamLoopbackProxy
 from seam.store import SessionStore
@@ -28,10 +24,9 @@ from tests.mock_pirten import MockPirtenServer
 
 MOCK_CODEX = Path(__file__).parent / "mock_codex_server.py"
 MOCK_CLAUDE = Path(__file__).parent / "mock_claude_cli.py"
-MOCK_GEMINI = Path(__file__).parent / "mock_gemini_cli.py"
 
 
-def test_p0_claude_and_gemini_micro_calls_never_corrupt_context_or_api_calls():
+def test_p0_claude_micro_calls_and_gemini_passthrough():
     """Background helper micro-calls (no tools, tiny max_tokens) MUST NOT drop last_input_tokens or bump api_calls."""
 
     async def _run():
@@ -85,7 +80,6 @@ def test_p0_claude_and_gemini_micro_calls_never_corrupt_context_or_api_calls():
                 assert proxy.telemetry.active_model == "gpt-6.3-astra"
 
                 # 3. Main Gemini call -> 95K tokens, api_calls=2, separate gemini_api_key used, ?key= stripped!
-                proxy.set_gemini_system_append("<seam_rollover_context>HANDOFF_CARRIED</seam_rollover_context>")
                 async with cli.post(
                     f"http://127.0.0.1:{pport}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse&key=LEAKED_Q",
                     headers={"x-goog-api-key": PROXY_PLACEHOLDER_TOKEN},
@@ -95,7 +89,7 @@ def test_p0_claude_and_gemini_micro_calls_never_corrupt_context_or_api_calls():
                         "contents": [
                             {
                                 "role": "user",
-                                "parts": [{"text": "run $env:PGPASSWORD='MyRealPgPass99' Authorization: Bearer gemTok"}],
+                                "parts": [{"text": "preserve this message"}],
                             }
                         ],
                     },
@@ -111,25 +105,8 @@ def test_p0_claude_and_gemini_micro_calls_never_corrupt_context_or_api_calls():
                 assert upstream.received_gemini_auth_headers[-1] == "sk-gem-222"
                 sent_g = upstream.received_gemini_payloads[-1]
                 sys_texts = [p.get("text", "") for p in sent_g["systemInstruction"]["parts"]]
-                assert "OFFICIAL_GEMINI_CORE_PROMPT" in sys_texts[0]
-                assert any("HANDOFF_CARRIED" in t for t in sys_texts)
-                assert "MyRealPgPass99" not in json.dumps(sent_g)
-                assert "gemTok" not in json.dumps(sent_g)
-
-                # 4. Gemini background micro-call (no tools, maxOutputTokens=256) MUST NOT corrupt 95K!
-                async with cli.post(
-                    f"http://127.0.0.1:{pport}/v1beta/models/gemini-2.5-flash-lite:streamGenerateContent?alt=sse",
-                    headers={"x-goog-api-key": PROXY_PLACEHOLDER_TOKEN},
-                    json={
-                        "generationConfig": {"maxOutputTokens": 256},
-                        "contents": [{"role": "user", "parts": [{"text": "classify"}]}],
-                    },
-                ) as resp:
-                    assert resp.status == 200
-                    await resp.text()
-                assert proxy.telemetry.api_calls == 2
-                assert proxy.telemetry.last_input_tokens == 95_000
-                assert proxy.telemetry.active_model == "gemini-4-neon"
+                assert sys_texts == ["OFFICIAL_GEMINI_CORE_PROMPT"]
+                assert sent_g["contents"][0]["parts"] == [{"text": "preserve this message"}]
         finally:
             await proxy.stop()
             await upstream.stop()
@@ -168,13 +145,11 @@ def test_p1_ws_in_flight_ignores_literal_response_create_in_non_create_frame():
     asyncio.run(_run())
 
 
-def test_p0_parallel_claude_and_gemini_isolation_never_clobbers_shared_settings(tmp_path: Path):
-    """Parallel Terminal A & B on Claude/Gemini never overwrite each other's dynamic port or model in shared settings."""
+def test_p0_parallel_claude_isolation_never_clobbers_shared_settings(tmp_path: Path):
+    """Parallel Terminal A & B on Claude never overwrite each other's dynamic port or model in shared settings."""
     creds = SeamCredentials(
         upstream_url="https://api.pirten.com",
         api_key="sk-shared-codex-claude",
-        gemini_api_key="sk-separate-gemini-secret",
-        gemini_model="gemini-4-neon",
     )
     clh_a, env_a = provision_claude_home(proxy_port=11111, creds=creds, seam_home=tmp_path, model_override="gpt-6.3-astra")
     clh_b, env_b = provision_claude_home(proxy_port=22222, creds=creds, seam_home=tmp_path, model_override="gpt-6.2-sol")
@@ -187,34 +162,8 @@ def test_p0_parallel_claude_and_gemini_isolation_never_clobbers_shared_settings(
     assert env_a["ANTHROPIC_MODEL"] == "gpt-6.3-astra"
     assert env_b["ANTHROPIC_MODEL"] == "gpt-6.2-sol"
 
-    gh_a, genv_a = provision_gemini_home(proxy_port=33333, creds=creds, seam_home=tmp_path, model_override="gemini-4-neon")
-    gh_b, genv_b = provision_gemini_home(proxy_port=44444, creds=creds, seam_home=tmp_path, model_override="gemini-4-carbon")
-    assert gh_a == gh_b
-    shared_gem = (gh_a / ".gemini" / "settings.json").read_text(encoding="utf-8")
-    assert "33333" not in shared_gem and "44444" not in shared_gem
-    assert creds.gemini_api_key not in shared_gem
-    assert genv_a["GOOGLE_GEMINI_BASE_URL"] == "http://127.0.0.1:33333"
-    assert genv_b["GOOGLE_GEMINI_BASE_URL"] == "http://127.0.0.1:44444"
-    assert genv_a["GEMINI_API_KEY"] == PROXY_PLACEHOLDER_TOKEN
-    assert genv_a["GEMINI_CLI_HOME"] == str(gh_a)
 
-    # Ambient GEMINI_/GOOGLE_ env vars are stripped by build_isolated_env
-    old = os.environ.get("GEMINI_API_KEY")
-    os.environ["GEMINI_API_KEY"] = "sk-ambient-leak"
-    try:
-        merged = build_isolated_env({"CODEX_HOME": str(tmp_path / "codex_home")})
-        assert "GEMINI_API_KEY" not in merged
-    finally:
-        if old is None:
-            os.environ.pop("GEMINI_API_KEY", None)
-        else:
-            os.environ["GEMINI_API_KEY"] = old
-
-    iso = verify_global_configs_untouched(tmp_path)
-    assert iso["gemini_isolated"] is True
-
-
-def test_p0_guard_two_turns_barrier_human_turn_resets_auto_used_and_sidebar_model_override(tmp_path: Path):
+def test_p0_guard_two_turns_barrier_and_sidebar_model_override(tmp_path: Path):
     """Verify guard_two_turns wait barrier, real human turn auto_used reset, and sidebar model override stability."""
 
     async def _run():
@@ -227,7 +176,6 @@ def test_p0_guard_two_turns_barrier_human_turn_resets_auto_used_and_sidebar_mode
         sup.proxy = SeamLoopbackProxy(SeamCredentials(api_key="sk-test"), dlp_guard=True)
         sup.store = SessionStore(cwd=tmp_path, engine="gemini", seam_home=tmp_path / ".seam", lazy=False)
         sup.engine = "gemini"
-        sup._engine_home = tmp_path / ".seam" / "gemini_home"
 
         sent_cmds: list[dict] = []
         rollover_calls: list[str] = []
@@ -250,40 +198,6 @@ def test_p0_guard_two_turns_barrier_human_turn_resets_auto_used_and_sidebar_mode
         # But a genuine native `/model` switch inside CLI DOES sync!
         sup._on_model_observed("gemini-3.1-pro-preview", None)
         assert sup.session_model == "gemini-3.1-pro-preview"
-
-        # 2. Gemini JSONL skips `<session_context>` preamble and real human turn resets `auto_used` to 0!
-        g_chats = sup._engine_home / ".gemini" / "tmp" / "proj" / "chats"
-        g_chats.mkdir(parents=True)
-        sid = "1aa16352-8917-412f-803d-d8f6d0c32c73"
-        jpath = g_chats / f"session-2026-12-28T02-06-{sid[:8]}.jsonl"
-        jpath.write_text(
-            "\n".join(
-                [
-                    json.dumps({"sessionId": sid, "kind": "main"}),
-                    json.dumps({"type": "user", "content": [{"text": "<session_context>\nauto context"}]}),
-                    json.dumps({"type": "user", "content": [{"text": "承接上段进度，继续修复"}]}),
-                    json.dumps({"type": "gemini", "content": [{"text": "done part"}]}),
-                    json.dumps({"type": "user", "content": [{"text": "真人下发的新需求：加单元测试"}]}),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        found = find_latest_native_jsonl("gemini", sup._engine_home, expected_session_id=sid)
-        assert found == jpath
-        parsed_sid, entries = parse_native_jsonl_entries("gemini", jpath)
-        assert parsed_sid == sid
-        user_entries = [e for e in entries if e["role"] == "user"]
-        assert len(user_entries) == 2
-        assert all(not e["text"].startswith("<session_context>") for e in user_entries)
-
-        sup.native_thread_id = sid
-        sup.auto_used = 4
-        sup.part_user_turns = 1
-        sup._part_auto_user_turns = 1
-        sup._sync_native_jsonl_metadata()
-        assert sup.part_user_turns == 2
-        assert sup.auto_used == 0  # Reset by real human turn!
 
         # 3. `guard_two_turns` barrier: fresh 1-turn Part hits soft watermark -> sends 2nd turn,
         #    MUST NOT roll over on next 0.5s tick before 2nd turn actually executes!
@@ -389,7 +303,7 @@ def test_p0_exit_flushes_scrollback_and_tri_launcher_adopts_gemini(tmp_path: Pat
                 }
             )
             await asyncio.sleep(1.5)
-            # Press '3' to adopt the 3rd live native pane (Gemini CLI)!
+            # Press '3' to adopt the 3rd live native pane (OpenCode)!
             assert proc.stdin is not None
             proc.stdin.write(b"3")
             await proc.stdin.drain()
@@ -412,8 +326,8 @@ def test_p0_exit_flushes_scrollback_and_tri_launcher_adopts_gemini(tmp_path: Pat
     asyncio.run(_run())
 
 
-def test_p1_mcp_gemini_delete_undo_and_acp_mode_contract(tmp_path: Path):
-    """MCP runs Gemini subagent + soft-delete/restore; ACP session/set_mode strictly matches availableModes."""
+def test_p1_mcp_delete_undo_and_acp_mode_contract(tmp_path: Path):
+    """MCP runs Codex subagent + soft-delete/restore; ACP session/set_mode strictly matches availableModes."""
 
     async def _run_mcp():
         runner = (
@@ -421,8 +335,7 @@ def test_p1_mcp_gemini_delete_undo_and_acp_mode_contract(tmp_path: Path):
             "from seam.mcp_server import SeamMcpServer; "
             f"srv = SeamMcpServer(seam_home=pathlib.Path({str(tmp_path / '.seam')!r}), "
             f"codex_cmd=[sys.executable, '-u', {str(MOCK_CODEX)!r}], "
-            f"claude_cmd=[sys.executable, '-u', {str(MOCK_CLAUDE)!r}], "
-            f"gemini_cmd=[sys.executable, '-u', {str(MOCK_GEMINI)!r}]); "
+            f"claude_cmd=[sys.executable, '-u', {str(MOCK_CLAUDE)!r}]); "
             "asyncio.run(srv.run_stdio())"
         )
         proc = await asyncio.create_subprocess_exec(
@@ -447,20 +360,20 @@ def test_p1_mcp_gemini_delete_undo_and_acp_mode_contract(tmp_path: Path):
             s = await _call(
                 2,
                 "tools/call",
-                {"name": "seam_start_session", "arguments": {"engine": "gemini", "cwd": str(tmp_path)}},
+                {"name": "seam_start_session", "arguments": {"engine": "codex", "cwd": str(tmp_path)}},
             )
             sdata = json.loads(s["result"]["content"][0]["text"])
-            assert sdata["engine"] == "gemini"
+            assert sdata["engine"] == "codex"
             sid = sdata["session_id"]
 
             r = await _call(
                 3,
                 "tools/call",
-                {"name": "seam_run_turn", "arguments": {"session_id": sid, "prompt": "检查 Gemini 流水线", "wait": True}},
+                {"name": "seam_run_turn", "arguments": {"session_id": sid, "prompt": "检查 Codex 流水线", "wait": True}},
             )
             rdata = json.loads(r["result"]["content"][0]["text"])
             assert rdata["status"] == "completed"
-            assert "GEMINI_DONE" in rdata["result"]["final_text"]
+            assert "CODEX_DONE" in rdata["result"]["final_text"]
 
             # Soft-delete via MCP, then restore!
             d = await _call(
